@@ -48,4 +48,4 @@ Conversation import is best-effort:
 - Keeps the first user prompt and the most recent visible user/assistant messages (up to 200 messages total), omitting tool activity and attachments.
 - Skips malformed/empty sessions, files over 4 GiB, sessions over 32 MiB of kept text/metadata, or sessions with over 100,000 records.
 - Each import pass reads up to 100 conversations and 4 GiB per project. Reopen the Welcome page and select the project in **Review all** to continue importing a larger batch; already-imported conversations are skipped.
-- Antigravity native-state copies are limited to 512 MiB total (database, metadata, and brain files together), 256 MiB per file (the database counts together with its WAL), 10,000 entries, and 32 levels of nesting. A session over any limit imports its visible history only and continues in a new session.
+- Antigravity native-state copies are limited to 512 MiB total (database, metadata, and brain files together), 256 MiB per file (the database counts together with its `-wal`/`-journal` sidecars), 10,000 entries, and 32 levels of nesting. A session over any limit imports its visible history only and continues in a new session.

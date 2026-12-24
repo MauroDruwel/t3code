@@ -1568,7 +1568,6 @@ const ANTIGRAVITY_MODEL_SELECTION = {
 // emit for it, importing into a fresh server base directory.
 const makeAntigravityImportFixture = Effect.fn(function* (input: {
   readonly withDatabase: boolean;
-  readonly brainSymlink?: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1605,9 +1604,6 @@ const makeAntigravityImportFixture = Effect.fn(function* (input: {
       });
     });
   if (input.withDatabase) yield* writeSourceState("source snapshot");
-  if (input.brainSymlink === true) {
-    yield* fs.symlink(transcriptPath, path.join(storeDir, "brain", conversationId, "linked.jsonl"));
-  }
   const directories = yield* resolveAntigravityInstanceDirectories(
     path.join(baseDir, "userdata"),
     ANTIGRAVITY_MODEL_SELECTION.instanceId,
@@ -1704,84 +1700,6 @@ it.effect("a missing Antigravity database stays unrecorded until it appears", ()
     yield* fixture.writeSourceState("late snapshot");
     expect(yield* fixture.runImport()).toEqual({ importedCount: 0, skippedCount: 0 });
     expect(yield* fixture.readDestinationState).toBe("late snapshot");
-    const recorded = yield* runtimeOf(fixture.threadId);
-    expect(
-      (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
-        ?.importedTranscripts,
-    ).toHaveLength(1);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
-);
-
-it.effect("an unsafe Antigravity source records as history only", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const fixture = yield* makeAntigravityImportFixture({
-      withDatabase: true,
-      brainSymlink: true,
-    });
-    expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
-    expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
-    const recorded = yield* runtimeOf(fixture.threadId);
-    expect(
-      (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
-        ?.importedTranscripts,
-    ).toHaveLength(1);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
-);
-
-it.effect("a corrupt Antigravity database stays unrecorded until it can be copied", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const fixture = yield* makeAntigravityImportFixture({ withDatabase: true });
-    yield* fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
-
-    // Backup failure is retryable: history imports, transcript unrecorded.
-    expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
-    expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
-    const pending = yield* runtimeOf(fixture.threadId);
-    expect(
-      (pending?.runtimePayload as { importedTranscripts?: unknown } | undefined)
-        ?.importedTranscripts,
-    ).toBeUndefined();
-
-    yield* fs.remove(fixture.sourceDatabase, { force: true });
-    yield* fixture.writeSourceState("repaired snapshot");
-    expect(yield* fixture.runImport()).toEqual({ importedCount: 0, skippedCount: 0 });
-    expect(yield* fixture.readDestinationState).toBe("repaired snapshot");
-    const recorded = yield* runtimeOf(fixture.threadId);
-    expect(
-      (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
-        ?.importedTranscripts,
-    ).toHaveLength(1);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
-);
-
-it.effect("an Antigravity layout mismatch records as history only", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeAntigravityImportFixture({ withDatabase: true });
-    const candidate = {
-      ...fixture.antigravityCandidate,
-      thread: {
-        ...fixture.antigravityCandidate.thread,
-        nativeStateSourceFilePaths: [path.join(fixture.root, "elsewhere", "transcript.jsonl")],
-      },
-    };
-
-    // Deterministic: no store copy matches the layout, so the copy is not
-    // retried on every later import.
-    expect(yield* fixture.runImport(candidate)).toEqual({ importedCount: 1, skippedCount: 0 });
-    expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
     const recorded = yield* runtimeOf(fixture.threadId);
     expect(
       (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)

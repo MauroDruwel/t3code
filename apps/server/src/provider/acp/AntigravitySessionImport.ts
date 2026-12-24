@@ -1,13 +1,13 @@
 import * as NodeSqlite from "node:sqlite";
 
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
 
 import { resolveAntigravityInstanceDirectories } from "../antigravityAuthSupport.ts";
 
@@ -120,16 +120,9 @@ const existingPath = Effect.fnUntraced(function* (input: {
   readonly segments: ReadonlyArray<string>;
   readonly kind: "file" | "directory";
 }) {
-  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const target = path.join(input.root, ...input.segments);
-  const info = yield* fs.stat(target).pipe(
-    Effect.asSome,
-    Effect.catchIf(
-      (error) => error.reason._tag === "NotFound",
-      () => Effect.succeedNone,
-    ),
-  );
+  const info = yield* statOptional(target);
   if (Option.isNone(info)) return Option.none<string>();
   const expectedType = input.kind === "file" ? "File" : "Directory";
   if (info.value.type !== expectedType) {
@@ -420,8 +413,13 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
     }
     const candidates: Array<SourceCandidate> = [];
     const collectionFailures: Array<AntigravitySessionImportError> = [];
-    let missingDatabase = false;
-    for (const sourceFilePath of input.sourceFilePaths ?? [input.sourceFilePath]) {
+    // Only the preferred copy's missing database is worth waiting for: a
+    // fallback store without one must not mask a permanent refusal and
+    // retry forever, while the preferred copy may still appear.
+    let preferredMissingDatabase = false;
+    for (const [index, sourceFilePath] of (
+      input.sourceFilePaths ?? [input.sourceFilePath]
+    ).entries()) {
       const source = yield* resolveSourceStore({
         conversationId: input.conversationId,
         filePath: sourceFilePath,
@@ -440,8 +438,7 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         continue;
       }
       if (Option.isNone(database.success)) {
-        // The database may still appear; that copy stays retryable.
-        missingDatabase = true;
+        if (index === 0) preferredMissingDatabase = true;
         continue;
       }
       candidates.push({
@@ -451,7 +448,7 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       });
     }
     if (candidates.length === 0) {
-      if (missingDatabase || collectionFailures.some((failure) => failure.retryable)) {
+      if (preferredMissingDatabase || collectionFailures.some((failure) => failure.retryable)) {
         return false;
       }
       // No copy can ever be copied (layout/id mismatch in every store):
@@ -504,10 +501,15 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
     yield* refuseDestinationSymlinks(profileRoot, input.conversationId);
 
     const attemptCopy = Effect.fnUntraced(function* (candidate: SourceCandidate) {
-      for (const suffix of [".db-wal", ".db-shm", ".db-journal"] as const) {
+      // SQLite reads sidecars beside the real database file, so a symlinked
+      // database validates and charges those, not ones beside the link.
+      // Validation only here: a non-file sidecar refuses permanently, and
+      // -shm is checked but not charged (the backup does not fold it in).
+      const databasePath = yield* fs.realPath(candidate.databasePath);
+      for (const suffix of ["-wal", "-shm", "-journal"] as const) {
         yield* existingPath({
-          root: candidate.storeDirectory,
-          segments: ["conversations", `${candidate.conversationId}${suffix}`],
+          root: path.dirname(databasePath),
+          segments: [`${path.basename(databasePath)}${suffix}`],
           kind: "file",
         });
       }
@@ -521,16 +523,15 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         segments: ["brain", candidate.conversationId],
         kind: "directory",
       });
-      // Charge the database (with its WAL, which the backup folds in) and the
-      // metadata against the copy budget before staging anything; the brain
-      // tree is charged entry by entry while it copies.
+      // Charge database (with WAL/journal, folded in by the backup) and
+      // metadata before staging; the brain is charged as it copies.
       const budget: NativeCopyBudget = {
         bytesRemaining: ANTIGRAVITY_NATIVE_COPY_MAX_BYTES,
         entriesRemaining: MAX_NATIVE_COPY_ENTRIES,
       };
       // stat, not lstat: a symlinked database/metadata charges the file
       // the backup/copy will actually read.
-      const databaseFileBytes = Number((yield* fs.stat(candidate.databasePath)).size);
+      const databaseFileBytes = Number((yield* fs.stat(databasePath)).size);
       if (databaseFileBytes === 0) {
         // An empty database is still being created; retry like a missing one.
         return yield* refuse(
@@ -540,14 +541,8 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         );
       }
       let databaseBytes = databaseFileBytes;
-      for (const suffix of [".db-wal", ".db-journal"] as const) {
-        const sidecar = yield* statOptional(
-          path.join(
-            candidate.storeDirectory,
-            "conversations",
-            `${candidate.conversationId}${suffix}`,
-          ),
-        );
+      for (const suffix of ["-wal", "-journal"] as const) {
+        const sidecar = yield* statOptional(`${databasePath}${suffix}`);
         if (Option.isSome(sidecar)) databaseBytes += Number(sidecar.value.size);
       }
       yield* chargeNativeCopy(budget, {
@@ -591,15 +586,15 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
             `${input.conversationId}.db`,
           );
           yield* backupConversationDatabase({
-            source: candidate.databasePath,
+            source: databasePath,
             destination: stagedDatabase,
           });
           for (const suffix of [".db-wal", ".db-shm", ".db-journal"] as const) {
             yield* fs.remove(`${stagedDatabase}${suffix}`, { force: true });
           }
           // The backup can outgrow the charged source size (a WAL checkpoint
-          // rewrites pages); recheck the staged result against the per-file
-          // cap and the budget that remains before installing.
+          // rewrites pages): recheck the caps, then charge the growth (or
+          // refund shrinkage) so the brain spends only what remains.
           const stagedDatabaseBytes = Number((yield* fs.stat(stagedDatabase)).size);
           if (stagedDatabaseBytes === 0) {
             return yield* refuse(
@@ -608,15 +603,17 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
               true,
             );
           }
+          const backupGrowth = stagedDatabaseBytes - databaseBytes;
           if (
             stagedDatabaseBytes > MAX_NATIVE_COPY_FILE_BYTES ||
-            stagedDatabaseBytes - databaseBytes > budget.bytesRemaining
+            backupGrowth > budget.bytesRemaining
           ) {
             return yield* refuse(
               "Antigravity session state exceeds the native copy size budget",
               candidate.databasePath,
             );
           }
+          budget.bytesRemaining -= backupGrowth;
           yield* chmodPrivate(stagedDatabase, 0o600);
           let stagedMetadata: string | undefined;
           if (Option.isSome(sourceMetadata)) {
@@ -754,59 +751,39 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       if (result._tag === "Success") return result.success;
       attemptFailures.push(toImportError(result.failure, candidate.databasePath));
     }
-    const retryable = attemptFailures.find((failure) => failure.retryable);
+    const retryable =
+      attemptFailures.find((failure) => failure.retryable) ??
+      collectionFailures.find((failure) => failure.retryable);
     if (retryable !== undefined) return yield* retryable;
-    if (missingDatabase) return false;
+    if (preferredMissingDatabase) return false;
     return yield* attemptFailures[0]!;
   },
 );
 
 type AntigravitySessionImportInput = Parameters<typeof importAntigravitySessionStateUnlocked>[0];
 
-// Keyed lock: concurrent imports of one conversation serialize;
-// different conversations still copy in parallel.
-const nativeCopyLocks = new Map<
-  string,
-  { readonly semaphore: Semaphore.Semaphore; users: number }
->();
+// Concurrent imports of one conversation serialize; others copy in
+// parallel. The importer also holds its thread lock across the copy
+// (bounded above), so dispatch waits: that keeps a T3 turn from
+// advancing the snapshot mid-install. One lock for all importers.
+const nativeCopyLock = Effect.runSync(KeyedLock.make<string>());
 
-export const importAntigravitySessionState = (input: AntigravitySessionImportInput) => {
-  const key = `${input.stateDir}\0${input.providerInstanceId}\0${input.conversationId.toLowerCase()}`;
-  return Effect.acquireUseRelease(
-    Effect.sync(() => {
-      let entry = nativeCopyLocks.get(key);
-      if (entry === undefined) {
-        entry = { semaphore: Semaphore.makeUnsafe(1), users: 0 };
-        nativeCopyLocks.set(key, entry);
-      }
-      entry.users += 1;
-      return entry;
-    }),
-    (entry) =>
-      entry.semaphore.withPermits(1)(
-        importAntigravitySessionStateUnlocked(input).pipe(
-          // Filesystem failures are transient or fixable: typed, retryable.
-          Effect.catchIf(PlatformError.isPlatformError, (cause) =>
-            Effect.fail(
-              importError(
-                "Could not copy the Antigravity session state",
-                cause.reason._tag !== "BadArgument" &&
-                  typeof cause.reason.pathOrDescriptor === "string"
-                  ? cause.reason.pathOrDescriptor
-                  : input.sourceFilePath,
-                true,
-                cause,
-              ),
-            ),
+export const importAntigravitySessionState = (input: AntigravitySessionImportInput) =>
+  nativeCopyLock.withLock(
+    `${input.stateDir}\0${input.providerInstanceId}\0${input.conversationId.toLowerCase()}`,
+    importAntigravitySessionStateUnlocked(input).pipe(
+      // Filesystem failures are transient or fixable: typed, retryable.
+      Effect.catchIf(PlatformError.isPlatformError, (cause) =>
+        Effect.fail(
+          importError(
+            "Could not copy the Antigravity session state",
+            cause.reason._tag !== "BadArgument" && typeof cause.reason.pathOrDescriptor === "string"
+              ? cause.reason.pathOrDescriptor
+              : input.sourceFilePath,
+            true,
+            cause,
           ),
         ),
       ),
-    (entry) =>
-      Effect.sync(() => {
-        entry.users -= 1;
-        if (entry.users === 0 && nativeCopyLocks.get(key) === entry) {
-          nativeCopyLocks.delete(key);
-        }
-      }),
+    ),
   );
-};

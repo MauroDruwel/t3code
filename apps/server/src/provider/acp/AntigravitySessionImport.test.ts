@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqlite from "node:sqlite";
 import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as ByteSize from "effect/ByteSize";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -519,6 +520,123 @@ it.effect("an oversized metadata sidecar is dropped instead of read", () =>
     expect(yield* fixture.importState(true)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
     expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("backup growth is charged against the budget the brain copy spends", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* makeFixture();
+    // Two brain files that fit the 512 MiB budget on their own, but not
+    // once a backup that grew to 250 MiB is charged for its growth.
+    for (const name of ["a.bin", "b.bin"]) {
+      const file = path.join(path.dirname(fixture.sourceBrainNote), name);
+      yield* fs.writeFileString(file, "");
+      yield* fs.truncate(file, 140 * 1024 * 1024);
+    }
+    // A real backup rarely outgrows its source by a set amount, so report
+    // the staged database at the grown size the budget must account for.
+    const grownFs = {
+      ...fs,
+      stat: (target: string) =>
+        fs
+          .stat(target)
+          .pipe(
+            Effect.map((info) =>
+              target.includes(`${path.sep}.import-${conversationId}-`) &&
+              target.endsWith(path.join("conversations", `${conversationId}.db`))
+                ? { ...info, size: ByteSize.bytes(250 * 1024 * 1024) }
+                : info,
+            ),
+          ),
+    };
+    const error = yield* failureOf(
+      fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, grownFs)),
+    );
+    expect(error?.retryable).toBe(false);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
+      entry.startsWith(".import-"),
+    );
+    expect(leftovers).toEqual([]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a symlinked source database charges its real sidecars", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* makeFixture();
+    // SQLite reads the WAL beside the real database, not beside the link,
+    // so that is the sidecar the copy budget must charge.
+    const realDatabase = path.join(fixture.root, "real", `${conversationId}.db`);
+    yield* fs.makeDirectory(path.dirname(realDatabase), { recursive: true });
+    yield* writeNativeState(realDatabase, "linked snapshot");
+    yield* fs.writeFileString(`${realDatabase}-wal`, "");
+    yield* fs.truncate(`${realDatabase}-wal`, 300 * 1024 * 1024);
+    yield* fs.remove(fixture.sourceDatabase, { force: true });
+    yield* fs.symlink(realDatabase, fixture.sourceDatabase);
+
+    const error = yield* failureOf(fixture.importState(true));
+    expect(error?.retryable).toBe(false);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a missing fallback database does not mask a permanent refusal", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* makeFixture();
+    const secondStore = path.join(fixture.root, "second-store");
+    const secondTranscript = path.join(
+      secondStore,
+      "brain",
+      conversationId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    yield* fs.makeDirectory(path.dirname(secondTranscript), { recursive: true });
+    yield* fs.writeFileString(secondTranscript, "{}\n");
+    const importFrom = (sourceFilePaths: ReadonlyArray<string>) =>
+      importAntigravitySessionState({
+        stateDir: fixture.stateDir,
+        providerInstanceId,
+        conversationId,
+        sourceFilePath: sourceFilePaths[0]!,
+        sourceFilePaths,
+        destinationCwd: fixture.destinationCwd,
+        refreshExisting: true,
+      });
+
+    // Preferred copy refuses permanently (brain symlink); the fallback
+    // store has no database. Waiting for it would retry forever.
+    const linked = path.join(path.dirname(fixture.sourceBrainNote), "linked.db");
+    yield* fs.symlink(fixture.sourceDatabase, linked);
+    const refused = yield* failureOf(importFrom([fixture.transcriptPath, secondTranscript]));
+    expect(refused?.retryable).toBe(false);
+
+    // Reversed: the preferred copy has no database yet, so its later
+    // appearance is still worth retrying for.
+    yield* fs.remove(linked, { force: true });
+    yield* fs.remove(fixture.sourceDatabase, { force: true });
+    const secondDatabase = path.join(secondStore, "conversations", `${conversationId}.db`);
+    yield* fs.makeDirectory(path.dirname(secondDatabase), { recursive: true });
+    yield* writeNativeState(secondDatabase, "second snapshot");
+    yield* fs.symlink(secondDatabase, path.join(secondStore, "brain", conversationId, "linked.db"));
+    expect(yield* importFrom([fixture.transcriptPath, secondTranscript])).toBe(false);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
   }).pipe(
     Effect.scoped,
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
