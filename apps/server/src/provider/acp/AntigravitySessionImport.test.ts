@@ -19,6 +19,18 @@ import {
 } from "./AntigravitySessionImport.ts";
 
 const isImportError = Schema.is(AntigravitySessionImportError);
+
+const failureOf = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(
+    Effect.exit,
+    Effect.map((exit) => {
+      expect(exit._tag).toBe("Failure");
+      if (exit._tag !== "Failure") return undefined;
+      const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+      expect(isImportError(error)).toBe(true);
+      return isImportError(error) ? error : undefined;
+    }),
+  );
 const conversationId = "047c62f6-607b-44db-bfbe-f83b67e9e8b1";
 const providerInstanceId = ProviderInstanceId.make("antigravity");
 
@@ -103,6 +115,8 @@ const makeFixture = Effect.fn(function* () {
   );
 
   return {
+    root,
+    sourceStore,
     acpDirectory,
     destinationBrain,
     destinationCwd,
@@ -134,16 +148,16 @@ it.effect("refresh replaces the snapshot and leaves no previous copy behind", ()
   ),
 );
 
-it.effect("a failed install deletes its partial state and a retry copies again", () =>
+it.effect("a failed install restores the previous snapshot and a retry copies again", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const fixture = yield* makeFixture();
 
     // Fail installing the brain, after the database and metadata links:
-    // the partial install is removed, nothing of the previous snapshot
-    // is preserved, and the error is retryable so the importer leaves
-    // the transcript unrecorded for a later pass.
+    // the partial install is removed, the previous snapshot is renamed
+    // back, and the error is retryable so the importer leaves the
+    // transcript unrecorded for a later pass.
     let failBrainInstall = true;
     const failingFs = {
       ...fs,
@@ -174,9 +188,14 @@ it.effect("a failed install deletes its partial state and a retry copies again",
     const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
     expect(isImportError(error)).toBe(true);
     if (isImportError(error)) expect(error.retryable).toBe(true);
-    expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
-    expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
-    expect(yield* fs.exists(fixture.destinationBrain)).toBe(false);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+    expect(JSON.parse(yield* fs.readFileString(fixture.destinationMetadata))).toEqual({
+      cwd: fixture.destinationCwd,
+      title: "kept",
+    });
+    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
+      "previous brain",
+    );
     const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
       entry.startsWith(".import-"),
     );
@@ -335,6 +354,171 @@ it.effect("a symlinked brain entry is a permanent refusal", () =>
     const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
     expect(isImportError(error)).toBe(true);
     if (isImportError(error)) expect(error.retryable).toBe(false);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a destination symlink is refused before completeness, stale sidecars untouched", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* makeFixture();
+
+    // Broken link: stat reports it missing, but installing over it would
+    // fail retryably forever. It is a deterministic refusal instead.
+    yield* fs.remove(fixture.destinationDatabase, { force: true });
+    yield* fs.symlink(path.join(fixture.root, "missing-target.db"), fixture.destinationDatabase);
+    yield* fs.writeFileString(`${fixture.destinationDatabase}-wal`, "stale wal");
+    const broken = yield* failureOf(fixture.importState(false));
+    expect(broken?.retryable).toBe(false);
+    expect((yield* fs.lstat(fixture.destinationDatabase)).type).toBe("SymbolicLink");
+    expect(yield* fs.readFileString(`${fixture.destinationDatabase}-wal`)).toBe("stale wal");
+
+    // A link to a complete-looking database is not a resumable snapshot.
+    yield* fs.remove(fixture.destinationDatabase, { force: true });
+    yield* fs.symlink(fixture.sourceDatabase, fixture.destinationDatabase);
+    const linked = yield* failureOf(fixture.importState(false));
+    expect(linked?.retryable).toBe(false);
+    expect(yield* readNativeState(fixture.sourceDatabase)).toBe("refreshed snapshot");
+    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
+      "previous brain",
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("refresh removes stale destination sidecars the source no longer has", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const fixture = yield* makeFixture();
+    for (const suffix of ["-wal", "-shm", "-journal"] as const) {
+      yield* fs.writeFileString(`${fixture.destinationDatabase}${suffix}`, "stale");
+    }
+    yield* fs.remove(fixture.sourceMetadata, { force: true });
+
+    expect(yield* fixture.importState(true)).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
+    for (const suffix of ["-wal", "-shm", "-journal"] as const) {
+      expect(yield* fs.exists(`${fixture.destinationDatabase}${suffix}`)).toBe(false);
+    }
+    expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a later store copy is tried when the first database cannot be copied", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* makeFixture();
+    yield* fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
+
+    const secondStore = path.join(fixture.root, "second-store");
+    const secondTranscript = path.join(
+      secondStore,
+      "brain",
+      conversationId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    yield* fs.makeDirectory(path.dirname(secondTranscript), { recursive: true });
+    yield* fs.writeFileString(secondTranscript, "{}\n");
+    const secondDatabase = path.join(secondStore, "conversations", `${conversationId}.db`);
+    yield* fs.makeDirectory(path.dirname(secondDatabase), { recursive: true });
+    yield* writeNativeState(secondDatabase, "second snapshot");
+    const secondNote = path.join(secondStore, "brain", conversationId, "notes", "note.txt");
+    yield* fs.makeDirectory(path.dirname(secondNote), { recursive: true });
+    yield* fs.writeFileString(secondNote, "second brain");
+
+    expect(
+      yield* importAntigravitySessionState({
+        stateDir: fixture.stateDir,
+        providerInstanceId,
+        conversationId,
+        sourceFilePath: fixture.transcriptPath,
+        sourceFilePaths: [fixture.transcriptPath, secondTranscript],
+        destinationCwd: fixture.destinationCwd,
+        refreshExisting: true,
+      }),
+    ).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("second snapshot");
+    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
+      "second brain",
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("an empty database retries and a layout mismatch refuses permanently", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* makeFixture();
+
+    const layout = yield* failureOf(
+      importAntigravitySessionState({
+        stateDir: fixture.stateDir,
+        providerInstanceId,
+        conversationId,
+        sourceFilePath: fixture.transcriptPath,
+        sourceFilePaths: [path.join(fixture.root, "elsewhere", "transcript.jsonl")],
+        destinationCwd: fixture.destinationCwd,
+        refreshExisting: true,
+      }),
+    );
+    expect(layout?.retryable).toBe(false);
+
+    yield* fs.truncate(fixture.sourceDatabase, 0);
+    const empty = yield* failureOf(fixture.importState(true));
+    expect(empty?.retryable).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a symlinked source database charges the target size", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* makeFixture();
+    const huge = path.join(fixture.root, "huge.db");
+    yield* fs.writeFileString(huge, "");
+    yield* fs.truncate(huge, 300 * 1024 * 1024);
+    yield* fs.remove(fixture.sourceDatabase, { force: true });
+    yield* fs.symlink(huge, fixture.sourceDatabase);
+
+    const error = yield* failureOf(fixture.importState(true));
+    expect(error?.retryable).toBe(false);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("an oversized metadata sidecar is dropped instead of read", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const fixture = yield* makeFixture();
+    yield* fs.writeFileString(
+      fixture.sourceMetadata,
+      JSON.stringify({ cwd: fixture.destinationCwd, pad: "x".repeat(1_100_000) }),
+    );
+
+    expect(yield* fixture.importState(true)).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
+    expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
   }).pipe(
     Effect.scoped,
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),

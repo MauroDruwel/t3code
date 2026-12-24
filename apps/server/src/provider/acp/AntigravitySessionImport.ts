@@ -26,10 +26,13 @@ const decodeSessionMetadata = Schema.decodeUnknownOption(SessionMetadata);
 const encodeSessionMetadata = Schema.encodeSync(SessionMetadata);
 // Bounds on one native-state copy (database, metadata, brain together).
 // Over-budget state is refused permanently; history still imports.
-export const ANTIGRAVITY_NATIVE_COPY_MAX_BYTES = 512 * 1024 * 1024;
+const ANTIGRAVITY_NATIVE_COPY_MAX_BYTES = 512 * 1024 * 1024;
 const MAX_NATIVE_COPY_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_NATIVE_COPY_ENTRIES = 10_000;
 const MAX_NATIVE_COPY_DEPTH = 32;
+// The .meta sidecar is a small JSON object; never read an unbounded one
+// into memory to rewrite its cwd.
+const MAX_METADATA_READ_BYTES = 1024 * 1024;
 
 interface NativeCopyBudget {
   bytesRemaining: number;
@@ -43,22 +46,10 @@ const chargeNativeCopy = (
   budget.bytesRemaining -= input.bytes;
   budget.entriesRemaining -= input.entries ?? 0;
   if (input.bytes > MAX_NATIVE_COPY_FILE_BYTES || budget.bytesRemaining < 0) {
-    return Effect.fail(
-      new AntigravitySessionImportError({
-        detail: "Antigravity session state exceeds the native copy size budget",
-        path: input.path,
-        retryable: false,
-      }),
-    );
+    return refuse("Antigravity session state exceeds the native copy size budget", input.path);
   }
   if (budget.entriesRemaining < 0) {
-    return Effect.fail(
-      new AntigravitySessionImportError({
-        detail: "Antigravity session state exceeds the native copy entry budget",
-        path: input.path,
-        retryable: false,
-      }),
-    );
+    return refuse("Antigravity session state exceeds the native copy entry budget", input.path);
   }
   return Effect.void;
 };
@@ -78,9 +69,41 @@ export class AntigravitySessionImportError extends Schema.TaggedError<Antigravit
   }
 }
 
+const importError = (detail: string, path: string, retryable = false, cause?: unknown) =>
+  new AntigravitySessionImportError({
+    detail,
+    path,
+    retryable,
+    ...(cause === undefined ? {} : { cause }),
+  });
+
+/** Deterministic refusal unless `retryable`: history imports, copy does not retry. */
+const refuse = (detail: string, path: string, retryable = false) =>
+  Effect.fail(importError(detail, path, retryable));
+
+const isImportError = Schema.is(AntigravitySessionImportError);
+
+const toImportError = (cause: unknown, path: string) =>
+  isImportError(cause)
+    ? cause
+    : importError("Could not copy the Antigravity session state", path, true, cause);
+
 const lstatOptional = Effect.fnUntraced(function* (target: string) {
   const fs = yield* FileSystem.FileSystem;
   return yield* fs.lstat(target).pipe(
+    Effect.asSome,
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeedNone,
+    ),
+  );
+});
+
+// Follows symbolic links: source sizes must charge the file a copy or
+// backup will actually read, not the link itself.
+const statOptional = Effect.fnUntraced(function* (target: string) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* fs.stat(target).pipe(
     Effect.asSome,
     Effect.catchIf(
       (error) => error.reason._tag === "NotFound",
@@ -110,11 +133,7 @@ const existingPath = Effect.fnUntraced(function* (input: {
   if (Option.isNone(info)) return Option.none<string>();
   const expectedType = input.kind === "file" ? "File" : "Directory";
   if (info.value.type !== expectedType) {
-    return yield* new AntigravitySessionImportError({
-      detail: `Expected an Antigravity session ${expectedType.toLowerCase()}`,
-      path: target,
-      retryable: false,
-    });
+    return yield* refuse(`Expected an Antigravity session ${expectedType.toLowerCase()}`, target);
   }
   return Option.some(target);
 });
@@ -150,28 +169,16 @@ const ensureDirectoryPath = Effect.fnUntraced(function* (input: {
       );
       const created = yield* fs.lstat(current);
       if (created.type !== "Directory") {
-        return yield* new AntigravitySessionImportError({
-          detail: "Antigravity profile path is not a directory",
-          path: current,
-          retryable: false,
-        });
+        return yield* refuse("Antigravity profile path is not a directory", current);
       }
       yield* chmodPrivate(current, 0o700);
       continue;
     }
     if (info.value.type === "SymbolicLink") {
-      return yield* new AntigravitySessionImportError({
-        detail: "Refusing Antigravity profile symbolic link",
-        path: current,
-        retryable: false,
-      });
+      return yield* refuse("Refusing Antigravity profile symbolic link", current);
     }
     if (info.value.type !== "Directory") {
-      return yield* new AntigravitySessionImportError({
-        detail: "Antigravity profile path is not a directory",
-        path: current,
-        retryable: false,
-      });
+      return yield* refuse("Antigravity profile path is not a directory", current);
     }
     // mkdir mode leaves existing directories unchanged; tighten them too.
     yield* chmodPrivate(current, 0o700);
@@ -185,20 +192,12 @@ const resolveSourceStore = Effect.fnUntraced(function* (input: {
 }) {
   const path = yield* Path.Path;
   if (!ANTIGRAVITY_SESSION_ID_PATTERN.test(input.conversationId)) {
-    return yield* new AntigravitySessionImportError({
-      detail: "Antigravity conversation id is not a UUID",
-      path: input.filePath,
-      retryable: false,
-    });
+    return yield* refuse("Antigravity conversation id is not a UUID", input.filePath);
   }
   const resolvedFilePath = path.resolve(input.filePath);
   const fileName = path.basename(resolvedFilePath);
   if (!TRANSCRIPT_FILE_NAMES.has(fileName)) {
-    return yield* new AntigravitySessionImportError({
-      detail: "Unexpected Antigravity transcript file",
-      path: resolvedFilePath,
-      retryable: false,
-    });
+    return yield* refuse("Unexpected Antigravity transcript file", resolvedFilePath);
   }
   const storeDirectory = path.dirname(
     path.dirname(path.dirname(path.dirname(path.dirname(resolvedFilePath)))),
@@ -210,11 +209,10 @@ const resolveSourceStore = Effect.fnUntraced(function* (input: {
     !ANTIGRAVITY_SESSION_ID_PATTERN.test(sourceConversationId) ||
     sourceConversationId.toLowerCase() !== input.conversationId.toLowerCase()
   ) {
-    return yield* new AntigravitySessionImportError({
-      detail: "Antigravity transcript path does not match its conversation id",
-      path: resolvedFilePath,
-      retryable: false,
-    });
+    return yield* refuse(
+      "Antigravity transcript path does not match its conversation id",
+      resolvedFilePath,
+    );
   }
   const expectedPath = path.join(
     storeDirectory,
@@ -225,11 +223,10 @@ const resolveSourceStore = Effect.fnUntraced(function* (input: {
     fileName,
   );
   if (expectedPath !== resolvedFilePath) {
-    return yield* new AntigravitySessionImportError({
-      detail: "Antigravity transcript path does not match its conversation layout",
-      path: resolvedFilePath,
-      retryable: false,
-    });
+    return yield* refuse(
+      "Antigravity transcript path does not match its conversation layout",
+      resolvedFilePath,
+    );
   }
   const transcript = yield* existingPath({
     root: storeDirectory,
@@ -237,11 +234,10 @@ const resolveSourceStore = Effect.fnUntraced(function* (input: {
     kind: "file",
   });
   if (Option.isNone(transcript)) {
-    return yield* new AntigravitySessionImportError({
-      detail: "Antigravity transcript is missing from its session store",
-      path: resolvedFilePath,
-      retryable: false,
-    });
+    return yield* refuse(
+      "Antigravity transcript is missing from its session store",
+      resolvedFilePath,
+    );
   }
   return { storeDirectory, conversationId: sourceConversationId };
 });
@@ -295,6 +291,29 @@ const hasCompleteDestinationSession = Effect.fn(
   return Option.isSome(brain);
 });
 
+// Destination leaves are never followed or replaced through a link,
+// including a broken one (which stat would report as missing and the
+// install would then fail on, retryably, forever). Checked before any
+// completeness shortcut can accept a linked snapshot as resumable.
+const refuseDestinationSymlinks = Effect.fnUntraced(function* (
+  profileRoot: string,
+  conversationId: string,
+) {
+  const path = yield* Path.Path;
+  const leaves = [
+    ...CONVERSATION_DATABASE_SUFFIXES.map((suffix) =>
+      path.join(profileRoot, "antigravity-acp", "conversations", `${conversationId}${suffix}`),
+    ),
+    path.join(profileRoot, "antigravity-acp", "brain", conversationId),
+  ];
+  for (const leaf of leaves) {
+    const info = yield* lstatOptional(leaf);
+    if (Option.isSome(info) && info.value.type === "SymbolicLink") {
+      return yield* refuse("Refusing Antigravity profile symbolic link", leaf);
+    }
+  }
+});
+
 const backupConversationDatabase = Effect.fnUntraced(function* (input: {
   readonly source: string;
   readonly destination: string;
@@ -310,12 +329,12 @@ const backupConversationDatabase = Effect.fnUntraced(function* (input: {
       }
     },
     catch: (cause) =>
-      new AntigravitySessionImportError({
-        detail: "Could not back up the Antigravity conversation database",
-        path: input.source,
-        retryable: true,
+      importError(
+        "Could not back up the Antigravity conversation database",
+        input.source,
+        true,
         cause,
-      }),
+      ),
   });
 });
 
@@ -334,11 +353,10 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
   while (pending.length > 0) {
     const current = pending.pop()!;
     if (current.depth > MAX_NATIVE_COPY_DEPTH) {
-      return yield* new AntigravitySessionImportError({
-        detail: "Antigravity session state exceeds the native copy depth budget",
-        path: current.source,
-        retryable: false,
-      });
+      return yield* refuse(
+        "Antigravity session state exceeds the native copy depth budget",
+        current.source,
+      );
     }
     yield* chargeNativeCopy(input.budget, { bytes: 0, entries: 1, path: current.source });
     yield* fs.makeDirectory(current.destination, { mode: 0o700 });
@@ -348,11 +366,7 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
       const to = path.join(current.destination, entry.name);
       const info = yield* fs.lstat(from);
       if (info.type === "SymbolicLink") {
-        return yield* new AntigravitySessionImportError({
-          detail: "Refusing Antigravity session symbolic link",
-          path: from,
-          retryable: false,
-        });
+        return yield* refuse("Refusing Antigravity session symbolic link", from);
       }
       if (info.type === "Directory") {
         pending.push({ source: from, destination: to, depth: current.depth + 1 });
@@ -367,11 +381,7 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
         yield* fs.copyFile(from, to);
         yield* chmodPrivate(to, 0o600);
       } else {
-        return yield* new AntigravitySessionImportError({
-          detail: "Refusing unsupported Antigravity session entry",
-          path: from,
-          retryable: false,
-        });
+        return yield* refuse("Refusing unsupported Antigravity session entry", from);
       }
     }
   }
@@ -397,80 +407,63 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     if (!ANTIGRAVITY_SESSION_ID_PATTERN.test(input.conversationId)) {
-      return yield* new AntigravitySessionImportError({
-        detail: "Antigravity conversation id is not a UUID",
-        path: input.sourceFilePath,
-        retryable: false,
-      });
+      return yield* refuse("Antigravity conversation id is not a UUID", input.sourceFilePath);
     }
 
-    let sourceStoreDirectory: string | undefined;
-    let sourceConversationId: string | undefined;
-    let sourceDatabasePath: string | undefined;
+    // Every store copy with a native database is a candidate, in the
+    // scanner's preference order: a copy that cannot be copied must not
+    // hide a usable one in another store.
+    interface SourceCandidate {
+      readonly storeDirectory: string;
+      readonly conversationId: string;
+      readonly databasePath: string;
+    }
+    const candidates: Array<SourceCandidate> = [];
+    const collectionFailures: Array<AntigravitySessionImportError> = [];
+    let missingDatabase = false;
     for (const sourceFilePath of input.sourceFilePaths ?? [input.sourceFilePath]) {
       const source = yield* resolveSourceStore({
         conversationId: input.conversationId,
         filePath: sourceFilePath,
-      }).pipe(Effect.option);
-      if (Option.isNone(source)) continue;
+      }).pipe(Effect.result);
+      if (source._tag === "Failure") {
+        collectionFailures.push(toImportError(source.failure, sourceFilePath));
+        continue;
+      }
       const database = yield* existingPath({
-        root: source.value.storeDirectory,
-        segments: ["conversations", `${source.value.conversationId}.db`],
+        root: source.success.storeDirectory,
+        segments: ["conversations", `${source.success.conversationId}.db`],
         kind: "file",
-      }).pipe(Effect.orElseSucceed(() => Option.none<string>()));
-      if (Option.isNone(database)) continue;
-      sourceStoreDirectory = source.value.storeDirectory;
-      sourceConversationId = source.value.conversationId;
-      sourceDatabasePath = database.value;
-      break;
-    }
-    if (
-      sourceStoreDirectory === undefined ||
-      sourceConversationId === undefined ||
-      sourceDatabasePath === undefined
-    ) {
-      return false;
-    }
-    for (const suffix of [".db-wal", ".db-shm", ".db-journal"] as const) {
-      yield* existingPath({
-        root: sourceStoreDirectory,
-        segments: ["conversations", `${sourceConversationId}${suffix}`],
-        kind: "file",
+      }).pipe(Effect.result);
+      if (database._tag === "Failure") {
+        collectionFailures.push(toImportError(database.failure, sourceFilePath));
+        continue;
+      }
+      if (Option.isNone(database.success)) {
+        // The database may still appear; that copy stays retryable.
+        missingDatabase = true;
+        continue;
+      }
+      candidates.push({
+        storeDirectory: source.success.storeDirectory,
+        conversationId: source.success.conversationId,
+        databasePath: database.success.value,
       });
     }
-    const sourceMetadata = yield* existingPath({
-      root: sourceStoreDirectory,
-      segments: ["conversations", `${sourceConversationId}.meta`],
-      kind: "file",
-    });
-    const sourceBrain = yield* existingPath({
-      root: sourceStoreDirectory,
-      segments: ["brain", sourceConversationId],
-      kind: "directory",
-    });
-    // Charge the database (with its WAL, which the backup folds in) and the
-    // metadata against the copy budget before staging anything; the brain
-    // tree is charged entry by entry while it copies.
-    const budget: NativeCopyBudget = {
-      bytesRemaining: ANTIGRAVITY_NATIVE_COPY_MAX_BYTES,
-      entriesRemaining: MAX_NATIVE_COPY_ENTRIES,
-    };
-    let databaseBytes = Number((yield* fs.lstat(sourceDatabasePath)).size);
-    for (const suffix of [".db-wal", ".db-journal"] as const) {
-      const sidecar = yield* lstatOptional(
-        path.join(sourceStoreDirectory, "conversations", `${sourceConversationId}${suffix}`),
+    if (candidates.length === 0) {
+      if (missingDatabase || collectionFailures.some((failure) => failure.retryable)) {
+        return false;
+      }
+      // No copy can ever be copied (layout/id mismatch in every store):
+      // deterministic, so the importer records history only.
+      return yield* (
+        collectionFailures[0] ??
+        importError(
+          "Antigravity transcript path does not match its conversation layout",
+          input.sourceFilePath,
+        )
       );
-      if (Option.isSome(sidecar)) databaseBytes += Number(sidecar.value.size);
     }
-    yield* chargeNativeCopy(budget, { bytes: databaseBytes, entries: 1, path: sourceDatabasePath });
-    if (Option.isSome(sourceMetadata)) {
-      yield* chargeNativeCopy(budget, {
-        bytes: Number((yield* fs.lstat(sourceMetadata.value)).size),
-        entries: 1,
-        path: sourceMetadata.value,
-      });
-    }
-
     const directories = yield* resolveAntigravityInstanceDirectories(
       input.stateDir,
       input.providerInstanceId,
@@ -485,11 +478,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       profileRelative.startsWith("..") ||
       path.isAbsolute(profileRelative)
     ) {
-      return yield* new AntigravitySessionImportError({
-        detail: "Antigravity profile directory escapes the state directory",
-        path: directories.profile,
-        retryable: false,
-      });
+      return yield* refuse(
+        "Antigravity profile directory escapes the state directory",
+        directories.profile,
+      );
     }
     const profileSegments = profileRelative.split(path.sep);
     const profileRoot = yield* ensureDirectoryPath({
@@ -509,156 +501,263 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       root: stateDirRoot,
       segments: [...acpSegments, "brain"],
     });
-    if (
-      input.refreshExisting !== true &&
-      (yield* hasCompleteDestinationSession({
-        profileRoot,
-        conversationId: input.conversationId,
-        sourceHasBrain: Option.isSome(sourceBrain),
-      }))
-    ) {
-      return true;
-    }
+    yield* refuseDestinationSymlinks(profileRoot, input.conversationId);
 
-    return yield* Effect.scoped(
-      Effect.gen(function* () {
-        const stagingDirectory = yield* fs.makeTempDirectoryScoped({
-          directory: acpDirectory,
-          prefix: `.import-${input.conversationId}-`,
+    const attemptCopy = Effect.fnUntraced(function* (candidate: SourceCandidate) {
+      for (const suffix of [".db-wal", ".db-shm", ".db-journal"] as const) {
+        yield* existingPath({
+          root: candidate.storeDirectory,
+          segments: ["conversations", `${candidate.conversationId}${suffix}`],
+          kind: "file",
         });
-        yield* chmodPrivate(stagingDirectory, 0o700);
-        const stagedConversationsDirectory = path.join(stagingDirectory, "conversations");
-        yield* fs.makeDirectory(stagedConversationsDirectory, { recursive: true, mode: 0o700 });
-        yield* chmodPrivate(stagedConversationsDirectory, 0o700);
-        const stagedDatabase = path.join(
-          stagedConversationsDirectory,
-          `${input.conversationId}.db`,
+      }
+      const sourceMetadata = yield* existingPath({
+        root: candidate.storeDirectory,
+        segments: ["conversations", `${candidate.conversationId}.meta`],
+        kind: "file",
+      });
+      const sourceBrain = yield* existingPath({
+        root: candidate.storeDirectory,
+        segments: ["brain", candidate.conversationId],
+        kind: "directory",
+      });
+      // Charge the database (with its WAL, which the backup folds in) and the
+      // metadata against the copy budget before staging anything; the brain
+      // tree is charged entry by entry while it copies.
+      const budget: NativeCopyBudget = {
+        bytesRemaining: ANTIGRAVITY_NATIVE_COPY_MAX_BYTES,
+        entriesRemaining: MAX_NATIVE_COPY_ENTRIES,
+      };
+      // stat, not lstat: a symlinked database/metadata charges the file
+      // the backup/copy will actually read.
+      const databaseFileBytes = Number((yield* fs.stat(candidate.databasePath)).size);
+      if (databaseFileBytes === 0) {
+        // An empty database is still being created; retry like a missing one.
+        return yield* refuse(
+          "Antigravity conversation database is empty",
+          candidate.databasePath,
+          true,
         );
-        yield* backupConversationDatabase({
-          source: sourceDatabasePath,
-          destination: stagedDatabase,
-        });
-        for (const suffix of [".db-wal", ".db-shm", ".db-journal"] as const) {
-          yield* fs.remove(`${stagedDatabase}${suffix}`, { force: true });
-        }
-        // The backup can outgrow the charged source size (a WAL checkpoint
-        // rewrites pages); refuse an over-budget result before installing.
-        if (Number((yield* fs.lstat(stagedDatabase)).size) > ANTIGRAVITY_NATIVE_COPY_MAX_BYTES) {
-          return yield* new AntigravitySessionImportError({
-            detail: "Antigravity session state exceeds the native copy size budget",
-            path: sourceDatabasePath,
-            retryable: false,
-          });
-        }
-        yield* chmodPrivate(stagedDatabase, 0o600);
-        let stagedMetadata: string | undefined;
-        if (Option.isSome(sourceMetadata)) {
-          const target = path.join(stagedConversationsDirectory, `${input.conversationId}.meta`);
-          if (input.destinationCwd === undefined) {
-            yield* fs.copyFile(sourceMetadata.value, target);
-            stagedMetadata = target;
-          } else {
-            // Rewrite the recorded cwd to the destination workspace,
-            // keeping any other fields. A sidecar that is not a JSON
-            // object cannot be matched on resume anyway, so drop it and
-            // let the database workspace URIs decide instead.
-            const parsed = decodeSessionMetadata(yield* fs.readFileString(sourceMetadata.value));
-            if (Option.isSome(parsed)) {
-              yield* fs.writeFileString(
-                target,
-                encodeSessionMetadata({ ...parsed.value, cwd: input.destinationCwd }),
-              );
-              stagedMetadata = target;
-            }
-          }
-          if (stagedMetadata !== undefined) yield* chmodPrivate(stagedMetadata, 0o600);
-        }
-        let stagedBrain: string | undefined;
-        if (Option.isSome(sourceBrain)) {
-          yield* fs.makeDirectory(path.join(stagingDirectory, "brain"), {
-            mode: 0o700,
-          });
-          yield* chmodPrivate(path.join(stagingDirectory, "brain"), 0o700);
-          stagedBrain = path.join(stagingDirectory, "brain", input.conversationId);
-          yield* copyBrainDirectory({
-            source: sourceBrain.value,
-            destination: stagedBrain,
-            budget,
-          });
-        }
-        const existingPaths = yield* destinationSessionPaths(profileRoot, input.conversationId);
-        // Recheck after staging: a complete snapshot that appeared while
-        // copying wins; a partial one is completed by this install.
-        if (
-          input.refreshExisting !== true &&
-          (yield* hasCompleteDestinationSession({
-            profileRoot,
-            conversationId: input.conversationId,
-            sourceHasBrain: Option.isSome(sourceBrain),
-          }))
-        ) {
-          return true;
-        }
-
-        const finalDatabase = path.join(conversationsDirectory, `${input.conversationId}.db`);
-        const finalMetadata =
-          stagedMetadata === undefined
-            ? undefined
-            : path.join(conversationsDirectory, `${input.conversationId}.meta`);
-        const finalBrain =
-          stagedBrain === undefined ? undefined : path.join(brainDirectory, input.conversationId);
-        // Replace in place: delete the previous snapshot, then install the
-        // staged one. The source store is untouched, so a failed install
-        // only needs its partial files removed; the importer leaves the
-        // transcript unrecorded and a later pass copies again.
-        const createdPaths: Array<string> = [];
-        const install = Effect.uninterruptible(
-          Effect.gen(function* () {
-            // Never recursively delete through a symbolic link; check
-            // every destination path before deleting any of them.
-            for (const destinationPath of existingPaths) {
-              if ((yield* fs.lstat(destinationPath)).type === "SymbolicLink") {
-                return yield* new AntigravitySessionImportError({
-                  detail: "Refusing Antigravity profile symbolic link",
-                  path: destinationPath,
-                  retryable: false,
-                });
-              }
-            }
-            for (const destinationPath of existingPaths) {
-              yield* fs.remove(destinationPath, { recursive: true, force: true });
-            }
-            yield* fs.link(stagedDatabase, finalDatabase);
-            createdPaths.push(finalDatabase);
-            if (stagedMetadata !== undefined && finalMetadata !== undefined) {
-              yield* fs.link(stagedMetadata, finalMetadata);
-              createdPaths.push(finalMetadata);
-            }
-            if (stagedBrain !== undefined && finalBrain !== undefined) {
-              yield* fs.rename(stagedBrain, finalBrain);
-              createdPaths.push(finalBrain);
-            }
-          }),
-        );
-        yield* install.pipe(
-          Effect.onError(() =>
-            Effect.forEach(createdPaths.toReversed(), (createdPath) =>
-              fs
-                .remove(createdPath, { recursive: true, force: true })
-                .pipe(
-                  Effect.catch((cause) =>
-                    Effect.logWarning(
-                      "Could not remove partially installed Antigravity session state.",
-                      { path: createdPath, cause },
-                    ),
-                  ),
-                ),
-            ).pipe(Effect.asVoid),
+      }
+      let databaseBytes = databaseFileBytes;
+      for (const suffix of [".db-wal", ".db-journal"] as const) {
+        const sidecar = yield* statOptional(
+          path.join(
+            candidate.storeDirectory,
+            "conversations",
+            `${candidate.conversationId}${suffix}`,
           ),
         );
+        if (Option.isSome(sidecar)) databaseBytes += Number(sidecar.value.size);
+      }
+      yield* chargeNativeCopy(budget, {
+        bytes: databaseBytes,
+        entries: 1,
+        path: candidate.databasePath,
+      });
+      let metadataBytes = 0;
+      if (Option.isSome(sourceMetadata)) {
+        metadataBytes = Number((yield* fs.stat(sourceMetadata.value)).size);
+        yield* chargeNativeCopy(budget, {
+          bytes: metadataBytes,
+          entries: 1,
+          path: sourceMetadata.value,
+        });
+      }
+
+      if (
+        input.refreshExisting !== true &&
+        (yield* hasCompleteDestinationSession({
+          profileRoot,
+          conversationId: input.conversationId,
+          sourceHasBrain: Option.isSome(sourceBrain),
+        }))
+      ) {
         return true;
-      }),
-    );
+      }
+
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const stagingDirectory = yield* fs.makeTempDirectoryScoped({
+            directory: acpDirectory,
+            prefix: `.import-${input.conversationId}-`,
+          });
+          yield* chmodPrivate(stagingDirectory, 0o700);
+          const stagedConversationsDirectory = path.join(stagingDirectory, "conversations");
+          yield* fs.makeDirectory(stagedConversationsDirectory, { recursive: true, mode: 0o700 });
+          yield* chmodPrivate(stagedConversationsDirectory, 0o700);
+          const stagedDatabase = path.join(
+            stagedConversationsDirectory,
+            `${input.conversationId}.db`,
+          );
+          yield* backupConversationDatabase({
+            source: candidate.databasePath,
+            destination: stagedDatabase,
+          });
+          for (const suffix of [".db-wal", ".db-shm", ".db-journal"] as const) {
+            yield* fs.remove(`${stagedDatabase}${suffix}`, { force: true });
+          }
+          // The backup can outgrow the charged source size (a WAL checkpoint
+          // rewrites pages); recheck the staged result against the per-file
+          // cap and the budget that remains before installing.
+          const stagedDatabaseBytes = Number((yield* fs.stat(stagedDatabase)).size);
+          if (stagedDatabaseBytes === 0) {
+            return yield* refuse(
+              "Antigravity conversation database is empty",
+              candidate.databasePath,
+              true,
+            );
+          }
+          if (
+            stagedDatabaseBytes > MAX_NATIVE_COPY_FILE_BYTES ||
+            stagedDatabaseBytes - databaseBytes > budget.bytesRemaining
+          ) {
+            return yield* refuse(
+              "Antigravity session state exceeds the native copy size budget",
+              candidate.databasePath,
+            );
+          }
+          yield* chmodPrivate(stagedDatabase, 0o600);
+          let stagedMetadata: string | undefined;
+          if (Option.isSome(sourceMetadata)) {
+            const target = path.join(stagedConversationsDirectory, `${input.conversationId}.meta`);
+            if (input.destinationCwd === undefined) {
+              yield* fs.copyFile(sourceMetadata.value, target);
+              stagedMetadata = target;
+            } else if (metadataBytes > MAX_METADATA_READ_BYTES) {
+              // Too large to read for a cwd rewrite; drop it like an
+              // unparsable sidecar and let the database URIs decide.
+            } else {
+              // Rewrite the recorded cwd to the destination workspace,
+              // keeping any other fields. A sidecar that is not a JSON
+              // object cannot be matched on resume anyway, so drop it and
+              // let the database workspace URIs decide instead.
+              const parsed = decodeSessionMetadata(yield* fs.readFileString(sourceMetadata.value));
+              if (Option.isSome(parsed)) {
+                yield* fs.writeFileString(
+                  target,
+                  encodeSessionMetadata({ ...parsed.value, cwd: input.destinationCwd }),
+                );
+                stagedMetadata = target;
+              }
+            }
+            if (stagedMetadata !== undefined) yield* chmodPrivate(stagedMetadata, 0o600);
+          }
+          let stagedBrain: string | undefined;
+          if (Option.isSome(sourceBrain)) {
+            yield* fs.makeDirectory(path.join(stagingDirectory, "brain"), {
+              mode: 0o700,
+            });
+            yield* chmodPrivate(path.join(stagingDirectory, "brain"), 0o700);
+            stagedBrain = path.join(stagingDirectory, "brain", input.conversationId);
+            yield* copyBrainDirectory({
+              source: sourceBrain.value,
+              destination: stagedBrain,
+              budget,
+            });
+          }
+          const existingPaths = yield* destinationSessionPaths(profileRoot, input.conversationId);
+          // Recheck after staging: a complete snapshot that appeared while
+          // copying wins; a partial one is completed by this install.
+          if (
+            input.refreshExisting !== true &&
+            (yield* hasCompleteDestinationSession({
+              profileRoot,
+              conversationId: input.conversationId,
+              sourceHasBrain: Option.isSome(sourceBrain),
+            }))
+          ) {
+            return true;
+          }
+
+          const finalDatabase = path.join(conversationsDirectory, `${input.conversationId}.db`);
+          const finalMetadata =
+            stagedMetadata === undefined
+              ? undefined
+              : path.join(conversationsDirectory, `${input.conversationId}.meta`);
+          const finalBrain =
+            stagedBrain === undefined ? undefined : path.join(brainDirectory, input.conversationId);
+          // Rename the previous snapshot aside into staging, then install.
+          // A failed install removes its partial files and renames the
+          // previous snapshot back; on success staging cleanup deletes it,
+          // including stale sidecars the new snapshot does not replace.
+          const createdPaths: Array<string> = [];
+          const movedAside: Array<{ readonly from: string; readonly to: string }> = [];
+          const install = Effect.uninterruptible(
+            Effect.gen(function* () {
+              // Never move or delete through a symbolic link; check every
+              // destination path before touching any of them.
+              for (const destinationPath of existingPaths) {
+                if ((yield* fs.lstat(destinationPath)).type === "SymbolicLink") {
+                  return yield* refuse(
+                    "Refusing Antigravity profile symbolic link",
+                    destinationPath,
+                  );
+                }
+              }
+              for (const [index, destinationPath] of existingPaths.entries()) {
+                const aside = path.join(
+                  stagingDirectory,
+                  `previous-${index}-${path.basename(destinationPath)}`,
+                );
+                yield* fs.rename(destinationPath, aside);
+                movedAside.push({ from: destinationPath, to: aside });
+              }
+              yield* fs.link(stagedDatabase, finalDatabase);
+              createdPaths.push(finalDatabase);
+              if (stagedMetadata !== undefined && finalMetadata !== undefined) {
+                yield* fs.link(stagedMetadata, finalMetadata);
+                createdPaths.push(finalMetadata);
+              }
+              if (stagedBrain !== undefined && finalBrain !== undefined) {
+                yield* fs.rename(stagedBrain, finalBrain);
+                createdPaths.push(finalBrain);
+              }
+            }),
+          );
+          yield* install.pipe(
+            Effect.onError(() =>
+              Effect.gen(function* () {
+                for (const createdPath of createdPaths.toReversed()) {
+                  yield* fs
+                    .remove(createdPath, { recursive: true, force: true })
+                    .pipe(
+                      Effect.catch((cause) =>
+                        Effect.logWarning(
+                          "Could not remove partially installed Antigravity session state.",
+                          { path: createdPath, cause },
+                        ),
+                      ),
+                    );
+                }
+                for (const { from, to } of movedAside.toReversed()) {
+                  yield* fs.rename(to, from).pipe(
+                    Effect.catch((cause) =>
+                      Effect.logWarning("Could not restore previous Antigravity session state.", {
+                        path: from,
+                        cause,
+                      }),
+                    ),
+                  );
+                }
+              }),
+            ),
+          );
+          return true;
+        }),
+      );
+    });
+
+    const attemptFailures: Array<AntigravitySessionImportError> = [];
+    for (const candidate of candidates) {
+      const result = yield* attemptCopy(candidate).pipe(Effect.result);
+      if (result._tag === "Success") return result.success;
+      attemptFailures.push(toImportError(result.failure, candidate.databasePath));
+    }
+    const retryable = attemptFailures.find((failure) => failure.retryable);
+    if (retryable !== undefined) return yield* retryable;
+    if (missingDatabase) return false;
+    return yield* attemptFailures[0]!;
   },
 );
 
@@ -689,16 +788,15 @@ export const importAntigravitySessionState = (input: AntigravitySessionImportInp
           // Filesystem failures are transient or fixable: typed, retryable.
           Effect.catchIf(PlatformError.isPlatformError, (cause) =>
             Effect.fail(
-              new AntigravitySessionImportError({
-                detail: "Could not copy the Antigravity session state",
-                path:
-                  cause.reason._tag !== "BadArgument" &&
+              importError(
+                "Could not copy the Antigravity session state",
+                cause.reason._tag !== "BadArgument" &&
                   typeof cause.reason.pathOrDescriptor === "string"
-                    ? cause.reason.pathOrDescriptor
-                    : input.sourceFilePath,
-                retryable: true,
+                  ? cause.reason.pathOrDescriptor
+                  : input.sourceFilePath,
+                true,
                 cause,
-              }),
+              ),
             ),
           ),
         ),
