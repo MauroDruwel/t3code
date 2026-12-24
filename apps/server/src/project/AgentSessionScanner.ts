@@ -368,7 +368,13 @@ interface RawCandidate {
     readonly sessionId?: string | undefined;
     readonly nativeSessionId?: string | undefined;
     readonly title?: string | undefined;
+    readonly fallbackTranscripts?: ReadonlyArray<TranscriptFallback> | undefined;
   }>;
+}
+
+interface TranscriptFallback {
+  readonly filePath: string;
+  readonly mtimeMs: number;
 }
 
 interface TranscriptCandidate {
@@ -382,6 +388,9 @@ interface TranscriptCandidate {
   readonly sessionId?: string | undefined;
   readonly nativeSessionId?: string | undefined;
   readonly title?: string | undefined;
+  // Other copies of the same conversation, in preference order. Import tries
+  // them when the preferred copy is unreadable or holds no user message.
+  readonly fallbackTranscripts?: ReadonlyArray<TranscriptFallback> | undefined;
 }
 
 interface MetadataReadBudget {
@@ -2272,11 +2281,15 @@ export const make = Effect.gen(function* () {
     return { transcripts, truncated, operationsUsed: operationBudget - operationsRemaining };
   });
 
+  // transcript_full.jsonl is preferred over the compact transcript.jsonl, but
+  // the compact copy stays available as a fallback when the full one is
+  // corrupt or holds no user message.
   const resolveAntigravityTranscriptPath = Effect.fnUntraced(function* (
     storeDir: string,
     conversationId: string,
   ) {
     const logsDir = path.join(storeDir, "brain", conversationId, ".system_generated", "logs");
+    const copies: Array<{ filePath: string; stats: FileSystem.File.Info }> = [];
     for (const fileName of ["transcript_full.jsonl", "transcript.jsonl"] as const) {
       const filePath = path.join(logsDir, fileName);
       const stats = yield* statOption(filePath);
@@ -2286,10 +2299,25 @@ export const make = Effect.gen(function* () {
         Number(stats.value.size) > 0 &&
         Option.isSome(stats.value.mtime)
       ) {
-        return { filePath, stats: stats.value };
+        copies.push({ filePath, stats: stats.value });
       }
     }
-    return null;
+    const [primary, fallback] = copies;
+    if (primary === undefined) return null;
+    return {
+      ...primary,
+      ...(fallback === undefined
+        ? {}
+        : {
+            fallback: {
+              filePath: fallback.filePath,
+              mtimeMs: Option.match(fallback.stats.mtime, {
+                onNone: () => 0,
+                onSome: (mtime) => mtime.getTime(),
+              }),
+            },
+          }),
+    };
   });
 
   const isExistingDirectory = (target: string) =>
@@ -2335,44 +2363,82 @@ export const make = Effect.gen(function* () {
     let truncated = false;
     const transcripts: Array<TranscriptCandidate> = [];
     const seenPaths = new Map<string, number>();
+    // Transcripts whose title came from a summary database. A summary title
+    // reflects /rename, so it beats a history title for the same file.
+    const summaryTitlePaths = new Set<string>();
 
-    const addTranscript = Effect.fnUntraced(function* (
-      storeDir: string,
-      conversationId: string,
-      cwd: string,
-      title: string | undefined,
-    ) {
+    interface AntigravityEntry {
+      readonly storeDir: string;
+      readonly conversationId: string;
+      // Workspace candidates in recorded order; the first one that exists on
+      // this host wins, so a stale first entry cannot hide the conversation.
+      readonly cwdCandidates: ReadonlyArray<string>;
+      readonly title: string | undefined;
+      readonly titleFromSummary: boolean;
+    }
+
+    const addTranscript = Effect.fnUntraced(function* (entry: AntigravityEntry) {
+      const { storeDir, conversationId, title } = entry;
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conversationId)) {
         return;
       }
-      if (isUncPath(cwd) || cwd.length > 8192) return;
+      const cwdCandidates = entry.cwdCandidates.filter(
+        (cwd) => !isUncPath(cwd) && cwd.length <= 8192,
+      );
+      if (cwdCandidates.length === 0) return;
       // Reserve for both transcript stats.
       if (operationsRemaining < 2) {
         truncated = true;
         return;
+      }
+      let cwd = cwdCandidates[0]!;
+      if (cwdCandidates.length > 1) {
+        for (const candidate of cwdCandidates) {
+          if (operationsRemaining <= 2) {
+            // The remaining candidates went unchecked, so this workspace is a guess.
+            truncated = true;
+            break;
+          }
+          operationsRemaining -= 1;
+          if (yield* isExistingDirectory(candidate)) {
+            cwd = candidate;
+            break;
+          }
+        }
       }
       operationsRemaining -= 2;
       const found = yield* resolveAntigravityTranscriptPath(storeDir, conversationId);
       if (found === null) return;
       const seenIndex = seenPaths.get(found.filePath);
       if (seenIndex !== undefined) {
-        // The same transcript can be listed twice (for example by the CLI
-        // summary database and history.jsonl). Keep the first title, fill a
-        // missing one, and only let a later workspace replace the first when
-        // the first is gone from this host and the later one exists.
+        // Listed twice (summary database and history.jsonl): a summary title
+        // replaces a history one, and a later workspace only replaces a
+        // missing first one when it exists.
         const existing = transcripts[seenIndex]!;
         let merged = existing;
-        if (merged.title === undefined && title !== undefined) {
+        if (
+          title !== undefined &&
+          (merged.title === undefined ||
+            (entry.titleFromSummary && !summaryTitlePaths.has(found.filePath)))
+        ) {
           merged = { ...merged, title };
+          if (entry.titleFromSummary) summaryTitlePaths.add(found.filePath);
         }
-        if (cwd !== existing.cwd && operationsRemaining >= 2) {
-          operationsRemaining -= 2;
-          merged = { ...merged, cwd: yield* pickExistingCwd(existing.cwd ?? "", cwd) };
+        if (cwd !== existing.cwd) {
+          if (operationsRemaining >= 2) {
+            operationsRemaining -= 2;
+            merged = { ...merged, cwd: yield* pickExistingCwd(existing.cwd ?? cwd, cwd) };
+          } else {
+            truncated = true;
+          }
         }
         transcripts[seenIndex] = merged;
         return;
       }
       seenPaths.set(found.filePath, transcripts.length);
+      if (title !== undefined && entry.titleFromSummary) {
+        summaryTitlePaths.add(found.filePath);
+      }
       transcripts.push({
         filePath: found.filePath,
         mtimeMs: Option.match(found.stats.mtime, {
@@ -2386,8 +2452,16 @@ export const make = Effect.gen(function* () {
         sessionId: conversationId.toLowerCase(),
         nativeSessionId: conversationId,
         ...(title ? { title } : {}),
+        ...(found.fallback === undefined ? {} : { fallbackTranscripts: [found.fallback] }),
       });
     });
+
+    // Collect every store's entries first, then add them round-robin: one
+    // large store must not spend the whole budget before the others are read.
+    // Each entry costs at least the two transcript stats, so no store needs
+    // more entries than half the budget.
+    const entryCap = Math.max(Math.ceil(operationBudget / 2), 0);
+    const queues: Array<Array<AntigravityEntry>> = [];
 
     for (const storeName of [
       "antigravity",
@@ -2401,7 +2475,6 @@ export const make = Effect.gen(function* () {
       const dbPath = path.join(storeDir, "conversation_summaries.db");
       const dbStats = yield* statOption(dbPath);
       if (Option.isNone(dbStats) || dbStats.value.type !== "File") continue;
-      const rowLimit = Math.max(operationsRemaining, 0);
       // Cap every column in SQL and iterate under a byte budget: the
       // summary database is another program's file, and one row must not
       // be able to allocate unbounded title/workspace strings.
@@ -2420,8 +2493,8 @@ export const make = Effect.gen(function* () {
                 "substr(parent_conversation_id, 1, 64) AS parent_conversation_id " +
                 "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?",
             );
-            for (const row of statement.iterate(rowLimit + 1)) {
-              if (rows.length > rowLimit) {
+            for (const row of statement.iterate(entryCap + 1)) {
+              if (rows.length > entryCap) {
                 overflow = true;
                 break;
               }
@@ -2451,13 +2524,9 @@ export const make = Effect.gen(function* () {
           }).pipe(Effect.as({ rows: [] as Array<unknown>, overflow: false }));
         }),
       );
-      const rows = summaryRead.rows;
-      if (summaryRead.overflow || rows.length > rowLimit) truncated = true;
-      for (const rawRow of rows) {
-        if (operationsRemaining <= 0) {
-          truncated = true;
-          break;
-        }
+      if (summaryRead.overflow || summaryRead.rows.length > entryCap) truncated = true;
+      const queue: Array<AntigravityEntry> = [];
+      for (const rawRow of summaryRead.rows) {
         const decodedRow = decodeAntigravitySummaryRow(rawRow);
         if (Option.isNone(decodedRow)) continue;
         const row = decodedRow.value;
@@ -2466,136 +2535,174 @@ export const make = Effect.gen(function* () {
         }
         const conversationId = row.conversation_id?.trim() ?? "";
         if (conversationId.length === 0) continue;
-        let cwd: string | null = null;
+        let cwdCandidates: Array<string> = [];
         if (row.workspace_uris?.trim()) {
           const uris = decodeAntigravityWorkspaceUrisJson(row.workspace_uris);
           if (Option.isSome(uris)) {
             const values = Array.isArray(uris.value) ? uris.value.slice(0, 16) : [uris.value];
-            for (const uri of values) {
-              cwd = parseFileUriPath(uri);
-              if (cwd !== null) break;
-            }
+            cwdCandidates = [
+              ...new Set(
+                values.flatMap((uri) => Option.toArray(Option.fromNullOr(parseFileUriPath(uri)))),
+              ),
+            ];
           } else if (!row.workspace_uris.trim().startsWith("[")) {
             // Not a JSON array: a bare file URI recorded directly.
-            cwd = parseFileUriPath(row.workspace_uris.trim());
+            cwdCandidates = Option.toArray(
+              Option.fromNullOr(parseFileUriPath(row.workspace_uris.trim())),
+            );
           }
         }
-        if (cwd === null) continue;
+        if (cwdCandidates.length === 0) continue;
         const title =
           typeof row.title === "string" && row.title.trim().length > 0
             ? graphemePrefix(row.title.trim().split("\n", 1)[0] ?? "", 100).trim() || undefined
             : undefined;
-        yield* addTranscript(storeDir, conversationId, cwd, title);
+        queue.push({ storeDir, conversationId, cwdCandidates, title, titleFromSummary: true });
       }
+      if (queue.length > 0) queues.push(queue);
     }
 
     const cliDir = path.join(geminiHome, "antigravity-cli");
     const historyPath = path.join(cliDir, "history.jsonl");
     const historyStats = yield* statOption(historyPath);
     if (Option.isSome(historyStats) && historyStats.value.type === "File") {
-      if (operationsRemaining <= 0) {
-        if (Number(historyStats.value.size) > 0) truncated = true;
-      } else {
-        const contents = yield* Effect.scoped(
-          Effect.gen(function* () {
-            const file = yield* fileSystem.open(historyPath, { flag: "r" });
-            const size = Number((yield* file.stat).size);
-            const start = Math.max(0, size - MAX_CODEX_SESSION_INDEX_BYTES - 1);
-            if (start > 0) truncated = true;
-            yield* file.seek(BigInt(start), "start");
-            const bytes = yield* file.readAlloc(size - start);
-            const text = Option.match(bytes, {
-              onNone: () => "",
-              onSome: (value) => new TextDecoder().decode(value),
-            });
-            if (start === 0) return text;
-            const newline = text.indexOf("\n");
-            return newline === -1 ? "" : text.slice(newline + 1);
-          }),
-        ).pipe(Effect.orElseSucceed(() => ""));
-        const cliConversations = new Map<
-          string,
-          { conversationId: string; cwd: string; title: string | undefined }
-        >();
-        for (const line of contents.split("\n")) {
-          if (line.trim().length === 0) continue;
-          {
-            const entry = decodeAntigravityCliHistoryEntry(line);
-            if (Option.isNone(entry)) continue;
-            const conversationId = entry.value.conversationId?.trim() ?? "";
-            const workspace = entry.value.workspace?.trim() ?? "";
-            const cwd =
-              parseFileUriPath(workspace) ??
-              (workspace.toLowerCase().startsWith("file://") || isUncPath(workspace)
-                ? ""
-                : workspace);
-            if (conversationId.length === 0 || cwd.length === 0 || cwd.length > 8192) continue;
-            const title = entry.value.display?.trim()
-              ? graphemePrefix(entry.value.display.trim().split("\n", 1)[0] ?? "", 100)
-              : undefined;
-            const key = conversationId.toLowerCase();
-            const existing = cliConversations.get(key);
-            if (existing === undefined) {
-              cliConversations.set(key, { conversationId, cwd, title });
-            } else {
-              // Refresh insertion order so newest-first iteration visits
-              // recently resumed entries first.
-              let nextCwd = existing.cwd;
-              if (cwd !== existing.cwd && operationsRemaining >= 2) {
-                operationsRemaining -= 2;
-                nextCwd = yield* pickExistingCwd(existing.cwd, cwd);
-              }
-              cliConversations.delete(key);
-              cliConversations.set(key, {
-                conversationId,
-                cwd: nextCwd,
-                title: existing.title ?? title,
-              });
-            }
+      const contents = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const file = yield* fileSystem.open(historyPath, { flag: "r" });
+          const size = Number((yield* file.stat).size);
+          const start = Math.max(0, size - MAX_CODEX_SESSION_INDEX_BYTES - 1);
+          if (start > 0) truncated = true;
+          yield* file.seek(BigInt(start), "start");
+          const bytes = yield* file.readAlloc(size - start);
+          const text = Option.match(bytes, {
+            onNone: () => "",
+            onSome: (value) => new TextDecoder().decode(value),
+          });
+          if (start === 0) return text;
+          const newline = text.indexOf("\n");
+          return newline === -1 ? "" : text.slice(newline + 1);
+        }),
+      ).pipe(Effect.orElseSucceed(() => ""));
+      const cliConversations = new Map<
+        string,
+        { conversationId: string; cwdCandidates: Array<string>; title: string | undefined }
+      >();
+      for (const line of contents.split("\n")) {
+        if (line.trim().length === 0) continue;
+        const entry = decodeAntigravityCliHistoryEntry(line);
+        if (Option.isNone(entry)) continue;
+        const conversationId = entry.value.conversationId?.trim() ?? "";
+        const workspace = entry.value.workspace?.trim() ?? "";
+        const cwd =
+          parseFileUriPath(workspace) ??
+          (workspace.toLowerCase().startsWith("file://") || isUncPath(workspace) ? "" : workspace);
+        if (conversationId.length === 0 || cwd.length === 0 || cwd.length > 8192) continue;
+        const title = entry.value.display?.trim()
+          ? graphemePrefix(entry.value.display.trim().split("\n", 1)[0] ?? "", 100)
+          : undefined;
+        const key = conversationId.toLowerCase();
+        const existing = cliConversations.get(key);
+        // Refresh insertion order so newest-first iteration visits
+        // recently resumed entries first. The earliest title wins; every
+        // distinct workspace stays a candidate, earliest first.
+        cliConversations.delete(key);
+        if (existing === undefined) {
+          cliConversations.set(key, { conversationId, cwdCandidates: [cwd], title });
+        } else {
+          if (!existing.cwdCandidates.includes(cwd)) {
+            if (existing.cwdCandidates.length < 4) existing.cwdCandidates.push(cwd);
+            else truncated = true;
           }
-        }
-        for (const meta of Array.from(cliConversations.values()).reverse()) {
-          yield* addTranscript(cliDir, meta.conversationId, meta.cwd, meta.title);
+          cliConversations.set(key, {
+            conversationId,
+            cwdCandidates: existing.cwdCandidates,
+            title: existing.title ?? title,
+          });
         }
       }
+      const queue = Array.from(cliConversations.values())
+        .reverse()
+        .slice(0, entryCap)
+        .map((meta): AntigravityEntry => ({
+          storeDir: cliDir,
+          conversationId: meta.conversationId,
+          cwdCandidates: meta.cwdCandidates,
+          title: meta.title,
+          titleFromSummary: false,
+        }));
+      if (cliConversations.size > entryCap) truncated = true;
+      if (queue.length > 0) queues.push(queue);
     }
 
-    const byConversationId = new Map<string, TranscriptCandidate>();
+    const positions = queues.map(() => 0);
+    let pending = queues.reduce((total, queue) => total + queue.length, 0);
+    while (pending > 0 && operationsRemaining >= 2) {
+      for (const [index, queue] of queues.entries()) {
+        if (operationsRemaining < 2) break;
+        const entry = queue[positions[index]!];
+        if (entry === undefined) continue;
+        positions[index]! += 1;
+        pending -= 1;
+        yield* addTranscript(entry);
+      }
+    }
+    if (pending > 0) truncated = true;
+
+    // The same conversation can live in several stores. The newest nonempty
+    // copy is preferred; the rest stay as fallbacks for import, in the same
+    // preference order, instead of being discarded here.
+    const copiesByConversationId = new Map<string, Array<TranscriptCandidate>>();
     for (const transcript of transcripts) {
       const key = transcript.sessionId?.toLowerCase() ?? transcript.filePath;
-      const existing = byConversationId.get(key);
-      if (existing === undefined) {
-        byConversationId.set(key, transcript);
-        continue;
-      }
-      const transcriptWins =
-        (existing.identity.size === 0 && transcript.identity.size > 0) ||
-        (existing.identity.size > 0 &&
-          transcript.identity.size > 0 &&
-          transcript.mtimeMs > existing.mtimeMs);
-      const winner = transcriptWins ? transcript : existing;
-      const loser = transcriptWins ? existing : transcript;
-      const title = winner.title ?? existing.title ?? transcript.title;
+      const copies = copiesByConversationId.get(key);
+      if (copies === undefined) copiesByConversationId.set(key, [transcript]);
+      else copies.push(transcript);
+    }
+    const deduped: Array<TranscriptCandidate> = [];
+    for (const copies of copiesByConversationId.values()) {
+      const ordered = copies.toSorted(
+        (left, right) =>
+          Number(right.identity.size > 0) - Number(left.identity.size > 0) ||
+          right.mtimeMs - left.mtimeMs,
+      );
+      const winner = ordered[0]!;
+      const title =
+        winner.title ??
+        ordered.find((copy) => copy.title !== undefined && summaryTitlePaths.has(copy.filePath))
+          ?.title ??
+        ordered.find((copy) => copy.title !== undefined)?.title;
       // Copies in different stores can name different workspaces. Keep the
       // newest transcript, but select the workspace independently.
-      let cwd = winner.cwd ?? loser.cwd;
-      if (
-        winner.cwd !== undefined &&
-        loser.cwd !== undefined &&
-        winner.cwd !== loser.cwd &&
-        operationsRemaining >= 2
-      ) {
+      let cwd = winner.cwd;
+      for (const copy of ordered.slice(1)) {
+        if (copy.cwd === undefined || copy.cwd === cwd) continue;
+        if (operationsRemaining < 2) {
+          truncated = true;
+          break;
+        }
         operationsRemaining -= 2;
-        cwd = yield* pickExistingCwd(winner.cwd, loser.cwd);
+        cwd = yield* pickExistingCwd(cwd ?? copy.cwd, copy.cwd);
       }
-      byConversationId.set(key, {
+      const fallbackTranscripts = [
+        ...new Map(
+          ordered
+            .flatMap((copy) => [
+              { filePath: copy.filePath, mtimeMs: copy.mtimeMs },
+              ...(copy.fallbackTranscripts ?? []),
+            ])
+            .filter((fallback) => fallback.filePath !== winner.filePath)
+            .map((fallback) => [fallback.filePath, fallback] as const),
+        ).values(),
+      ];
+      deduped.push({
         ...winner,
         ...(cwd === undefined ? {} : { cwd }),
         title,
+        ...(fallbackTranscripts.length === 0 ? {} : { fallbackTranscripts }),
       });
     }
     return {
-      transcripts: Array.from(byConversationId.values()),
+      transcripts: deduped,
       truncated,
       operationsUsed: operationBudget - operationsRemaining,
     };
@@ -3218,152 +3325,178 @@ export const make = Effect.gen(function* () {
               return Option.none<AgentSessionRecentThread>();
             }
           }
-          const completed = completedByFile.get(
-            `${candidate.providerInstanceId}\0${transcript.filePath}`,
-          );
-          if (completed === undefined && (transcriptsRemaining === 0 || bytesRemaining === 0)) {
-            return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
-          }
-          const stats = yield* statOption(transcript.filePath);
-          if (Option.isNone(stats) || stats.value.type !== "File") {
-            return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "unreadable" });
-          }
-          const identity = transcriptIdentity(transcript.filePath, stats.value);
-          const completedSource = completed?.find(
-            (source) =>
-              source.provider === candidate.source && sameTranscriptIdentity(source, identity),
-          );
-          if (completedSource !== undefined) {
-            const sessionKey = `${completedSource.providerInstanceId}\0${completedSource.providerSessionId}`;
-            if (importedSessions.has(sessionKey)) return Option.none<AgentSessionRecentThread>();
-            importedSessions.add(sessionKey);
-            return Option.some<AgentSessionRecentThread>({
-              _tag: "AlreadyImported",
-              source: completedSource,
-            });
-          }
-          if (
-            transcriptsRemaining === 0 ||
-            identity.size > MAX_IMPORTED_TRANSCRIPT_BYTES ||
-            identity.size > bytesRemaining ||
-            (isCompressedTranscript(transcript.filePath) &&
-              decompressionBudget.bytesRemaining === 0)
-          ) {
-            return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
-          }
-          bytesRemaining -= identity.size;
-          const snapshot = yield* readTranscript(
-            transcript.filePath,
-            identity,
-            candidate.source,
-            decompressionBudget,
-          );
-          if (snapshot === "limit") {
-            return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
-          }
-          if (snapshot === null) {
-            return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "unreadable" });
-          }
-
-          const resolvedCwd =
-            candidate.source === "antigravity" && transcript.cwd !== undefined
-              ? transcript.cwd
-              : Option.isSome(snapshot.cwd)
-                ? snapshot.cwd.value
-                : transcript.cwd;
-          if (resolvedCwd === undefined) {
-            return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "unreadable" });
-          }
-          const expandedCwd = expandHomePath(
-            yield* projectCwd(resolvedCwd, transcript.projectRoots),
-            homeDir,
-          );
-          if (!path.isAbsolute(expandedCwd) || !(yield* belongsToRoot(path.resolve(expandedCwd)))) {
-            return Option.some<AgentSessionRecentThread>({
-              _tag: "Skipped",
-              reason: "outside-project",
-            });
-          }
-          const worktree = yield* rootWorktree(path.resolve(expandedCwd));
-
-          const historyBase =
-            candidate.source === "codex"
-              ? yield* readCodexHistoryBase(
-                  candidate.providerInstanceId,
-                  candidate.homePath,
-                  snapshot.records,
-                  snapshot.historyBytes,
-                )
-              : null;
-          const inheritedRecords = historyBase === "limit" ? null : historyBase;
-          const parsedThread = parseAgentSessionRecords(
-            {
-              source: candidate.source,
-              providerInstanceId: candidate.providerInstanceId,
-              fallbackSessionId:
-                transcript.sessionId ??
-                path.basename(
-                  transcript.filePath,
-                  isCompressedTranscript(transcript.filePath)
-                    ? COMPRESSED_TRANSCRIPT_SUFFIX
-                    : ".jsonl",
-                ),
-              lastActiveAtMs: transcript.mtimeMs,
-              initialTitle: transcript.title,
-              nativeSessionId: transcript.nativeSessionId,
-            },
-            inheritedRecords === null
-              ? snapshot.records
-              : [...inheritedRecords, ...snapshot.records],
-            snapshot.claudeFields,
-            snapshot.droppedMessageCount,
-          );
-          if (parsedThread === "empty") {
-            // A history base the read could not deliver may hold the conversation.
-            if (candidate.source === "codex" && inheritedRecords === null) {
+          // Antigravity keeps several copies of one conversation. Try them in
+          // preference order: a copy that is unreadable, empty, or holds no
+          // user message must not hide a usable older copy.
+          const attempts = [
+            { filePath: transcript.filePath, mtimeMs: transcript.mtimeMs },
+            ...(transcript.fallbackTranscripts ?? []),
+          ];
+          let skipped: AgentSessionRecentThread | undefined;
+          for (const attempt of attempts) {
+            const completed = completedByFile.get(
+              `${candidate.providerInstanceId}\0${attempt.filePath}`,
+            );
+            if (completed === undefined && (transcriptsRemaining === 0 || bytesRemaining === 0)) {
+              return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
+            }
+            const stats = yield* statOption(attempt.filePath);
+            if (Option.isNone(stats) || stats.value.type !== "File") {
+              skipped = { _tag: "Skipped", reason: "unreadable" };
+              continue;
+            }
+            const identity = transcriptIdentity(attempt.filePath, stats.value);
+            const completedSource = completed?.find(
+              (source) =>
+                source.provider === candidate.source && sameTranscriptIdentity(source, identity),
+            );
+            if (completedSource !== undefined) {
+              const sessionKey = `${completedSource.providerInstanceId}\0${completedSource.providerSessionId}`;
+              if (importedSessions.has(sessionKey)) return Option.none<AgentSessionRecentThread>();
+              importedSessions.add(sessionKey);
               return Option.some<AgentSessionRecentThread>({
-                _tag: "Skipped",
-                reason: historyBase === "limit" ? "limit" : "unreadable",
+                _tag: "AlreadyImported",
+                source: completedSource,
               });
             }
-            return Option.none<AgentSessionRecentThread>();
-          }
-          if (parsedThread === null) {
+            if (
+              transcriptsRemaining === 0 ||
+              identity.size > MAX_IMPORTED_TRANSCRIPT_BYTES ||
+              identity.size > bytesRemaining ||
+              (isCompressedTranscript(attempt.filePath) && decompressionBudget.bytesRemaining === 0)
+            ) {
+              // A smaller fallback copy may still fit the remaining budget.
+              skipped = { _tag: "Skipped", reason: "limit" };
+              continue;
+            }
+            bytesRemaining -= identity.size;
+            const snapshot = yield* readTranscript(
+              attempt.filePath,
+              identity,
+              candidate.source,
+              decompressionBudget,
+            );
+            if (snapshot === "limit") {
+              skipped = { _tag: "Skipped", reason: "limit" };
+              continue;
+            }
+            if (snapshot === null) {
+              skipped = { _tag: "Skipped", reason: "unreadable" };
+              continue;
+            }
+
+            const resolvedCwd =
+              candidate.source === "antigravity" && transcript.cwd !== undefined
+                ? transcript.cwd
+                : Option.isSome(snapshot.cwd)
+                  ? snapshot.cwd.value
+                  : transcript.cwd;
+            if (resolvedCwd === undefined) {
+              skipped = { _tag: "Skipped", reason: "unreadable" };
+              continue;
+            }
+            const expandedCwd = expandHomePath(
+              yield* projectCwd(resolvedCwd, transcript.projectRoots),
+              homeDir,
+            );
+            if (
+              !path.isAbsolute(expandedCwd) ||
+              !(yield* belongsToRoot(path.resolve(expandedCwd)))
+            ) {
+              // Every copy shares this workspace, so no fallback can change it.
+              return Option.some<AgentSessionRecentThread>({
+                _tag: "Skipped",
+                reason: "outside-project",
+              });
+            }
+            const worktree = yield* rootWorktree(path.resolve(expandedCwd));
+
+            const historyBase =
+              candidate.source === "codex"
+                ? yield* readCodexHistoryBase(
+                    candidate.providerInstanceId,
+                    candidate.homePath,
+                    snapshot.records,
+                    snapshot.historyBytes,
+                  )
+                : null;
+            const inheritedRecords = historyBase === "limit" ? null : historyBase;
+            const parsedThread = parseAgentSessionRecords(
+              {
+                source: candidate.source,
+                providerInstanceId: candidate.providerInstanceId,
+                fallbackSessionId:
+                  transcript.sessionId ??
+                  path.basename(
+                    attempt.filePath,
+                    isCompressedTranscript(attempt.filePath)
+                      ? COMPRESSED_TRANSCRIPT_SUFFIX
+                      : ".jsonl",
+                  ),
+                lastActiveAtMs: attempt.mtimeMs,
+                initialTitle: transcript.title,
+                nativeSessionId: transcript.nativeSessionId,
+              },
+              inheritedRecords === null
+                ? snapshot.records
+                : [...inheritedRecords, ...snapshot.records],
+              snapshot.claudeFields,
+              snapshot.droppedMessageCount,
+            );
+            if (parsedThread === "empty") {
+              // A history base the read could not deliver may hold the conversation.
+              if (candidate.source === "codex" && inheritedRecords === null) {
+                return Option.some<AgentSessionRecentThread>({
+                  _tag: "Skipped",
+                  reason: historyBase === "limit" ? "limit" : "unreadable",
+                });
+              }
+              // A summary listed this conversation, so an empty copy is a
+              // counted skip once every copy has been tried, not silence.
+              skipped =
+                candidate.source === "antigravity"
+                  ? { _tag: "Skipped", reason: "nothing-to-import" }
+                  : undefined;
+              continue;
+            }
+            if (parsedThread === null) {
+              skipped = { _tag: "Skipped", reason: "nothing-to-import" };
+              continue;
+            }
+            // Unusable transcripts still cost bytes, but charging a slot would block older
+            // sessions on every retry because those files are never recorded as imported.
+            transcriptsRemaining -= 1;
+            let savedTitle: string | undefined;
+            if (candidate.source === "codex") {
+              const names =
+                codexThreadNamesByHome.get(candidate.homePath) ??
+                (yield* readCodexThreadNames(candidate.homePath));
+              codexThreadNamesByHome.set(candidate.homePath, names);
+              savedTitle = names.get(parsedThread.providerSessionId);
+            }
+
+            const source: AgentSessionImportSource = {
+              ...identity,
+              provider: parsedThread.source,
+              providerInstanceId: parsedThread.providerInstanceId,
+              providerSessionId: parsedThread.providerSessionId,
+            };
+            const sessionKey = `${parsedThread.providerInstanceId}\0${parsedThread.providerSessionId}`;
+            if (importedSessions.has(sessionKey)) {
+              return Option.some<AgentSessionRecentThread>({ _tag: "Duplicate", source });
+            }
+            importedSessions.add(sessionKey);
             return Option.some<AgentSessionRecentThread>({
-              _tag: "Skipped",
-              reason: "nothing-to-import",
+              _tag: "Importable",
+              thread:
+                savedTitle === undefined ? parsedThread : { ...parsedThread, title: savedTitle },
+              source,
+              worktree,
             });
           }
-          // Unusable transcripts still cost bytes, but charging a slot would block older
-          // sessions on every retry because those files are never recorded as imported.
-          transcriptsRemaining -= 1;
-          let savedTitle: string | undefined;
-          if (candidate.source === "codex") {
-            const names =
-              codexThreadNamesByHome.get(candidate.homePath) ??
-              (yield* readCodexThreadNames(candidate.homePath));
-            codexThreadNamesByHome.set(candidate.homePath, names);
-            savedTitle = names.get(parsedThread.providerSessionId);
-          }
-
-          const source: AgentSessionImportSource = {
-            ...identity,
-            provider: parsedThread.source,
-            providerInstanceId: parsedThread.providerInstanceId,
-            providerSessionId: parsedThread.providerSessionId,
-          };
-          const sessionKey = `${parsedThread.providerInstanceId}\0${parsedThread.providerSessionId}`;
-          if (importedSessions.has(sessionKey)) {
-            return Option.some<AgentSessionRecentThread>({ _tag: "Duplicate", source });
-          }
-          importedSessions.add(sessionKey);
-          return Option.some<AgentSessionRecentThread>({
-            _tag: "Importable",
-            thread:
-              savedTitle === undefined ? parsedThread : { ...parsedThread, title: savedTitle },
-            source,
-            worktree,
-          });
+          return skipped === undefined
+            ? Option.none<AgentSessionRecentThread>()
+            : Option.some<AgentSessionRecentThread>(skipped);
         }).pipe(importReadLock.withPermits(1)),
       ),
       Stream.map(Option.toArray),

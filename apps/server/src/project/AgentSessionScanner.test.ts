@@ -1551,6 +1551,188 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     }),
   );
 
+  it.effect("falls back to a usable Antigravity copy and counts empty ones as skipped", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const homeDir = yield* makeTempDir("t3code-antigravity-fallback-home-");
+      const workspace = path.join(homeDir, "workspace");
+      const geminiHome = path.join(homeDir, ".gemini");
+      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      yield* fs.makeDirectory(workspace);
+      const plannerOnly =
+        encodeTranscriptRecord({
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-08-24T11:01:00.000Z",
+          content: "Reply without a prompt",
+        }) + "\n";
+      const crossStoreId = "11111111-1111-4111-8111-111111111111";
+      const compactId = "22222222-2222-4222-8222-222222222222";
+      const emptyId = "33333333-3333-4333-8333-333333333333";
+
+      // The newest copy holds no user message; the older copy in another
+      // store is the one that must import.
+      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+        [crossStoreId, "Cross store fallback", JSON.stringify([workspaceUri]), null],
+        [compactId, "Compact fallback", JSON.stringify([workspaceUri]), null],
+        [emptyId, "Empty everywhere", JSON.stringify([workspaceUri]), null],
+      ]);
+      yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
+        [crossStoreId, "Cross store fallback", JSON.stringify([workspaceUri]), null],
+      ]);
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: crossStoreId,
+        contents: plannerOnly,
+        mtimeMs: nowMs - 500,
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-ide",
+        conversationId: crossStoreId,
+        contents: antigravityTranscript("Older usable prompt", "Older usable reply"),
+        mtimeMs: nowMs - 2_000,
+      });
+      // transcript_full.jsonl is preferred, but a compact copy with the
+      // prompt beats a full copy without one.
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: compactId,
+        contents: plannerOnly,
+        mtimeMs: nowMs - 500,
+        fileName: "transcript_full.jsonl",
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: compactId,
+        contents: antigravityTranscript("Compact prompt", "Compact reply"),
+        mtimeMs: nowMs - 2_000,
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: emptyId,
+        contents: plannerOnly,
+        mtimeMs: nowMs - 500,
+      });
+
+      const outcomes = yield* runRecentThreadOutcomes({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+
+      const threads = outcomes.flatMap((outcome) =>
+        outcome._tag === "Importable" ? [outcome.thread] : [],
+      );
+      expect(threads.map((thread) => thread.title).toSorted()).toEqual([
+        "Compact fallback",
+        "Cross store fallback",
+      ]);
+      expect(
+        threads
+          .find((thread) => thread.title === "Cross store fallback")
+          ?.messages.map((message) => message.text),
+      ).toEqual(["Older usable prompt", "Older usable reply"]);
+      expect(
+        threads
+          .find((thread) => thread.title === "Compact fallback")
+          ?.messages.map((message) => message.text),
+      ).toEqual(["Compact prompt", "Compact reply"]);
+      // A listed conversation with no usable copy is a counted skip, not silence.
+      expect(outcomes.filter((outcome) => outcome._tag === "Skipped")).toEqual([
+        { _tag: "Skipped", reason: "nothing-to-import" },
+      ]);
+    }),
+  );
+
+  it.effect("uses the first existing Antigravity workspace URI", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const homeDir = yield* makeTempDir("t3code-antigravity-workspaces-home-");
+      const workspace = path.join(homeDir, "workspace");
+      const geminiHome = path.join(homeDir, ".gemini");
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      yield* fs.makeDirectory(workspace);
+      const conversationId = "44444444-4444-4444-8444-444444444444";
+      const missingUri = NodeURL.pathToFileURL(path.join(homeDir, "gone")).href;
+      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+
+      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+        [conversationId, "Moved workspace chat", JSON.stringify([missingUri, workspaceUri]), null],
+      ]);
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId,
+        contents: antigravityTranscript("Moved prompt", "Moved reply"),
+        mtimeMs: nowMs - 1_000,
+      });
+
+      const threads = yield* runRecentThreads({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+
+      expect(threads.map((thread) => thread.title)).toEqual(["Moved workspace chat"]);
+    }),
+  );
+
+  it.effect("shares the Antigravity discovery budget across stores", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const homeDir = yield* makeTempDir("t3code-antigravity-budget-home-");
+      const workspace = path.join(homeDir, "workspace");
+      const geminiHome = path.join(homeDir, ".gemini");
+      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      yield* fs.makeDirectory(workspace);
+      const ideId = "55555555-5555-4555-8555-555555555555";
+
+      // One store listing enough conversations to spend the whole budget on
+      // transcript stats must not starve the other stores.
+      yield* writeAntigravitySummaries(
+        geminiHome,
+        "antigravity",
+        Array.from({ length: 10_000 }, (_, index) => [
+          `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+          "Bulk chat",
+          JSON.stringify([workspaceUri]),
+          null,
+        ]),
+      );
+      yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
+        [ideId, "IDE chat survives", JSON.stringify([workspaceUri]), null],
+      ]);
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-ide",
+        conversationId: ideId,
+        contents: antigravityTranscript("IDE prompt", "IDE reply"),
+        mtimeMs: nowMs - 1_000,
+      });
+
+      const input = antigravityInput(path, homeDir, geminiHome);
+      const result = yield* runScan(input).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      );
+      expect(result.truncated).toBe(true);
+
+      const threads = yield* runRecentThreads({ ...input, workspaceRoot: workspace }).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      );
+      expect(threads.map((thread) => thread.title)).toEqual(["IDE chat survives"]);
+    }),
+  );
+
   it.effect("matches configured GEMINI_HOME names without case on Windows", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;
