@@ -1556,6 +1556,188 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     }),
   );
 
+  it.effect("falls back to a usable Antigravity copy and counts empty ones as skipped", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const homeDir = yield* makeTempDir("t3code-antigravity-fallback-home-");
+      const workspace = path.join(homeDir, "workspace");
+      const geminiHome = path.join(homeDir, ".gemini");
+      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      yield* fs.makeDirectory(workspace);
+      const plannerOnly =
+        encodeTranscriptRecord({
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-08-24T11:01:00.000Z",
+          content: "Reply without a prompt",
+        }) + "\n";
+      const crossStoreId = "11111111-1111-4111-8111-111111111111";
+      const compactId = "22222222-2222-4222-8222-222222222222";
+      const emptyId = "33333333-3333-4333-8333-333333333333";
+
+      // The newest copy holds no user message; the older copy in another
+      // store is the one that must import.
+      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+        [crossStoreId, "Cross store fallback", JSON.stringify([workspaceUri]), null],
+        [compactId, "Compact fallback", JSON.stringify([workspaceUri]), null],
+        [emptyId, "Empty everywhere", JSON.stringify([workspaceUri]), null],
+      ]);
+      yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
+        [crossStoreId, "Cross store fallback", JSON.stringify([workspaceUri]), null],
+      ]);
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: crossStoreId,
+        contents: plannerOnly,
+        mtimeMs: nowMs - 500,
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-ide",
+        conversationId: crossStoreId,
+        contents: antigravityTranscript("Older usable prompt", "Older usable reply"),
+        mtimeMs: nowMs - 2_000,
+      });
+      // transcript_full.jsonl is preferred, but a compact copy with the
+      // prompt beats a full copy without one.
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: compactId,
+        contents: plannerOnly,
+        mtimeMs: nowMs - 500,
+        fileName: "transcript_full.jsonl",
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: compactId,
+        contents: antigravityTranscript("Compact prompt", "Compact reply"),
+        mtimeMs: nowMs - 2_000,
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: emptyId,
+        contents: plannerOnly,
+        mtimeMs: nowMs - 500,
+      });
+
+      const outcomes = yield* runRecentThreadOutcomes({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+
+      const threads = outcomes.flatMap((outcome) =>
+        outcome._tag === "Importable" ? [outcome.thread] : [],
+      );
+      expect(threads.map((thread) => thread.title).toSorted()).toEqual([
+        "Compact fallback",
+        "Cross store fallback",
+      ]);
+      expect(
+        threads
+          .find((thread) => thread.title === "Cross store fallback")
+          ?.messages.map((message) => message.text),
+      ).toEqual(["Older usable prompt", "Older usable reply"]);
+      expect(
+        threads
+          .find((thread) => thread.title === "Compact fallback")
+          ?.messages.map((message) => message.text),
+      ).toEqual(["Compact prompt", "Compact reply"]);
+      // A listed conversation with no usable copy is a counted skip, not silence.
+      expect(outcomes.filter((outcome) => outcome._tag === "Skipped")).toEqual([
+        { _tag: "Skipped", reason: "nothing-to-import" },
+      ]);
+    }),
+  );
+
+  it.effect("uses the first existing Antigravity workspace URI", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const homeDir = yield* makeTempDir("t3code-antigravity-workspaces-home-");
+      const workspace = path.join(homeDir, "workspace");
+      const geminiHome = path.join(homeDir, ".gemini");
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      yield* fs.makeDirectory(workspace);
+      const conversationId = "44444444-4444-4444-8444-444444444444";
+      const missingUri = NodeURL.pathToFileURL(path.join(homeDir, "gone")).href;
+      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+
+      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+        [conversationId, "Moved workspace chat", JSON.stringify([missingUri, workspaceUri]), null],
+      ]);
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId,
+        contents: antigravityTranscript("Moved prompt", "Moved reply"),
+        mtimeMs: nowMs - 1_000,
+      });
+
+      const threads = yield* runRecentThreads({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+
+      expect(threads.map((thread) => thread.title)).toEqual(["Moved workspace chat"]);
+    }),
+  );
+
+  it.effect("shares the Antigravity discovery budget across stores", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const homeDir = yield* makeTempDir("t3code-antigravity-budget-home-");
+      const workspace = path.join(homeDir, "workspace");
+      const geminiHome = path.join(homeDir, ".gemini");
+      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      yield* fs.makeDirectory(workspace);
+      const ideId = "55555555-5555-4555-8555-555555555555";
+
+      // One store listing enough conversations to spend the whole budget on
+      // transcript stats must not starve the other stores.
+      yield* writeAntigravitySummaries(
+        geminiHome,
+        "antigravity",
+        Array.from({ length: 10_000 }, (_, index) => [
+          `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+          "Bulk chat",
+          JSON.stringify([workspaceUri]),
+          null,
+        ]),
+      );
+      yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
+        [ideId, "IDE chat survives", JSON.stringify([workspaceUri]), null],
+      ]);
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-ide",
+        conversationId: ideId,
+        contents: antigravityTranscript("IDE prompt", "IDE reply"),
+        mtimeMs: nowMs - 1_000,
+      });
+
+      const input = antigravityInput(path, homeDir, geminiHome);
+      const result = yield* runScan(input).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      );
+      expect(result.truncated).toBe(true);
+
+      const threads = yield* runRecentThreads({ ...input, workspaceRoot: workspace }).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      );
+      expect(threads.map((thread) => thread.title)).toEqual(["IDE chat survives"]);
+    }),
+  );
+
   it.effect("matches configured GEMINI_HOME names without case on Windows", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;
@@ -2149,6 +2331,148 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           { path: otherDir, threadCount: 1 },
         ]);
       }),
+    );
+
+    it.effect.each([".codex-global-state.json", ".codex-global-state.sqlite"])(
+      "imports scratch Codex chats that Codex Desktop assigned to a local project in %s",
+      (globalState) =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const nowMs = Date.parse("2026-11-08T12:00:00.000Z");
+          yield* TestClock.setTime(nowMs);
+          const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+          const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+          const homeDir = yield* makeTempDir("t3code-home-");
+          const projectDir = path.join(homeDir, "code", "my-project");
+          const scratchDir = path.join(homeDir, "Documents", "Codex", "2026-11-08", "new-chat");
+          yield* fileSystem.makeDirectory(projectDir, { recursive: true });
+          yield* fileSystem.makeDirectory(scratchDir, { recursive: true });
+
+          const projectId = "local-project-1";
+          const assignedId = "019a5f00-0000-7000-8000-00000000001a";
+          const chats = [
+            { id: assignedId, message: "Moved into the project" },
+            { id: "019a5f00-0000-7000-8000-00000000001b", message: "Still has no project" },
+          ];
+          const rolloutPaths: Array<string> = [];
+          for (const [index, chat] of chats.entries()) {
+            const filePath = path.join(
+              codexHomePath,
+              "sessions",
+              "2026",
+              "11",
+              "08",
+              `rollout-2026-11-08T08-0${index}-00-${chat.id}.jsonl`,
+            );
+            rolloutPaths.push(filePath);
+            yield* writeTranscript({
+              filePath,
+              contents: [
+                encodeTranscriptRecord({
+                  type: "session_meta",
+                  payload: { id: chat.id, cwd: scratchDir },
+                }),
+                encodeTranscriptRecord({ type: "turn_context", payload: { cwd: scratchDir } }),
+                encodeTranscriptRecord({
+                  type: "event_msg",
+                  payload: { type: "user_message", message: chat.message },
+                }),
+              ].join("\n"),
+              mtimeMs: nowMs - 60_000 + index,
+            });
+          }
+          // Codex Desktop keeps the assignment only in its global state, a JSON file until it moved to
+          // SQLite; threads.project_id stays NULL.
+          const settings = {
+            "thread-project-assignments": { [assignedId]: { projectKind: "local", projectId } },
+            "local-projects": { [projectId]: { rootPaths: [projectDir] } },
+          };
+          const globalStatePath = path.join(codexHomePath, globalState);
+          if (globalState.endsWith(".json")) {
+            yield* fileSystem.writeFileString(globalStatePath, JSON.stringify(settings));
+          } else {
+            // The JSON file stays behind after the move to SQLite and must not count any more.
+            yield* fileSystem.writeFileString(
+              path.join(codexHomePath, ".codex-global-state.json"),
+              JSON.stringify({
+                ...settings,
+                "thread-project-assignments": {
+                  [chats[1]!.id]: { projectKind: "local", projectId },
+                },
+              }),
+            );
+            yield* Effect.sync(() => {
+              const db = new NodeSqlite.DatabaseSync(globalStatePath);
+              try {
+                db.exec(`
+                CREATE TABLE settings (
+                  scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+                  PRIMARY KEY (scope, key)
+                ) WITHOUT ROWID;
+              `);
+                const insert = db.prepare("INSERT INTO settings VALUES ('global', ?, ?)");
+                for (const [key, value] of Object.entries(settings)) {
+                  insert.run(key, JSON.stringify(value));
+                }
+              } finally {
+                db.close();
+              }
+            });
+          }
+          yield* Effect.sync(() => {
+            const db = new NodeSqlite.DatabaseSync(path.join(codexHomePath, "state_5.sqlite"));
+            try {
+              db.exec(`
+              CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+              CREATE TABLE project_roots (
+                project_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                PRIMARY KEY (project_id, position)
+              );
+              CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                project_id TEXT
+              );
+            `);
+              const insertThread = db.prepare("INSERT INTO threads VALUES (?, ?, ?, NULL)");
+              for (const [index, chat] of chats.entries()) {
+                insertThread.run(chat.id, rolloutPaths[index]!, scratchDir);
+              }
+            } finally {
+              db.close();
+            }
+          });
+
+          const result = yield* runScan({ claudeHomePath, codexHomePath }).pipe(
+            Effect.provideService(HostProcess.HomeDirectory, homeDir),
+          );
+          expect(result.candidates.map(({ path, threadCount }) => ({ path, threadCount }))).toEqual(
+            [{ path: projectDir, threadCount: 1 }],
+          );
+          expect(result.candidates[0]?.lastActiveAt).toBe(
+            DateTime.formatIso(DateTime.makeUnsafe(nowMs - 60_000)),
+          );
+
+          if (globalState.endsWith(".sqlite")) {
+            // A store that exists but cannot be read must not bring the stale JSON file back.
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                const db = new NodeSqlite.DatabaseSync(globalStatePath);
+                db.exec("BEGIN EXCLUSIVE");
+                return db;
+              }),
+              (db) => Effect.sync(() => db.close()),
+            );
+            const lockedResult = yield* runScan({ claudeHomePath, codexHomePath }).pipe(
+              Effect.provideService(HostProcess.HomeDirectory, homeDir),
+            );
+            expect(lockedResult.candidates).toEqual([]);
+          }
+        }),
     );
 
     it.effect("imports Codex history whose base rollout was archived", () =>
