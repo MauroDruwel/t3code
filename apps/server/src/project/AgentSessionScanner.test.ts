@@ -1543,6 +1543,11 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         providerSessionId: lowerId,
         nativeSessionId: upperId,
         title: "Preserved title",
+        nativeStateSourceFilePaths: [
+          antigravityTranscriptPath(path, geminiHome, "antigravity-acp", upperId),
+          antigravityTranscriptPath(path, geminiHome, "antigravity", lowerId),
+          antigravityTranscriptPath(path, geminiHome, "antigravity-ide", upperId),
+        ],
         messages: [
           { role: "user", text: "antigravity-acp" },
           { role: "assistant", text: "antigravity-acp reply" },
@@ -1694,7 +1699,9 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
       expect(scanResult.candidates.map((candidate) => candidate.path)).toEqual([workspace]);
       expect(threads.map((thread) => thread.providerSessionId)).toEqual([conversationId]);
-      expect(threads[0]?.nativeSessionId).toBe(conversationId);
+      expect(threads[0]?.nativeStateSourceFilePaths).toEqual([
+        antigravityTranscriptPath(path, linkedGeminiHome, "antigravity", conversationId),
+      ]);
     }),
   );
 
