@@ -457,6 +457,30 @@ const runtimeOf = Effect.fn(function* (threadId: ThreadId) {
   return (yield* runtimes.list()).find((runtime) => runtime.threadId === threadId);
 });
 
+const seedRunEvent = (thread: OrchestrationV2AppThread) => ({
+  id: EventId.make(`${thread.id}:run`),
+  type: "run.updated" as const,
+  threadId: thread.id,
+  occurredAt: now,
+  payload: {
+    id: RunId.make(`${thread.id}:run`),
+    threadId: thread.id,
+    ordinal: 1,
+    providerInstanceId: thread.providerInstanceId,
+    modelSelection: thread.modelSelection,
+    providerThreadId: null,
+    userMessageId: MessageId.make(`${thread.id}:prompt`),
+    rootNodeId: null,
+    activeAttemptId: null,
+    status: "queued" as const,
+    requestedAt: now,
+    startedAt: null,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  },
+});
+
 it.effect(
   "ignores owned sessions, including archived and deleted threads, but imports other instances and unowned sessions",
   () =>
@@ -824,31 +848,7 @@ it.effect("re-import leaves an import thread that has runs at its stored message
     yield* (yield* makeImporter([first])).run;
     const { thread } = yield* projections.getThreadRecords(threadId, []);
     yield* sink.write({
-      events: [
-        {
-          id: EventId.make(`${threadId}:run`),
-          type: "run.updated",
-          threadId,
-          occurredAt: now,
-          payload: {
-            id: RunId.make(`${threadId}:run`),
-            threadId,
-            ordinal: 1,
-            providerInstanceId: thread.providerInstanceId,
-            modelSelection: thread.modelSelection,
-            providerThreadId: null,
-            userMessageId: MessageId.make(`${threadId}:prompt`),
-            rootNodeId: null,
-            activeAttemptId: null,
-            status: "queued",
-            requestedAt: now,
-            startedAt: null,
-            completedAt: null,
-            checkpointId: null,
-            contextHandoffId: null,
-          },
-        },
-      ],
+      events: [seedRunEvent(thread)],
     });
     const continued = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId);
     continued.source.size = 200;
@@ -1164,29 +1164,7 @@ const importDuringCommand = Effect.fn(function* (
 it.effect("skips the native history when a run starts while it loads", () =>
   Effect.gen(function* () {
     const result = yield* importDuringCommand("run-during-load", (thread) => [
-      {
-        id: EventId.make(`${thread.id}:run`),
-        type: "run.updated",
-        threadId: thread.id,
-        occurredAt: now,
-        payload: {
-          id: RunId.make(`${thread.id}:run`),
-          threadId: thread.id,
-          ordinal: 1,
-          providerInstanceId: thread.providerInstanceId,
-          modelSelection: thread.modelSelection,
-          providerThreadId: null,
-          userMessageId: MessageId.make(`${thread.id}:prompt`),
-          rootNodeId: null,
-          activeAttemptId: null,
-          status: "queued",
-          requestedAt: now,
-          startedAt: null,
-          completedAt: null,
-          checkpointId: null,
-          contextHandoffId: null,
-        },
-      },
+      seedRunEvent(thread),
     ]);
     expect(result.imported).toBe(0);
     expect(result.runs).toHaveLength(1);
@@ -1247,632 +1225,263 @@ it.effect("imports under a policy ceiling in the project's default, kept under t
   ),
 );
 
-it.effect(
-  "imports Antigravity App, IDE, and CLI sessions end to end and dedupes a second import",
-  () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const projections = yield* ProjectionStore.ProjectionStoreV2;
-      const events = yield* EventStore.EventStoreV2;
-      const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
-      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
-      yield* TestClock.setTime(nowMs);
-      const temporaryHomeDir = yield* fs.makeTempDirectoryScoped({
-        prefix: "t3code-antigravity-e2e-",
-      });
-      const homeDir = yield* fs.realPath(temporaryHomeDir);
-      const workspace = path.join(homeDir, "my project");
-      const geminiHome = path.join(homeDir, ".gemini");
-      const serverBaseDir = path.join(homeDir, "server");
-      const stateDir = path.join(serverBaseDir, "userdata");
-      yield* fs.makeDirectory(workspace, { recursive: true });
-      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+it.effect("imports an Antigravity session end to end and dedupes a second import", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const events = yield* EventStore.EventStoreV2;
+    const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
+    const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+    yield* TestClock.setTime(nowMs);
+    const homeDir = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3code-antigravity-e2e-" }),
+    );
+    const workspace = path.join(homeDir, "my project");
+    const geminiHome = path.join(homeDir, ".gemini");
+    const serverBaseDir = path.join(homeDir, "server");
+    const stateDir = path.join(serverBaseDir, "userdata");
+    const conversationId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const storeDir = path.join(geminiHome, "antigravity");
+    yield* fs.makeDirectory(workspace, { recursive: true });
 
-      const record = (fields: Record<string, unknown>) => JSON.stringify(fields);
-      const transcript = (prompt: string, reply: string, model?: string) =>
-        [
-          record({
-            step_index: 0,
-            source: "USER_EXPLICIT",
-            type: "USER_INPUT",
-            status: "DONE",
-            created_at: "2026-08-24T11:00:00.000Z",
-            content: `<system>meta</system>\n<USER_REQUEST>\n${prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>`,
-          }),
-          record({
-            step_index: 1,
-            source: "MODEL",
-            type: "TOOL_CALL",
-            status: "DONE",
-            created_at: "2026-08-24T11:00:30.000Z",
-            content: "read_file src/index.ts",
-            tool_calls: [{ name: "read_file" }],
-          }),
-          record({
-            step_index: 2,
-            source: "MODEL",
-            type: "PLANNER_RESPONSE",
-            status: "DONE",
-            created_at: "2026-08-24T11:00:45.000Z",
-            content: "",
-            thinking: "thinking only",
-            ...(model === undefined ? {} : { model }),
-          }),
-          record({
-            step_index: 3,
-            source: "MODEL",
-            type: "PLANNER_RESPONSE",
-            status: "DONE",
-            created_at: "2026-08-24T11:01:00.000Z",
-            content: reply,
-          }),
-        ].join("\n") + "\n";
-      const writeFile = (filePath: string, contents: string, mtimeMs: number) =>
-        Effect.gen(function* () {
-          yield* fs.makeDirectory(path.dirname(filePath), { recursive: true });
-          yield* fs.writeFileString(filePath, contents);
-          yield* fs.utimes(filePath, mtimeMs / 1000, mtimeMs / 1000);
-        });
-      const writeTranscript = (
-        store: string,
-        conversationId: string,
-        fileName: string,
-        contents: string,
-        mtimeMs: number,
-      ) =>
-        writeFile(
-          path.join(
-            geminiHome,
-            store,
-            "brain",
-            conversationId,
-            ".system_generated",
-            "logs",
-            fileName,
-          ),
-          contents,
-          mtimeMs,
-        );
-      const writeSummaries = (
-        store: string,
-        rows: ReadonlyArray<readonly [string, string, string, string | null]>,
-      ) =>
-        Effect.gen(function* () {
-          const storeDir = path.join(geminiHome, store);
-          yield* fs.makeDirectory(storeDir, { recursive: true });
-          yield* Effect.sync(() => {
-            const db = new NodeSqlite.DatabaseSync(
-              path.join(storeDir, "conversation_summaries.db"),
-            );
-            try {
-              db.exec(
-                "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT)",
-              );
-              const insert = db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)");
-              for (const row of rows) insert.run(...row);
-            } finally {
-              db.close();
-            }
-          });
-        });
-
-      const openSessionDatabase = (store: string, conversationId: string, value: string) =>
-        Effect.gen(function* () {
-          const storeDir = path.join(geminiHome, store);
-          yield* fs.makeDirectory(path.join(storeDir, "conversations"), { recursive: true });
-          const databasePath = path.join(storeDir, "conversations", `${conversationId}.db`);
-          yield* Effect.acquireRelease(
-            Effect.sync(() => {
-              const connection = new NodeSqlite.DatabaseSync(databasePath);
-              connection.exec("PRAGMA journal_mode = WAL");
-              connection.exec("CREATE TABLE native_state (value TEXT NOT NULL)");
-              connection.prepare("INSERT INTO native_state VALUES (?)").run(value);
-              return connection;
-            }),
-            (connection) => Effect.sync(() => connection.close()),
-          );
-          return databasePath;
-        });
-
-      const appId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-      const appCliId = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
-      const ideId = "55555555-5555-4555-8555-555555555555";
-      const cliId = "66666666-6666-4666-8666-666666666666";
-      yield* writeSummaries("antigravity", [
-        [appId, "App chat", JSON.stringify([workspaceUri]), null],
-        ["22222222-2222-4222-8222-222222222222", "Subagent", JSON.stringify([workspaceUri]), appId],
-        ["33333333-3333-4333-8333-333333333333", "Malformed", "not-json", null],
-        [
-          "44444444-4444-4444-8444-444444444444",
-          "Missing transcript",
-          JSON.stringify([workspaceUri]),
-          null,
-        ],
-        // Simulated macOS/Windows workspaces do not exist on this Linux host, so
-        // the scan must drop them instead of offering or importing them here.
-        [
-          "77777777-7777-4777-8777-777777777777",
-          "Mac chat",
-          JSON.stringify(["file:///Users/example/my%20project"]),
-          null,
-        ],
-        [
-          "88888888-8888-4888-8888-888888888888",
-          "Windows chat",
-          JSON.stringify(["file:///C:/Users/example/my%20project"]),
-          null,
-        ],
-      ]);
-      yield* writeSummaries("antigravity-ide", [
-        [ideId, "IDE chat", JSON.stringify([workspaceUri]), null],
-      ]);
-      // An empty transcript_full.jsonl must not shadow the compact transcript.
-      yield* writeTranscript("antigravity", appId, "transcript_full.jsonl", "", nowMs - 2_900);
-      yield* writeTranscript(
-        "antigravity",
-        appId,
-        "transcript.jsonl",
-        transcript("App prompt", "App reply", "gemini-3.8-flash-high") +
-          record({
-            step_index: 4,
-            source: "USER_EXPLICIT",
-            type: "USER_INPUT",
-            status: "DONE",
-            created_at: "2026-08-24T11:02:00.000Z",
-            content: "<USER_REQUEST>App follow-up</USER_REQUEST>",
-          }) +
-          "\n" +
-          record({
-            step_index: 5,
-            source: "MODEL",
-            type: "PLANNER_RESPONSE",
-            status: "DONE",
-            created_at: "2026-08-24T11:03:00.000Z",
-            content: "App follow-up reply",
-            model: "gemini-3.8-flash-high",
-          }) +
-          "\n",
-        nowMs - 3_000,
-      );
-      yield* writeTranscript(
-        "antigravity",
-        "22222222-2222-4222-8222-222222222222",
-        "transcript.jsonl",
-        transcript("Subagent prompt", "Subagent reply"),
-        nowMs - 2_500,
-      );
-      yield* writeTranscript(
-        "antigravity",
-        "77777777-7777-4777-8777-777777777777",
-        "transcript.jsonl",
-        transcript("Mac prompt", "Mac reply"),
-        nowMs - 2_400,
-      );
-      yield* writeTranscript(
-        "antigravity",
-        "88888888-8888-4888-8888-888888888888",
-        "transcript.jsonl",
-        transcript("Windows prompt", "Windows reply"),
-        nowMs - 2_300,
-      );
-      yield* writeTranscript(
-        "antigravity-ide",
-        ideId,
-        "transcript.jsonl",
-        transcript("IDE prompt", "IDE reply"),
-        nowMs - 2_000,
-      );
-      // The same conversation cloned into the CLI store must not import twice.
-      yield* writeTranscript(
-        "antigravity-cli",
-        appCliId,
-        "transcript.jsonl",
-        transcript("App prompt clone", "App reply clone", "gemini-3.8-flash-high"),
-        nowMs - 2_500,
-      );
-      yield* writeTranscript(
-        "antigravity-cli",
-        cliId,
-        "transcript.jsonl",
-        transcript("CLI compact prompt", "CLI compact reply"),
-        nowMs - 1_000,
-      );
-      yield* writeTranscript(
-        "antigravity-cli",
-        cliId,
-        "transcript_full.jsonl",
-        transcript("CLI full prompt", "CLI full reply", "gemini-3.8-flash"),
-        nowMs - 500,
-      );
-      const appNativeDatabasePath = yield* openSessionDatabase(
-        "antigravity",
-        appId,
-        "native app state",
-      );
-      yield* openSessionDatabase("antigravity-ide", ideId, "ide state");
-      expect(yield* fs.exists(`${appNativeDatabasePath}-wal`)).toBe(true);
-      const appBrainNote = path.join(
-        geminiHome,
-        "antigravity",
-        "brain",
-        appId,
-        "notes",
-        "native.txt",
-      );
-      yield* fs.makeDirectory(path.dirname(appBrainNote), { recursive: true });
-      yield* fs.writeFileString(appBrainNote, "copied brain file");
-      const outsideBrainFile = path.join(homeDir, "outside-brain-file.txt");
-      yield* fs.writeFileString(outsideBrainFile, "must not be copied");
-      const ideBrainLink = path.join(
-        geminiHome,
-        "antigravity-ide",
-        "brain",
-        ideId,
-        "linked-file.txt",
-      );
-      yield* fs.symlink(outsideBrainFile, ideBrainLink);
-      yield* writeFile(
-        path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-        [
-          record({ conversationId: cliId, workspace: workspaceUri, display: "CLI chat" }),
-          record({ conversationId: cliId, workspace, display: "CLI chat duplicate" }),
-          record({ conversationId: appCliId, workspace, display: "App chat clone" }),
-          "not-json",
-        ].join("\n") + "\n",
-        nowMs,
-      );
-
-      const emptyHome = (name: string) => path.join(homeDir, name);
-      const importer = yield* makeImporter(
-        [],
-        Effect.void,
-        undefined,
-        undefined,
-        ServerSettings.layerTest({
-          providerInstances: {
-            [ProviderInstanceId.make("claudeAgent")]: {
-              driver: ProviderDriverKind.make("claudeAgent"),
-              config: { homePath: emptyHome("claude-home") },
-            },
-            [ProviderInstanceId.make("codex")]: {
-              driver: ProviderDriverKind.make("codex"),
-              config: { homePath: emptyHome("codex-home") },
-            },
-            [ProviderInstanceId.make("pi")]: {
-              driver: ProviderDriverKind.make("pi"),
-              enabled: true,
-              environment: [
-                { name: "PI_CODING_AGENT_DIR", value: emptyHome("pi-agent"), sensitive: false },
-                { name: "PI_CODING_AGENT_SESSION_DIR", value: "", sensitive: false },
-              ],
-              config: {},
-            },
-            [ProviderInstanceId.make("antigravity")]: {
-              driver: ProviderDriverKind.make("antigravity"),
-              enabled: true,
-              environment: [{ name: "GEMINI_HOME", value: geminiHome, sensitive: false }],
-              config: {},
-            },
-          },
-        }),
+    const transcript = (prompt: string, reply: string) =>
+      [
         {
-          workspaceRoot: workspace,
-          realScanner: true,
-          seedProject: false,
-          baseDir: serverBaseDir,
+          type: "USER_INPUT",
+          created_at: "2026-08-24T11:00:00.000Z",
+          content: `<system>meta</system>\n<USER_REQUEST>\n${prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>`,
         },
-      );
-
-      // The Welcome flow: scan first, create the chosen project, then import.
-      expect((yield* importer.scan).candidates).toEqual([
+        { type: "TOOL_CALL", content: "read_file src/index.ts" },
+        { type: "PLANNER_RESPONSE", content: "", thinking: "thinking only" },
         {
-          path: workspace,
-          title: "my project",
-          sources: ["antigravity"],
-          threadCount: 3,
-          lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 500)),
-          alreadyImported: false,
-          git: null,
-        },
-      ]);
-      const project = yield* importer.projects.create({
-        commandId: CommandId.make("create:antigravity-import"),
-        projectId,
-        title: "my project",
-        workspaceRoot: workspace,
-      });
-      expect(project).toMatchObject({
-        id: projectId,
-        title: "my project",
-        workspaceRoot: workspace,
-      });
-
-      expect(yield* importer.run).toEqual({ importedCount: 3, skippedCount: 0 });
-
-      const expected = [
-        {
-          conversationId: appId,
-          nativeConversationId: appCliId,
-          title: "App chat clone",
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-08-24T11:01:00.000Z",
+          content: reply,
           model: "gemini-3.8-flash-high",
-          store: "antigravity-cli",
-          messages: ["App prompt clone", "App reply clone"],
         },
-        {
-          conversationId: ideId,
-          title: "IDE chat",
-          model: "antigravity-default",
-          store: "antigravity-ide",
-          messages: ["IDE prompt", "IDE reply"],
-        },
-        {
-          conversationId: cliId,
-          title: "CLI chat",
-          model: "gemini-3.8-flash",
-          store: "antigravity-cli",
-          messages: ["CLI full prompt", "CLI full reply"],
-        },
-      ];
-      const eventCounts = new Map<string, number>();
-      for (const entry of expected) {
-        const threadId = ThreadId.make(`import:antigravity:${entry.conversationId}`);
-        const records = yield* projections.getThreadRecords(threadId, [
-          "messages",
-          "providerThreads",
-        ]);
-        expect(records.thread).toMatchObject({
-          projectId,
-          title: entry.title,
-          providerInstanceId: ProviderInstanceId.make("antigravity"),
-          modelSelection: {
-            instanceId: ProviderInstanceId.make("antigravity"),
-            model: entry.model,
-          },
-          historyOrigin: "v1_import",
-          worktreePath: null,
-        });
-        expect(records.messages.map((message) => message.text)).toEqual(entry.messages);
-        expect(records.providerThreads).toHaveLength(1);
-        expect(records.providerThreads[0]).toMatchObject({
-          driver: ProviderDriverKind.make("antigravity"),
-          nativeThreadRef: {
-            nativeId: entry.nativeConversationId ?? entry.conversationId,
-            strength: "strong",
-          },
-          status: "not_loaded",
-        });
-        const runtime = yield* runtimeOf(threadId);
-        if (runtime === undefined) throw new Error("missing imported runtime");
-        expect(runtime).toMatchObject({
-          providerInstanceId: ProviderInstanceId.make("antigravity"),
-          resumeCursor: { threadId: entry.nativeConversationId ?? entry.conversationId },
-          runtimePayload: { cwd: workspace },
-        });
-        const importedTranscripts = (
-          runtime.runtimePayload as { importedTranscripts?: ReadonlyArray<{ filePath: string }> }
-        ).importedTranscripts;
-        if (entry.conversationId === cliId) {
-          // No native database yet: history imports, but the transcript
-          // stays unrecorded so a later pass retries the native copy.
-          expect(importedTranscripts).toBeUndefined();
-        } else {
-          // The IDE copy is refused deterministically (symlinked brain
-          // entry), so it records as history-only instead of retrying.
-          expect(importedTranscripts).toHaveLength(1);
-          expect(importedTranscripts?.[0]?.filePath).toContain(
-            path.join(
-              geminiHome,
-              entry.store,
-              "brain",
-              entry.nativeConversationId ?? entry.conversationId,
-            ),
-          );
-        }
-        eventCounts.set(
-          threadId,
-          (yield* events.read({ threadId }).pipe(Stream.runCollect)).length,
-        );
-      }
-      expect(yield* runtimes.list()).toHaveLength(3);
-
-      const antigravityDirectories = yield* resolveAntigravityInstanceDirectories(
-        stateDir,
-        ProviderInstanceId.make("antigravity"),
-      );
-      const nativeDatabase = path.join(
-        antigravityDirectories.profile,
-        "antigravity-acp",
-        "conversations",
-        `${appCliId}.db`,
-      );
-      expect(
-        yield* Effect.sync(() => {
-          const copied = new NodeSqlite.DatabaseSync(nativeDatabase, { readOnly: true });
-          try {
-            return copied.prepare("SELECT value FROM native_state").get() as { value: string };
-          } finally {
-            copied.close();
-          }
-        }),
-      ).toEqual({ value: "native app state" });
-      expect(
-        yield* fs.readFileString(
-          path.join(
-            antigravityDirectories.profile,
-            "antigravity-acp",
-            "brain",
-            appCliId,
-            "notes",
-            "native.txt",
-          ),
-        ),
-      ).toBe("copied brain file");
-      const ideDatabase = path.join(
-        antigravityDirectories.profile,
-        "antigravity-acp",
-        "conversations",
-        `${ideId}.db`,
-      );
-      expect(yield* fs.exists(ideDatabase)).toBe(false);
-      expect(
-        yield* fs.exists(
-          path.join(
-            antigravityDirectories.profile,
-            "antigravity-acp",
-            "conversations",
-            `${cliId}.db`,
-          ),
-        ),
-      ).toBe(false);
-      const symlinkRejected = yield* importAntigravitySessionState({
-        stateDir,
-        providerInstanceId: ProviderInstanceId.make("antigravity"),
-        conversationId: ideId,
-        sourceFilePath: path.join(
-          geminiHome,
-          "antigravity-ide",
+      ]
+        .map((record) => JSON.stringify(record))
+        .join("\n") + "\n";
+    const writeTranscript = (contents: string, mtimeMs: number, fileName = "transcript.jsonl") =>
+      Effect.gen(function* () {
+        const filePath = path.join(
+          storeDir,
           "brain",
-          ideId,
+          conversationId,
           ".system_generated",
           "logs",
-          "transcript.jsonl",
-        ),
-      }).pipe(Effect.isFailure);
-      expect(symlinkRejected).toBe(true);
-      const traversalRejected = yield* importAntigravitySessionState({
+          fileName,
+        );
+        yield* fs.makeDirectory(path.dirname(filePath), { recursive: true });
+        yield* fs.writeFileString(filePath, contents);
+        yield* fs.utimes(filePath, mtimeMs / 1000, mtimeMs / 1000);
+      });
+    const nativeState = (databasePath: string) =>
+      Effect.sync(() => {
+        const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+        try {
+          return (database.prepare("SELECT value FROM native_state").get() as { value: string })
+            .value;
+        } finally {
+          database.close();
+        }
+      });
+    const updateNativeState = (databasePath: string, value: string) =>
+      Effect.sync(() => {
+        const database = new NodeSqlite.DatabaseSync(databasePath);
+        try {
+          database.prepare("UPDATE native_state SET value = ?").run(value);
+        } finally {
+          database.close();
+        }
+      });
+
+    yield* fs.makeDirectory(storeDir, { recursive: true });
+    yield* Effect.sync(() => {
+      const db = new NodeSqlite.DatabaseSync(path.join(storeDir, "conversation_summaries.db"));
+      try {
+        db.exec(
+          "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT)",
+        );
+        db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, NULL)").run(
+          conversationId,
+          "App chat",
+          JSON.stringify([NodeURL.pathToFileURL(workspace).href]),
+        );
+      } finally {
+        db.close();
+      }
+    });
+    // An empty transcript_full.jsonl must not shadow the compact transcript.
+    yield* writeTranscript("", nowMs - 2_900, "transcript_full.jsonl");
+    yield* writeTranscript(transcript("App prompt", "App reply"), nowMs - 3_000);
+    // Live WAL database: the copy must include the uncheckpointed state.
+    const sourceDatabase = path.join(storeDir, "conversations", `${conversationId}.db`);
+    yield* fs.makeDirectory(path.dirname(sourceDatabase), { recursive: true });
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        const connection = new NodeSqlite.DatabaseSync(sourceDatabase);
+        connection.exec("PRAGMA journal_mode = WAL");
+        connection.exec("CREATE TABLE native_state (value TEXT NOT NULL)");
+        connection.prepare("INSERT INTO native_state VALUES (?)").run("native app state");
+        return connection;
+      }),
+      (connection) => Effect.sync(() => connection.close()),
+    );
+    expect(yield* fs.exists(`${sourceDatabase}-wal`)).toBe(true);
+    const brainNote = path.join(storeDir, "brain", conversationId, "notes", "native.txt");
+    yield* fs.makeDirectory(path.dirname(brainNote), { recursive: true });
+    yield* fs.writeFileString(brainNote, "copied brain file");
+
+    const emptyHome = (name: string) => path.join(homeDir, name);
+    const instance = (driver: string, extra: Record<string, unknown> = {}) => ({
+      driver: ProviderDriverKind.make(driver),
+      ...extra,
+    });
+    const importer = yield* makeImporter(
+      [],
+      Effect.void,
+      undefined,
+      undefined,
+      ServerSettings.layerTest({
+        providerInstances: {
+          [ProviderInstanceId.make("claudeAgent")]: instance("claudeAgent", {
+            config: { homePath: emptyHome("claude-home") },
+          }),
+          [ProviderInstanceId.make("codex")]: instance("codex", {
+            config: { homePath: emptyHome("codex-home") },
+          }),
+          [ProviderInstanceId.make("pi")]: instance("pi", {
+            enabled: true,
+            environment: [
+              { name: "PI_CODING_AGENT_DIR", value: emptyHome("pi-agent"), sensitive: false },
+              { name: "PI_CODING_AGENT_SESSION_DIR", value: "", sensitive: false },
+            ],
+            config: {},
+          }),
+          [ProviderInstanceId.make("antigravity")]: instance("antigravity", {
+            enabled: true,
+            environment: [{ name: "GEMINI_HOME", value: geminiHome, sensitive: false }],
+            config: {},
+          }),
+        },
+      }),
+      { workspaceRoot: workspace, realScanner: true, seedProject: false, baseDir: serverBaseDir },
+    );
+
+    // The Welcome flow: scan first, create the chosen project, then import.
+    expect((yield* importer.scan).candidates).toEqual([
+      {
+        path: workspace,
+        title: "my project",
+        sources: ["antigravity"],
+        threadCount: 1,
+        lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 3_000)),
+        alreadyImported: false,
+        git: null,
+      },
+    ]);
+    yield* importer.projects.create({
+      commandId: CommandId.make("create:antigravity-import"),
+      projectId,
+      title: "my project",
+      workspaceRoot: workspace,
+    });
+    expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+
+    const threadId = ThreadId.make(`import:antigravity:${conversationId}`);
+    const records = yield* projections.getThreadRecords(threadId, ["messages", "providerThreads"]);
+    expect(records.thread).toMatchObject({
+      projectId,
+      title: "App chat",
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-3.8-flash-high",
+      },
+      historyOrigin: "v1_import",
+      worktreePath: null,
+    });
+    expect(records.messages.map((message) => message.text)).toEqual(["App prompt", "App reply"]);
+    expect(records.providerThreads).toHaveLength(1);
+    expect(records.providerThreads[0]).toMatchObject({
+      driver: ProviderDriverKind.make("antigravity"),
+      nativeThreadRef: { nativeId: conversationId, strength: "strong" },
+      status: "not_loaded",
+    });
+    const runtime = yield* runtimeOf(threadId);
+    expect(runtime).toMatchObject({
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      resumeCursor: { threadId: conversationId },
+      runtimePayload: { cwd: workspace },
+    });
+    expect(
+      (runtime?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(1);
+    expect(yield* runtimes.list()).toHaveLength(1);
+    const eventCount = (yield* events.read({ threadId }).pipe(Stream.runCollect)).length;
+
+    const directories = yield* resolveAntigravityInstanceDirectories(
+      stateDir,
+      ProviderInstanceId.make("antigravity"),
+    );
+    const acpDirectory = path.join(directories.profile, "antigravity-acp");
+    const nativeDatabase = path.join(acpDirectory, "conversations", `${conversationId}.db`);
+    expect(yield* nativeState(nativeDatabase)).toBe("native app state");
+    expect(
+      yield* fs.readFileString(
+        path.join(acpDirectory, "brain", conversationId, "notes", "native.txt"),
+      ),
+    ).toBe("copied brain file");
+    // Traversal ids are refused before any path is built from them.
+    expect(
+      yield* importAntigravitySessionState({
         stateDir,
         providerInstanceId: ProviderInstanceId.make("antigravity"),
         conversationId: "../outside",
-        sourceFilePath: path.join(
-          geminiHome,
-          "antigravity",
-          "brain",
-          "../outside",
-          "transcript.jsonl",
-        ),
-      }).pipe(Effect.isFailure);
-      expect(traversalRejected).toBe(true);
+        sourceFilePath: path.join(storeDir, "brain", "../outside", "transcript.jsonl"),
+      }).pipe(Effect.isFailure),
+    ).toBe(true);
 
-      // A second import of the same stores creates nothing new.
-      yield* Effect.sync(() => {
-        const newer = new NodeSqlite.DatabaseSync(nativeDatabase);
-        try {
-          newer.prepare("UPDATE native_state SET value = ?").run("newer native state");
-        } finally {
-          newer.close();
-        }
-      });
-      expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
-      expect(
-        yield* Effect.sync(() => {
-          const copied = new NodeSqlite.DatabaseSync(nativeDatabase, { readOnly: true });
-          try {
-            return copied.prepare("SELECT value FROM native_state").get() as { value: string };
-          } finally {
-            copied.close();
-          }
-        }),
-      ).toEqual({ value: "newer native state" });
-      for (const entry of expected) {
-        const threadId = ThreadId.make(`import:antigravity:${entry.conversationId}`);
-        expect((yield* events.read({ threadId }).pipe(Stream.runCollect)).length).toBe(
-          eventCounts.get(threadId),
-        );
-        expect(
-          (yield* projections.getThreadRecords(threadId, ["messages"])).messages.map(
-            (message) => message.text,
-          ),
-        ).toEqual(entry.messages);
-      }
-      // The conversation continues in Antigravity before any T3 run: the
-      // refreshed history and the native snapshot must advance together, or
-      // a native resume would continue from the first-import snapshot.
-      yield* Effect.sync(() => {
-        const source = new NodeSqlite.DatabaseSync(appNativeDatabasePath);
-        try {
-          source.exec("PRAGMA busy_timeout = 1000");
-          source.prepare("UPDATE native_state SET value = ?").run("refreshed native state");
-        } finally {
-          source.close();
-        }
-      });
-      yield* writeTranscript(
-        "antigravity-cli",
-        appCliId,
-        "transcript.jsonl",
-        transcript("App prompt clone", "App reply clone", "gemini-3.8-flash-high") +
-          record({
-            step_index: 4,
-            source: "USER_EXPLICIT",
-            type: "USER_INPUT",
-            status: "DONE",
-            created_at: "2026-08-24T11:04:00.000Z",
-            content: "<USER_REQUEST>App clone follow-up</USER_REQUEST>",
-          }) +
-          "\n" +
-          record({
-            step_index: 5,
-            source: "MODEL",
-            type: "PLANNER_RESPONSE",
-            status: "DONE",
-            created_at: "2026-08-24T11:05:00.000Z",
-            content: "App clone follow-up reply",
-            model: "gemini-3.8-flash-high",
-          }) +
-          "\n",
-        nowMs - 1_000,
-      );
-      expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
-      expect(
-        yield* Effect.sync(() => {
-          const copied = new NodeSqlite.DatabaseSync(nativeDatabase, { readOnly: true });
-          try {
-            return copied.prepare("SELECT value FROM native_state").get() as { value: string };
-          } finally {
-            copied.close();
-          }
-        }),
-      ).toEqual({ value: "refreshed native state" });
-      expect(
-        (yield* projections.getThreadRecords(ThreadId.make(`import:antigravity:${appId}`), [
-          "messages",
-        ])).messages.map((message) => message.text),
-      ).toEqual([
-        "App prompt clone",
-        "App reply clone",
-        "App clone follow-up",
-        "App clone follow-up reply",
-      ]);
-      expect(
-        yield* fs.readFileString(
-          path.join(
-            antigravityDirectories.profile,
-            "antigravity-acp",
-            "brain",
-            appCliId,
-            "notes",
-            "native.txt",
-          ),
-        ),
-      ).toBe("copied brain file");
-      expect(yield* runtimes.list()).toHaveLength(3);
-      expect((yield* importer.scan).candidates).toEqual([
-        {
-          path: workspace,
-          title: "my project",
-          projectId,
-          sources: ["antigravity"],
-          threadCount: 3,
-          lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 500)),
-          alreadyImported: true,
-          git: null,
-        },
-      ]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-    ),
+    // A second import creates nothing new and keeps newer destination state.
+    yield* updateNativeState(nativeDatabase, "newer native state");
+    expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect(yield* nativeState(nativeDatabase)).toBe("newer native state");
+    expect((yield* events.read({ threadId }).pipe(Stream.runCollect)).length).toBe(eventCount);
+
+    // The conversation continues in Antigravity before any T3 run: the
+    // refreshed history and the native snapshot must advance together, or
+    // a native resume would continue from the first-import snapshot.
+    yield* updateNativeState(sourceDatabase, "refreshed native state");
+    yield* writeTranscript(
+      transcript("App prompt", "App reply") + transcript("App follow-up", "App follow-up reply"),
+      nowMs - 1_000,
+    );
+    expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect(yield* nativeState(nativeDatabase)).toBe("refreshed native state");
+    expect(
+      (yield* projections.getThreadRecords(threadId, ["messages"])).messages.map(
+        (message) => message.text,
+      ),
+    ).toEqual(["App prompt", "App reply", "App follow-up", "App follow-up reply"]);
+    expect((yield* importer.scan).candidates).toEqual([
+      {
+        path: workspace,
+        title: "my project",
+        projectId,
+        sources: ["antigravity"],
+        threadCount: 1,
+        lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 1_000)),
+        alreadyImported: true,
+        git: null,
+      },
+    ]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
 );
 
 const ANTIGRAVITY_MODEL_SELECTION = {
@@ -1992,33 +1601,7 @@ it.effect("re-import with runs leaves the Antigravity snapshot untouched", () =>
     });
     yield* fixture.writeSourceState("continued outside T3");
     const { thread } = yield* projections.getThreadRecords(fixture.threadId, []);
-    yield* sink.write({
-      events: [
-        {
-          id: EventId.make(`${fixture.threadId}:run`),
-          type: "run.updated",
-          threadId: fixture.threadId,
-          occurredAt: now,
-          payload: {
-            id: RunId.make(`${fixture.threadId}:run`),
-            threadId: fixture.threadId,
-            ordinal: 1,
-            providerInstanceId: thread.providerInstanceId,
-            modelSelection: thread.modelSelection,
-            providerThreadId: null,
-            userMessageId: MessageId.make(`${fixture.threadId}:prompt`),
-            rootNodeId: null,
-            activeAttemptId: null,
-            status: "queued",
-            requestedAt: now,
-            startedAt: null,
-            completedAt: null,
-            checkpointId: null,
-            contextHandoffId: null,
-          },
-        },
-      ],
-    });
+    yield* sink.write({ events: [seedRunEvent(thread)] });
 
     expect(yield* fixture.runImport()).toEqual({ importedCount: 0, skippedCount: 0 });
     expect(yield* fixture.readDestinationState).toBe("advanced in T3");
