@@ -1767,16 +1767,11 @@ export const make = Effect.gen(function* () {
             let bytesRead = 0;
             const reserve = (bytes: number) => {
               recordBytes += bytes;
-              const deferAntigravityHistoryBudget =
-                source === "antigravity" &&
-                (antigravityRecordType === undefined ||
-                  (antigravityRecordType !== "USER_INPUT" &&
-                    antigravityRecordType !== "PLANNER_RESPONSE"));
-              const limit = deferAntigravityHistoryBudget
-                ? MAX_IMPORT_HISTORY_BYTES * 2
-                : MAX_IMPORT_HISTORY_BYTES;
-              const used = deferAntigravityHistoryBudget ? recordBytes : historyBytes + recordBytes;
-              if (used > limit) {
+              // A record whose type is not known yet (Antigravity puts
+              // content before type) is assembled speculatively and may be
+              // dropped, but it still shares the one history budget: peak
+              // retained-plus-speculative bytes stay within the cap.
+              if (historyBytes + recordBytes > MAX_IMPORT_HISTORY_BYTES) {
                 throw new TranscriptJsonLimitError({
                   message: "Transcript selected history exceeds the 32 MiB memory budget",
                 });
@@ -2288,9 +2283,10 @@ export const make = Effect.gen(function* () {
     return { transcripts, truncated, operationsUsed: operationBudget - operationsRemaining };
   });
 
-  // transcript_full.jsonl is preferred over the compact transcript.jsonl, but
-  // the compact copy stays available as a fallback when the full one is
-  // corrupt or holds no user message.
+  // The newest copy wins: a compact transcript.jsonl written after
+  // transcript_full.jsonl holds the later conversation. The full copy is
+  // preferred only on an mtime tie, and the other copy stays available as
+  // a fallback when the winner is corrupt or holds no user message.
   const resolveAntigravityTranscriptPath = Effect.fnUntraced(function* (
     storeDir: string,
     conversationId: string,
@@ -2309,6 +2305,13 @@ export const make = Effect.gen(function* () {
         copies.push({ filePath, stats: stats.value });
       }
     }
+    // Newest first; the full copy was pushed first, so a stable sort keeps
+    // it ahead of the compact copy on an mtime tie.
+    copies.sort(
+      (left, right) =>
+        Option.getOrThrow(right.stats.mtime).getTime() -
+        Option.getOrThrow(left.stats.mtime).getTime(),
+    );
     const [primary, fallback] = copies;
     if (primary === undefined) return null;
     return {
@@ -2591,7 +2594,13 @@ export const make = Effect.gen(function* () {
           const newline = text.indexOf("\n");
           return newline === -1 ? "" : text.slice(newline + 1);
         }),
-      ).pipe(Effect.orElseSucceed(() => ""));
+      ).pipe(
+        Effect.orElseSucceed(() => {
+          // CLI-only conversations may be missing from this scan.
+          truncated = true;
+          return "";
+        }),
+      );
       const cliConversations = new Map<
         string,
         { conversationId: string; cwdCandidates: Array<string>; title: string | undefined }
@@ -2672,7 +2681,9 @@ export const make = Effect.gen(function* () {
       const ordered = copies.toSorted(
         (left, right) =>
           Number(right.identity.size > 0) - Number(left.identity.size > 0) ||
-          right.mtimeMs - left.mtimeMs,
+          right.mtimeMs - left.mtimeMs ||
+          Number(path.basename(right.filePath) === "transcript_full.jsonl") -
+            Number(path.basename(left.filePath) === "transcript_full.jsonl"),
       );
       const winner = ordered[0]!;
       // A summary title reflects /rename, so it beats the CLI history's
@@ -3356,11 +3367,17 @@ export const make = Effect.gen(function* () {
             ...(transcript.fallbackTranscripts ?? []),
           ];
           let skipped: AgentSessionRecentThread | undefined;
+          // Fallback copies of one conversation charge the import budget
+          // once, at the largest copy tried, not once per attempt.
+          let chargedBytes = 0;
           for (const attempt of attempts) {
             const completed = completedByFile.get(
               `${candidate.providerInstanceId}\0${attempt.filePath}`,
             );
-            if (completed === undefined && (transcriptsRemaining === 0 || bytesRemaining === 0)) {
+            if (
+              completed === undefined &&
+              (transcriptsRemaining === 0 || bytesRemaining + chargedBytes === 0)
+            ) {
               return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
             }
             const stats = yield* statOption(attempt.filePath);
@@ -3374,7 +3391,8 @@ export const make = Effect.gen(function* () {
                 source.provider === candidate.source && sameTranscriptIdentity(source, identity),
             );
             // An Antigravity rename changes only the summary index, not the
-            // transcript: a changed index title re-imports for the refresh.
+            // transcript: an index title that differs from the imported one
+            // re-imports for the refresh.
             const titleChanged =
               candidate.source === "antigravity" &&
               transcript.title !== undefined &&
@@ -3391,14 +3409,15 @@ export const make = Effect.gen(function* () {
             if (
               transcriptsRemaining === 0 ||
               identity.size > MAX_IMPORTED_TRANSCRIPT_BYTES ||
-              identity.size > bytesRemaining ||
+              identity.size - chargedBytes > bytesRemaining ||
               (isCompressedTranscript(attempt.filePath) && decompressionBudget.bytesRemaining === 0)
             ) {
               // A smaller fallback copy may still fit the remaining budget.
               skipped = { _tag: "Skipped", reason: "limit" };
               continue;
             }
-            bytesRemaining -= identity.size;
+            bytesRemaining -= Math.max(0, identity.size - chargedBytes);
+            chargedBytes = Math.max(chargedBytes, identity.size);
             const snapshot = yield* readTranscript(
               attempt.filePath,
               identity,
@@ -3510,9 +3529,9 @@ export const make = Effect.gen(function* () {
               provider: parsedThread.source,
               providerInstanceId: parsedThread.providerInstanceId,
               providerSessionId: parsedThread.providerSessionId,
-              ...(candidate.source === "antigravity" && transcript.title !== undefined
-                ? { title: transcript.title }
-                : {}),
+              // The title this import carries, so a later refresh can tell
+              // a source rename from a manual rename in T3.
+              title: savedTitle ?? parsedThread.title,
             };
             const sessionKey = `${parsedThread.providerInstanceId}\0${parsedThread.providerSessionId}`;
             if (importedSessions.has(sessionKey)) {

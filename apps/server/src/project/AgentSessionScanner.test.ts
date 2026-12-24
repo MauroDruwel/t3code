@@ -237,6 +237,13 @@ const antigravityTranscript = (prompt: string, reply: string, hiddenToolContent?
     }),
   ].join("\n") + "\n";
 
+const antigravityPlannerOnly =
+  encodeTranscriptRecord({
+    type: "PLANNER_RESPONSE",
+    created_at: "2026-08-24T11:01:00.000Z",
+    content: "Reply without a prompt",
+  }) + "\n";
+
 const antigravityTranscriptPath = (
   path: Path.Path,
   geminiHome: string,
@@ -1252,15 +1259,8 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("discovers Antigravity App, IDE, and CLI sessions once per conversation", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const fs = yield* FileSystem.FileSystem;
-      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
-      yield* TestClock.setTime(nowMs);
-      const homeDir = yield* makeTempDir("t3code-antigravity-home-");
-      const workspace = path.join(homeDir, "my project");
-      yield* fs.makeDirectory(workspace, { recursive: true });
-      const geminiHome = path.join(homeDir, ".gemini");
-      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-home-");
       const uri = JSON.stringify([workspaceUri]);
 
       yield* writeAntigravitySummaries(geminiHome, "antigravity", [
@@ -1387,7 +1387,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       expect(result.candidates).toEqual([
         {
           path: workspace,
-          title: "my project",
+          title: "workspace",
           sources: ["antigravity"],
           threadCount: 4,
           lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 500)),
@@ -1575,15 +1575,11 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     Effect.gen(function* () {
       const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
         yield* makeAntigravityFixture("t3code-antigravity-fallback-home-");
-      const plannerOnly =
-        encodeTranscriptRecord({
-          type: "PLANNER_RESPONSE",
-          created_at: "2026-08-24T11:01:00.000Z",
-          content: "Reply without a prompt",
-        }) + "\n";
       const crossStoreId = "11111111-1111-4111-8111-111111111111";
       const compactId = "22222222-2222-4222-8222-222222222222";
       const emptyId = "33333333-3333-4333-8333-333333333333";
+      const newerCompactId = "44444444-4444-4444-8444-444444444444";
+      const tieFullId = "55555555-5555-4555-8555-555555555555";
 
       // The newest copy holds no user message; the older copy in another
       // store is the one that must import.
@@ -1591,6 +1587,8 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         [crossStoreId, "Cross store fallback", JSON.stringify([workspaceUri]), null],
         [compactId, "Compact fallback", JSON.stringify([workspaceUri]), null],
         [emptyId, "Empty everywhere", JSON.stringify([workspaceUri]), null],
+        [newerCompactId, "Newer compact", JSON.stringify([workspaceUri]), null],
+        [tieFullId, "Tie full", JSON.stringify([workspaceUri]), null],
       ]);
       yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
         [crossStoreId, "Cross store fallback", JSON.stringify([workspaceUri]), null],
@@ -1599,7 +1597,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         geminiHome,
         store: "antigravity",
         conversationId: crossStoreId,
-        contents: plannerOnly,
+        contents: antigravityPlannerOnly,
         mtimeMs: nowMs - 500,
       });
       yield* writeAntigravityTranscript({
@@ -1615,7 +1613,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         geminiHome,
         store: "antigravity",
         conversationId: compactId,
-        contents: plannerOnly,
+        contents: antigravityPlannerOnly,
         mtimeMs: nowMs - 500,
         fileName: "transcript_full.jsonl",
       });
@@ -1630,9 +1628,26 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         geminiHome,
         store: "antigravity",
         conversationId: emptyId,
-        contents: plannerOnly,
+        contents: antigravityPlannerOnly,
         mtimeMs: nowMs - 500,
       });
+      // A compact copy written after the full copy holds the later
+      // conversation and wins; on an mtime tie the full copy wins.
+      for (const [conversationId, fileName, prompt, mtimeMs] of [
+        [newerCompactId, "transcript_full.jsonl", "Old full prompt", nowMs - 2_000],
+        [newerCompactId, "transcript.jsonl", "New compact prompt", nowMs - 500],
+        [tieFullId, "transcript_full.jsonl", "Tie full prompt", nowMs - 1_000],
+        [tieFullId, "transcript.jsonl", "Tie compact prompt", nowMs - 1_000],
+      ] as const) {
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity",
+          conversationId,
+          contents: antigravityTranscript(prompt, `${prompt} reply`),
+          mtimeMs,
+          fileName,
+        });
+      }
 
       const outcomes = yield* runRecentThreadOutcomes({
         ...antigravityInput(path, homeDir, geminiHome),
@@ -1647,6 +1662,16 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       ).toEqual({
         [crossStoreId]: "Cross store fallback",
         [compactId]: "Compact fallback",
+        [newerCompactId]: "Newer compact",
+        [tieFullId]: "Tie full",
+      });
+      expect(
+        Object.fromEntries(
+          threads.map((thread) => [thread.providerSessionId, thread.messages[0]?.text]),
+        ),
+      ).toMatchObject({
+        [newerCompactId]: "New compact prompt",
+        [tieFullId]: "Tie full prompt",
       });
       expect(
         threads
@@ -1662,6 +1687,46 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       expect(outcomes.filter((outcome) => outcome._tag === "Skipped")).toEqual([
         { _tag: "Skipped", reason: "nothing-to-import" },
       ]);
+    }),
+  );
+
+  it.effect("caps speculative Antigravity records at the history budget", () =>
+    Effect.gen(function* () {
+      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-speculative-home-");
+      const conversationId = "66666666-6666-4666-8666-666666666666";
+      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+        [conversationId, "Speculative chat", JSON.stringify([workspaceUri]), null],
+      ]);
+      // Content before type is assembled before the record can be dropped
+      // as a tool call. 17 MiB of it charges over the 32 MiB budget, so
+      // the copy is a counted limit skip instead of importing.
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId,
+        contents:
+          [
+            encodeTranscriptRecord({
+              type: "USER_INPUT",
+              created_at: "2026-08-24T11:00:00.000Z",
+              content: "<USER_REQUEST>Prompt</USER_REQUEST>",
+            }),
+            JSON.stringify({ content: "x".repeat(17 * 1024 * 1024), type: "TOOL_CALL" }),
+            encodeTranscriptRecord({
+              type: "PLANNER_RESPONSE",
+              created_at: "2026-08-24T11:01:00.000Z",
+              content: "Reply",
+            }),
+          ].join("\n") + "\n",
+        mtimeMs: nowMs - 1_000,
+      });
+
+      const outcomes = yield* runRecentThreadOutcomes({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+      expect(outcomes).toEqual([{ _tag: "Skipped", reason: "limit" }]);
     }),
   );
 
@@ -1885,12 +1950,6 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     Effect.gen(function* () {
       const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
         yield* makeAntigravityFixture("t3code-antigravity-fallback-order-home-");
-      const plannerOnly =
-        encodeTranscriptRecord({
-          type: "PLANNER_RESPONSE",
-          created_at: "2026-08-24T11:01:00.000Z",
-          content: "Reply without a prompt",
-        }) + "\n";
       const staleCompactId = "11111111-1111-4111-8111-111111111111";
       const tieId = "22222222-2222-4222-8222-222222222222";
       for (const store of ["antigravity", "antigravity-ide"] as const) {
@@ -1905,7 +1964,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         geminiHome,
         store: "antigravity",
         conversationId: staleCompactId,
-        contents: plannerOnly,
+        contents: antigravityPlannerOnly,
         mtimeMs: nowMs - 500,
         fileName: "transcript_full.jsonl",
       });
@@ -1929,7 +1988,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         geminiHome,
         store: "antigravity",
         conversationId: tieId,
-        contents: plannerOnly,
+        contents: antigravityPlannerOnly,
         mtimeMs: nowMs - 500,
         fileName: "transcript_full.jsonl",
       });
