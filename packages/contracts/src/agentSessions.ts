@@ -17,6 +17,9 @@ export const AgentSessionImportSource = Schema.Struct({
   // records stored a number.
   inode: Schema.NullOr(Schema.Union([Schema.String, Schema.Number])),
   birthtimeMs: Schema.NullOr(Schema.Number),
+  // Title the source index held at import time (Antigravity summary/history).
+  // A later index title that differs re-imports so a rename refreshes.
+  title: Schema.optional(Schema.String),
 });
 export type AgentSessionImportSource = typeof AgentSessionImportSource.Type;
 
