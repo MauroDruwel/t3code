@@ -371,7 +371,38 @@ const make = Effect.gen(function* () {
                     ? []
                     : messageEvents({ threadId, index, message }),
                 );
+                // A rename in the source index refreshes the title too, but
+                // only while no T3 run could have renamed the thread here.
+                const importedTitle = thread.title.trim() === "" ? "Untitled thread" : thread.title;
+                const titleEvents: ReadonlyArray<OrchestrationV2DomainEvent> =
+                  runs.length === 0 && lockedThread.title !== importedTitle
+                    ? [
+                        {
+                          id: EventId.make(
+                            `${IMPORT_EVENT_PREFIX}:thread:${threadId}:title-refresh`,
+                          ),
+                          type: "thread.metadata-updated",
+                          threadId,
+                          providerInstanceId: thread.providerInstanceId,
+                          occurredAt: yield* DateTime.now,
+                          payload: { ...lockedThread, title: importedTitle },
+                        },
+                      ]
+                    : [];
+                const writeAllocated = Effect.fnUntraced(function* (
+                  events: ReadonlyArray<OrchestrationV2DomainEvent>,
+                ) {
+                  yield* eventSink.write({
+                    events: yield* Effect.forEach(events, (event) =>
+                      Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({
+                        ...event,
+                        id,
+                      })),
+                    ),
+                  });
+                });
                 if (changed.length === 0 && stored.length === thread.messages.length) {
+                  if (titleEvents.length > 0) yield* writeAllocated(titleEvents);
                   // With runs, the native snapshot has advanced past the
                   // import and must not be refreshed from the transcript.
                   return yield* runs.length > 0 ? finishExisting() : finishRefreshed();
@@ -394,6 +425,7 @@ const make = Effect.gen(function* () {
                 }
                 if (stored.length > thread.messages.length) return "thread-diverged" as const;
                 const events = [
+                  ...titleEvents,
                   ...(thread.omittedMessageCount > 0
                     ? [
                         historyTruncatedEvent({
@@ -406,14 +438,7 @@ const make = Effect.gen(function* () {
                   ...changed,
                 ];
                 // Import event ids name a message slot, and a slot's later revisions need their own.
-                yield* eventSink.write({
-                  events: yield* Effect.forEach(events, (event) =>
-                    Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({
-                      ...event,
-                      id,
-                    })),
-                  ),
-                });
+                yield* writeAllocated(events);
                 return yield* finishRefreshed();
               }),
             );

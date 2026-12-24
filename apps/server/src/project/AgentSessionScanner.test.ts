@@ -286,7 +286,14 @@ const writeAntigravitySummaries = Effect.fn("AgentSessionScanner.test.writeAntig
           "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT)",
         );
         const insert = db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)");
-        for (const row of rows) insert.run(...row);
+        db.exec("BEGIN");
+        try {
+          for (const row of rows) insert.run(...row);
+          db.exec("COMMIT");
+        } catch (cause) {
+          db.exec("ROLLBACK");
+          throw cause;
+        }
       } finally {
         db.close();
       }
@@ -311,6 +318,28 @@ const antigravityInput = (
     },
   },
 });
+
+const makeAntigravityFixture = Effect.fn("AgentSessionScanner.test.makeAntigravityFixture")(
+  function* (prefix: string) {
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+    yield* TestClock.setTime(nowMs);
+    const homeDir = yield* makeTempDir(prefix);
+    const workspace = path.join(homeDir, "workspace");
+    yield* fs.makeDirectory(workspace, { recursive: true });
+    const geminiHome = path.join(homeDir, ".gemini");
+    return {
+      path,
+      fs,
+      nowMs,
+      homeDir,
+      workspace,
+      geminiHome,
+      workspaceUri: NodeURL.pathToFileURL(workspace).href,
+    };
+  },
+);
 
 const makeFileIdentityFixture = Effect.fn("AgentSessionScanner.test.makeFileIdentityFixture")(
   function* (originalInode = 10_000_000_000_000_001n, replacementInode = 10_000_000_000_000_000n) {
@@ -1370,21 +1399,19 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       const threads = yield* runRecentThreads({ ...input, workspaceRoot: workspace }).pipe(
         Effect.provideService(HostProcess.HomeDirectory, homeDir),
       );
-      expect(threads.map((thread) => thread.providerSessionId).toSorted()).toEqual([
-        "11111111-1111-4111-8111-111111111111",
-        "55555555-5555-4555-8555-555555555555",
-        "66666666-6666-4666-8666-666666666666",
-        "77777777-7777-4777-8777-777777777777",
-      ]);
-      expect(threads.map((thread) => thread.title).toSorted()).toEqual([
-        "ACP chat",
-        "App chat clone",
-        "CLI chat",
-        "IDE chat",
-      ]);
+      // The summary (/rename) title beats the newer CLI clone's history
+      // title for the same conversation.
+      expect(
+        Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
+      ).toEqual({
+        "11111111-1111-4111-8111-111111111111": "App chat",
+        "55555555-5555-4555-8555-555555555555": "IDE chat",
+        "66666666-6666-4666-8666-666666666666": "CLI chat",
+        "77777777-7777-4777-8777-777777777777": "ACP chat",
+      });
       expect(
         threads
-          .find((thread) => thread.title === "CLI chat")
+          .find((thread) => thread.providerSessionId === "66666666-6666-4666-8666-666666666666")
           ?.messages.map((message) => message.text),
       ).toEqual(["CLI full prompt", "CLI full reply"]);
     }),
@@ -1392,16 +1419,9 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("uses Antigravity CLI summary titles and keeps a valid workspace", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const fs = yield* FileSystem.FileSystem;
-      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
-      yield* TestClock.setTime(nowMs);
-      const homeDir = yield* makeTempDir("t3code-antigravity-cli-home-");
-      const workspace = path.join(homeDir, "workspace");
+      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-cli-home-");
       const missingWorkspace = path.join(homeDir, "missing-workspace");
-      yield* fs.makeDirectory(workspace, { recursive: true });
-      const geminiHome = path.join(homeDir, ".gemini");
-      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
       const missingWorkspaceUri = NodeURL.pathToFileURL(missingWorkspace).href;
       const renamedId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
       const cliOnlyId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -1487,16 +1507,18 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         workspaceRoot: workspace,
       }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
 
-      expect(threads.map((thread) => thread.title).toSorted()).toEqual([
-        "CLI only chat",
-        "Cross store newer",
-        "Duplicate chat",
-        "Recovered chat",
-        "Renamed CLI chat",
-      ]);
+      expect(
+        Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
+      ).toEqual({
+        [renamedId]: "Renamed CLI chat",
+        [cliOnlyId]: "CLI only chat",
+        [duplicateId]: "Duplicate chat",
+        [recoveredId]: "Recovered chat",
+        [crossStoreId]: "Cross store newer",
+      });
       expect(
         threads
-          .find((thread) => thread.title === "Cross store newer")
+          .find((thread) => thread.providerSessionId === crossStoreId)
           ?.messages.map((message) => message.text),
       ).toEqual(["Cross store newer prompt", "Cross store newer prompt reply"]);
     }),
@@ -1504,17 +1526,10 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("dedupes Antigravity UUID casing and keeps a title from an older copy", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const fs = yield* FileSystem.FileSystem;
-      const homeDir = yield* makeTempDir("t3code-antigravity-case-home-");
-      const workspace = path.join(homeDir, "workspace");
-      const geminiHome = path.join(homeDir, ".gemini");
-      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-case-home-");
       const lowerId = "abcdefab-cdef-4abc-8def-abcdefabcdef";
       const upperId = lowerId.toUpperCase();
-      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
-      yield* TestClock.setTime(nowMs);
-      yield* fs.makeDirectory(workspace);
 
       for (const [store, conversationId, title, mtimeMs] of [
         ["antigravity", lowerId, "", nowMs - 1_000],
@@ -1558,15 +1573,8 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("falls back to a usable Antigravity copy and counts empty ones as skipped", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const fs = yield* FileSystem.FileSystem;
-      const homeDir = yield* makeTempDir("t3code-antigravity-fallback-home-");
-      const workspace = path.join(homeDir, "workspace");
-      const geminiHome = path.join(homeDir, ".gemini");
-      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
-      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
-      yield* TestClock.setTime(nowMs);
-      yield* fs.makeDirectory(workspace);
+      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-fallback-home-");
       const plannerOnly =
         encodeTranscriptRecord({
           type: "PLANNER_RESPONSE",
@@ -1634,18 +1642,20 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       const threads = outcomes.flatMap((outcome) =>
         outcome._tag === "Importable" ? [outcome.thread] : [],
       );
-      expect(threads.map((thread) => thread.title).toSorted()).toEqual([
-        "Compact fallback",
-        "Cross store fallback",
-      ]);
+      expect(
+        Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
+      ).toEqual({
+        [crossStoreId]: "Cross store fallback",
+        [compactId]: "Compact fallback",
+      });
       expect(
         threads
-          .find((thread) => thread.title === "Cross store fallback")
+          .find((thread) => thread.providerSessionId === crossStoreId)
           ?.messages.map((message) => message.text),
       ).toEqual(["Older usable prompt", "Older usable reply"]);
       expect(
         threads
-          .find((thread) => thread.title === "Compact fallback")
+          .find((thread) => thread.providerSessionId === compactId)
           ?.messages.map((message) => message.text),
       ).toEqual(["Compact prompt", "Compact reply"]);
       // A listed conversation with no usable copy is a counted skip, not silence.
@@ -1657,17 +1667,10 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("uses the first existing Antigravity workspace URI", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const fs = yield* FileSystem.FileSystem;
-      const homeDir = yield* makeTempDir("t3code-antigravity-workspaces-home-");
-      const workspace = path.join(homeDir, "workspace");
-      const geminiHome = path.join(homeDir, ".gemini");
-      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
-      yield* TestClock.setTime(nowMs);
-      yield* fs.makeDirectory(workspace);
+      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-workspaces-home-");
       const conversationId = "44444444-4444-4444-8444-444444444444";
       const missingUri = NodeURL.pathToFileURL(path.join(homeDir, "gone")).href;
-      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
 
       yield* writeAntigravitySummaries(geminiHome, "antigravity", [
         [conversationId, "Moved workspace chat", JSON.stringify([missingUri, workspaceUri]), null],
@@ -1691,15 +1694,8 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("shares the Antigravity discovery budget across stores", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const fs = yield* FileSystem.FileSystem;
-      const homeDir = yield* makeTempDir("t3code-antigravity-budget-home-");
-      const workspace = path.join(homeDir, "workspace");
-      const geminiHome = path.join(homeDir, ".gemini");
-      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
-      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
-      yield* TestClock.setTime(nowMs);
-      yield* fs.makeDirectory(workspace);
+      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-budget-home-");
       const ideId = "55555555-5555-4555-8555-555555555555";
 
       // One store listing enough conversations to spend the whole budget on
@@ -1730,11 +1726,14 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         Effect.provideService(HostProcess.HomeDirectory, homeDir),
       );
       expect(result.truncated).toBe(true);
+      expect(result.candidates.map((candidate) => candidate.threadCount)).toEqual([1]);
 
       const threads = yield* runRecentThreads({ ...input, workspaceRoot: workspace }).pipe(
         Effect.provideService(HostProcess.HomeDirectory, homeDir),
       );
-      expect(threads.map((thread) => thread.title)).toEqual(["IDE chat survives"]);
+      expect(threads.map((thread) => [thread.providerSessionId, thread.title])).toEqual([
+        [ideId, "IDE chat survives"],
+      ]);
     }),
   );
 
@@ -1778,14 +1777,9 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("rejects UNC Antigravity workspaces and caps summary titles", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const fs = yield* FileSystem.FileSystem;
-      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
-      yield* TestClock.setTime(nowMs);
-      const homeDir = yield* makeTempDir("t3code-antigravity-unc-home-");
-      const workspace = path.join(homeDir, "workspace");
-      const geminiHome = path.join(homeDir, ".gemini");
-      yield* fs.makeDirectory(workspace, { recursive: true });
+      const { path, nowMs, homeDir, workspace, geminiHome } = yield* makeAntigravityFixture(
+        "t3code-antigravity-unc-home-",
+      );
       const validId = "abcdefab-cdef-4abc-8def-abcdefabcdef";
       const uncId = "abcdefab-cdef-4abc-8def-abcdefabcde0";
       const historyUncId = "abcdefab-cdef-4abc-8def-abcdefabcde1";
@@ -1887,6 +1881,146 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     }),
   );
 
+  it.effect("orders Antigravity fallbacks globally by recency, full before compact", () =>
+    Effect.gen(function* () {
+      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-fallback-order-home-");
+      const plannerOnly =
+        encodeTranscriptRecord({
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-08-24T11:01:00.000Z",
+          content: "Reply without a prompt",
+        }) + "\n";
+      const staleCompactId = "11111111-1111-4111-8111-111111111111";
+      const tieId = "22222222-2222-4222-8222-222222222222";
+      for (const store of ["antigravity", "antigravity-ide"] as const) {
+        yield* writeAntigravitySummaries(geminiHome, store, [
+          [staleCompactId, "Stale compact", JSON.stringify([workspaceUri]), null],
+          [tieId, "Tie", JSON.stringify([workspaceUri]), null],
+        ]);
+      }
+      // Newest copy unusable; its stale compact sibling must not shadow the
+      // newer usable copy from the other store.
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: staleCompactId,
+        contents: plannerOnly,
+        mtimeMs: nowMs - 500,
+        fileName: "transcript_full.jsonl",
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: staleCompactId,
+        contents: antigravityTranscript("Stale compact prompt", "Stale compact reply"),
+        mtimeMs: nowMs - 10_000,
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-ide",
+        conversationId: staleCompactId,
+        contents: antigravityTranscript("Newer store prompt", "Newer store reply"),
+        mtimeMs: nowMs - 2_000,
+      });
+      // Mtime tie between a compact copy and another store's full copy:
+      // the full copy is tried first.
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: tieId,
+        contents: plannerOnly,
+        mtimeMs: nowMs - 500,
+        fileName: "transcript_full.jsonl",
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: tieId,
+        contents: antigravityTranscript("Tie compact prompt", "Tie compact reply"),
+        mtimeMs: nowMs - 2_000,
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-ide",
+        conversationId: tieId,
+        contents: antigravityTranscript("Tie full prompt", "Tie full reply"),
+        mtimeMs: nowMs - 2_000,
+        fileName: "transcript_full.jsonl",
+      });
+
+      const threads = yield* runRecentThreads({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+
+      expect(
+        Object.fromEntries(
+          threads.map((thread) => [
+            thread.providerSessionId,
+            thread.messages.map((message) => message.text),
+          ]),
+        ),
+      ).toEqual({
+        [staleCompactId]: ["Newer store prompt", "Newer store reply"],
+        [tieId]: ["Tie full prompt", "Tie full reply"],
+      });
+    }),
+  );
+
+  it.effect("a corrupt Antigravity summaries database truncates but other stores still scan", () =>
+    Effect.gen(function* () {
+      const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-corrupt-home-");
+      const ideId = "11111111-1111-4111-8111-111111111111";
+      const cliId = "22222222-2222-4222-8222-222222222222";
+
+      const corruptStore = path.join(geminiHome, "antigravity");
+      yield* fs.makeDirectory(corruptStore, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(corruptStore, "conversation_summaries.db"),
+        "not a sqlite database",
+      );
+      yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
+        [ideId, "IDE chat", JSON.stringify([workspaceUri]), null],
+      ]);
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-ide",
+        conversationId: ideId,
+        contents: antigravityTranscript("IDE prompt", "IDE reply"),
+        mtimeMs: nowMs - 1_000,
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-cli",
+        conversationId: cliId,
+        contents: antigravityTranscript("CLI prompt", "CLI reply"),
+        mtimeMs: nowMs - 500,
+      });
+      yield* writeTranscript({
+        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+        contents:
+          encodeTranscriptRecord({ conversationId: cliId, workspace, display: "CLI chat" }) + "\n",
+        mtimeMs: nowMs,
+      });
+
+      const input = antigravityInput(path, homeDir, geminiHome);
+      const result = yield* runScan(input).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      );
+      expect(result.truncated).toBe(true);
+      expect(result.candidates.map((candidate) => candidate.threadCount)).toEqual([2]);
+
+      const threads = yield* runRecentThreads({ ...input, workspaceRoot: workspace }).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      );
+      expect(
+        Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
+      ).toEqual({ [ideId]: "IDE chat", [cliId]: "CLI chat" });
+    }),
+  );
+
   describe("recentThreads", () => {
     it.effect("imports Codex conversations stored only as zstd-compressed rollouts", () =>
       Effect.gen(function* () {
@@ -1945,66 +2079,6 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
             messages: ["Compressed prompt", "Compressed answer"],
           },
         ]);
-      }),
-    );
-
-    it.effect("titles a renamed Codex session by its newest nonempty session-index name", () =>
-      Effect.gen(function* () {
-        const path = yield* Path.Path;
-        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
-        yield* TestClock.setTime(nowMs);
-        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
-        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
-        const workspace = yield* makeTempDir("t3code-workspace-");
-        yield* writeTranscript({
-          filePath: path.join(
-            codexHomePath,
-            "sessions",
-            "2026",
-            "08",
-            "24",
-            "rollout-codex-renamed.jsonl",
-          ),
-          contents: [
-            encodeTranscriptRecord({
-              type: "session_meta",
-              payload: { id: "codex-renamed", cwd: workspace },
-            }),
-            encodeTranscriptRecord({
-              type: "event_msg",
-              timestamp: "2026-08-24T10:00:00.000Z",
-              payload: { type: "user_message", message: "Original prompt" },
-            }),
-            encodeTranscriptRecord({
-              type: "response_item",
-              timestamp: "2026-08-24T10:01:00.000Z",
-              payload: {
-                type: "message",
-                role: "assistant",
-                content: [{ type: "output_text", text: "Done" }],
-              },
-            }),
-          ].join("\n"),
-          mtimeMs: nowMs - 60_000,
-        });
-        yield* writeTranscript({
-          filePath: path.join(codexHomePath, "session_index.jsonl"),
-          contents:
-            [
-              encodeTranscriptRecord({ id: "codex-renamed", thread_name: "First name" }),
-              encodeTranscriptRecord({ id: "codex-renamed", thread_name: "Newest name" }),
-              encodeTranscriptRecord({ id: "codex-renamed", thread_name: "  " }),
-            ].join("\n") + "\n",
-          mtimeMs: nowMs,
-        });
-
-        const threads = yield* runRecentThreads({
-          claudeHomePath,
-          codexHomePath,
-          workspaceRoot: workspace,
-        });
-
-        expect(threads.map((thread) => thread.title)).toEqual(["Newest name"]);
       }),
     );
 

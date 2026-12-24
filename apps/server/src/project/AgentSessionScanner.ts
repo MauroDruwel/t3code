@@ -2675,10 +2675,12 @@ export const make = Effect.gen(function* () {
           right.mtimeMs - left.mtimeMs,
       );
       const winner = ordered[0]!;
+      // A summary title reflects /rename, so it beats the CLI history's
+      // first-prompt title even when the CLI copy is the newest transcript.
       const title =
-        winner.title ??
         ordered.find((copy) => copy.title !== undefined && summaryTitlePaths.has(copy.filePath))
           ?.title ??
+        winner.title ??
         ordered.find((copy) => copy.title !== undefined)?.title;
       const nativeStateSourceFilePaths = Array.from(
         new Set(ordered.flatMap((copy) => copy.nativeStateSourceFilePaths ?? [])),
@@ -2695,6 +2697,9 @@ export const make = Effect.gen(function* () {
         operationsRemaining -= 2;
         cwd = yield* pickExistingCwd(cwd ?? copy.cwd, copy.cwd);
       }
+      // Preference is global across stores: newest copy first, with a full
+      // transcript before a compact one on an mtime tie. A stale compact
+      // copy must not shadow a newer copy from another store.
       const fallbackTranscripts = [
         ...new Map(
           ordered
@@ -2705,7 +2710,12 @@ export const make = Effect.gen(function* () {
             .filter((fallback) => fallback.filePath !== winner.filePath)
             .map((fallback) => [fallback.filePath, fallback] as const),
         ).values(),
-      ];
+      ].toSorted(
+        (left, right) =>
+          right.mtimeMs - left.mtimeMs ||
+          Number(path.basename(left.filePath) === "transcript.jsonl") -
+            Number(path.basename(right.filePath) === "transcript.jsonl"),
+      );
       deduped.push({
         ...winner,
         ...(cwd === undefined ? {} : { cwd }),
@@ -3363,7 +3373,13 @@ export const make = Effect.gen(function* () {
               (source) =>
                 source.provider === candidate.source && sameTranscriptIdentity(source, identity),
             );
-            if (completedSource !== undefined) {
+            // An Antigravity rename changes only the summary index, not the
+            // transcript: a changed index title re-imports for the refresh.
+            const titleChanged =
+              candidate.source === "antigravity" &&
+              transcript.title !== undefined &&
+              completedSource?.title !== transcript.title;
+            if (completedSource !== undefined && !titleChanged) {
               const sessionKey = `${completedSource.providerInstanceId}\0${completedSource.providerSessionId}`;
               if (importedSessions.has(sessionKey)) return Option.none<AgentSessionRecentThread>();
               importedSessions.add(sessionKey);
@@ -3494,6 +3510,9 @@ export const make = Effect.gen(function* () {
               provider: parsedThread.source,
               providerInstanceId: parsedThread.providerInstanceId,
               providerSessionId: parsedThread.providerSessionId,
+              ...(candidate.source === "antigravity" && transcript.title !== undefined
+                ? { title: transcript.title }
+                : {}),
             };
             const sessionKey = `${parsedThread.providerInstanceId}\0${parsedThread.providerSessionId}`;
             if (importedSessions.has(sessionKey)) {

@@ -1515,6 +1515,32 @@ it.effect("imports an Antigravity session end to end and dedupes a second import
         (message) => message.text,
       ),
     ).toEqual(["App prompt", "App reply", "App follow-up", "App follow-up reply"]);
+    // A /rename in Antigravity changes only the summary index: the next
+    // scan + import refreshes the thread title without touching messages.
+    yield* Effect.sync(() => {
+      const db = new NodeSqlite.DatabaseSync(path.join(storeDir, "conversation_summaries.db"));
+      try {
+        db.prepare("UPDATE conversation_summaries SET title = ?").run("Renamed app chat");
+      } finally {
+        db.close();
+      }
+    });
+    yield* importer.scan;
+    expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+    const renamed = yield* projections.getThreadRecords(threadId, ["messages"]);
+    expect(renamed.thread.title).toBe("Renamed app chat");
+    expect(renamed.messages.map((message) => message.text)).toEqual([
+      "App prompt",
+      "App reply",
+      "App follow-up",
+      "App follow-up reply",
+    ]);
+    // Settled: a further import is a no-op again.
+    const renamedEventCount = (yield* events.read({ threadId }).pipe(Stream.runCollect)).length;
+    expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect((yield* events.read({ threadId }).pipe(Stream.runCollect)).length).toBe(
+      renamedEventCount,
+    );
     expect((yield* importer.scan).candidates).toEqual([
       {
         path: workspace,
