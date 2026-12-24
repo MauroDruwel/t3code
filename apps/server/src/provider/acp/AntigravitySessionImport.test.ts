@@ -93,7 +93,7 @@ const makeFixture = Effect.fn(function* () {
       refreshExisting,
     });
 
-  expect(yield* importState(false)).toEqual({ status: "copied" });
+  expect(yield* importState(false)).toBe(true);
   expect(yield* readNativeState(destinationDatabase)).toBe("previous snapshot");
   yield* writeNativeState(sourceDatabase, "refreshed snapshot");
   yield* fs.writeFileString(sourceBrainNote, "refreshed brain");
@@ -122,7 +122,7 @@ it.effect("refresh replaces the snapshot and leaves no previous copy behind", ()
     const fs = yield* FileSystem.FileSystem;
     const fixture = yield* makeFixture();
 
-    expect(yield* fixture.importState(true)).toEqual({ status: "refreshed" });
+    expect(yield* fixture.importState(true)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
     const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
       entry.startsWith(".import-"),
@@ -134,15 +134,17 @@ it.effect("refresh replaces the snapshot and leaves no previous copy behind", ()
   ),
 );
 
-it.effect("a failed rollback restore preserves the previous snapshot and names it", () =>
+it.effect("a failed install deletes its partial state and a retry copies again", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const fixture = yield* makeFixture();
 
-    // Fail the install after the previous snapshot was moved aside, then
-    // fail restoring the previous database: the only copy of the prior
-    // state must survive outside the staging scope.
+    // Fail installing the brain, after the database and metadata links:
+    // the partial install is removed, nothing of the previous snapshot
+    // is preserved, and the error is retryable so the importer leaves
+    // the transcript unrecorded for a later pass.
+    let failBrainInstall = true;
     const failingFs = {
       ...fs,
       rename: (from: string, to: string) => {
@@ -150,255 +152,42 @@ it.effect("a failed rollback restore preserves the previous snapshot and names i
           from.includes(`${path.sep}.import-${conversationId}-`) &&
           from.endsWith(path.join("brain", conversationId)) &&
           to === fixture.destinationBrain;
-        const restoreDatabase = from.includes("previous") && to === fixture.destinationDatabase;
-        return installBrain || restoreDatabase
-          ? Effect.fail(
-              PlatformError.systemError({
-                _tag: "PermissionDenied",
-                module: "FileSystem",
-                method: "rename",
-                pathOrDescriptor: from,
-              }),
-            )
-          : fs.rename(from, to);
+        if (installBrain && failBrainInstall) {
+          failBrainInstall = false;
+          return Effect.fail(
+            PlatformError.systemError({
+              _tag: "PermissionDenied",
+              module: "FileSystem",
+              method: "rename",
+              pathOrDescriptor: from,
+            }),
+          );
+        }
+        return fs.rename(from, to);
       },
     };
     const exit = yield* fixture
       .importState(true)
       .pipe(Effect.provideService(FileSystem.FileSystem, failingFs), Effect.exit);
-
     expect(exit._tag).toBe("Failure");
     if (exit._tag !== "Failure") return;
     const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
     expect(isImportError(error)).toBe(true);
-    if (!isImportError(error)) return;
-    // The path is named once, in the message, and the cause chains the
-    // original install failure together with the restore failure.
-    expect(error.message.split(error.path)).toHaveLength(2);
-    expect(error.cause).toBeInstanceOf(AggregateError);
-    if (error.cause instanceof AggregateError) {
-      expect(error.cause.errors.length).toBeGreaterThanOrEqual(2);
-    }
-    const preservedDatabase = path.join(error.path, `${conversationId}.db`);
-    expect(yield* fs.exists(preservedDatabase)).toBe(true);
-    expect(yield* readNativeState(preservedDatabase)).toBe("previous snapshot");
-    // The brain restore succeeded, the created database was rolled back,
-    // and only the preserved previous directory remains of the staging.
-    expect(yield* fs.exists(fixture.destinationBrain)).toBe(true);
+    if (isImportError(error)) expect(error.retryable).toBe(true);
     expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
-    expect(leftovers).toEqual([path.basename(error.path)]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
-);
-
-it.effect("a defect mid-rollback still preserves the previous snapshot and names it", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
-
-    const failingFs = {
-      ...fs,
-      rename: (from: string, to: string) => {
-        const installBrain =
-          from.includes(`${path.sep}.import-${conversationId}-`) &&
-          from.endsWith(path.join("brain", conversationId)) &&
-          to === fixture.destinationBrain;
-        const restoreDatabase = from.includes("previous") && to === fixture.destinationDatabase;
-        if (restoreDatabase) return Effect.die(new Error("restore defect"));
-        return installBrain
-          ? Effect.fail(
-              PlatformError.systemError({
-                _tag: "PermissionDenied",
-                module: "FileSystem",
-                method: "rename",
-                pathOrDescriptor: from,
-              }),
-            )
-          : fs.rename(from, to);
-      },
-    };
-    const exit = yield* fixture
-      .importState(true)
-      .pipe(Effect.provideService(FileSystem.FileSystem, failingFs), Effect.exit);
-
-    expect(exit._tag).toBe("Failure");
-    if (exit._tag !== "Failure") return;
-    const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
-    expect(isImportError(error)).toBe(true);
-    if (!isImportError(error)) return;
-    expect(error.message.split(error.path)).toHaveLength(2);
-    const preservedDatabase = path.join(error.path, `${conversationId}.db`);
-    expect(yield* readNativeState(preservedDatabase)).toBe("previous snapshot");
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
-    expect(leftovers).toEqual([path.basename(error.path)]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
-);
-
-it.effect("a removal failure with a successful restore claims no preserved snapshot", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
-
-    // Fail the install, then fail removing the created database during
-    // rollback. Restoring the previous database renames over it, so the
-    // previous state is back in place: the original install failure is
-    // reported and no preserved directory is left behind.
-    const failingFs = {
-      ...fs,
-      rename: (from: string, to: string) => {
-        const installBrain =
-          from.includes(`${path.sep}.import-${conversationId}-`) &&
-          from.endsWith(path.join("brain", conversationId)) &&
-          to === fixture.destinationBrain;
-        return installBrain
-          ? Effect.fail(
-              PlatformError.systemError({
-                _tag: "PermissionDenied",
-                module: "FileSystem",
-                method: "rename",
-                pathOrDescriptor: from,
-              }),
-            )
-          : fs.rename(from, to);
-      },
-      remove: (
-        target: string,
-        options?: {
-          readonly recursive?: boolean | undefined;
-          readonly force?: boolean | undefined;
-        },
-      ) =>
-        target === fixture.destinationDatabase
-          ? Effect.fail(
-              PlatformError.systemError({
-                _tag: "PermissionDenied",
-                module: "FileSystem",
-                method: "remove",
-                pathOrDescriptor: target,
-              }),
-            )
-          : fs.remove(target, options),
-    };
-    const exit = yield* fixture
-      .importState(true)
-      .pipe(Effect.provideService(FileSystem.FileSystem, failingFs), Effect.exit);
-
-    expect(exit._tag).toBe("Failure");
-    if (exit._tag !== "Failure") return;
-    const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
-    // The install failure is a filesystem error: typed and retryable, so
-    // the importer leaves the transcript unrecorded for a later pass.
-    expect(isImportError(error)).toBe(true);
-    if (isImportError(error)) expect(error.retryable).toBe(true);
-    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-    expect(yield* fs.exists(fixture.destinationBrain)).toBe(true);
+    expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
+    expect(yield* fs.exists(fixture.destinationBrain)).toBe(false);
     const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
       entry.startsWith(".import-"),
     );
     expect(leftovers).toEqual([]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
-);
 
-it.effect("a removal failure without a previous snapshot reports the install failure", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
-    yield* fs.remove(fixture.destinationDatabase, { force: true });
-    yield* fs.remove(fixture.destinationBrain, { recursive: true, force: true });
-
-    const failingFs = {
-      ...fs,
-      rename: (from: string, to: string) => {
-        const installBrain =
-          from.includes(`${path.sep}.import-${conversationId}-`) &&
-          from.endsWith(path.join("brain", conversationId)) &&
-          to === fixture.destinationBrain;
-        return installBrain
-          ? Effect.fail(
-              PlatformError.systemError({
-                _tag: "PermissionDenied",
-                module: "FileSystem",
-                method: "rename",
-                pathOrDescriptor: from,
-              }),
-            )
-          : fs.rename(from, to);
-      },
-      remove: (
-        target: string,
-        options?: {
-          readonly recursive?: boolean | undefined;
-          readonly force?: boolean | undefined;
-        },
-      ) =>
-        target === fixture.destinationDatabase
-          ? Effect.fail(
-              PlatformError.systemError({
-                _tag: "PermissionDenied",
-                module: "FileSystem",
-                method: "remove",
-                pathOrDescriptor: target,
-              }),
-            )
-          : fs.remove(target, options),
-    };
-    const exit = yield* fixture
-      .importState(true)
-      .pipe(Effect.provideService(FileSystem.FileSystem, failingFs), Effect.exit);
-
-    expect(exit._tag).toBe("Failure");
-    if (exit._tag !== "Failure") return;
-    const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
-    // The install failure is a filesystem error: typed and retryable, so
-    // the importer leaves the transcript unrecorded for a later pass.
-    expect(isImportError(error)).toBe(true);
-    if (isImportError(error)) expect(error.retryable).toBe(true);
-    // The created database could not be removed, but no preserved
-    // snapshot directory is invented or leaked.
-    expect(yield* fs.exists(fixture.destinationDatabase)).toBe(true);
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
+    // The source store is untouched, so the retry installs the refresh.
+    expect(yield* fixture.importState(true)).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
+    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
+      "refreshed brain",
     );
-    expect(leftovers).toEqual([]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
-);
-
-it.effect("a successful refresh removes superseded preserved snapshots of this conversation", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
-    const stale = path.join(fixture.acpDirectory, `.import-previous-${conversationId}-stale`);
-    const otherConversation = path.join(
-      fixture.acpDirectory,
-      ".import-previous-00000000-0000-4000-8000-000000000000-keep",
-    );
-    yield* fs.makeDirectory(stale, { recursive: true });
-    yield* fs.writeFileString(path.join(stale, "leftover"), "old");
-    yield* fs.makeDirectory(otherConversation, { recursive: true });
-
-    expect(yield* fixture.importState(true)).toEqual({ status: "refreshed" });
-    expect(yield* fs.exists(stale)).toBe(false);
-    expect(yield* fs.exists(otherConversation)).toBe(true);
   }).pipe(
     Effect.scoped,
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
@@ -422,7 +211,7 @@ it.effect("refresh rewrites the metadata cwd and replaces brain contents", () =>
       "previous brain",
     );
 
-    expect(yield* fixture.importState(true)).toEqual({ status: "refreshed" });
+    expect(yield* fixture.importState(true)).toBe(true);
     expect(JSON.parse(yield* fs.readFileString(fixture.destinationMetadata))).toEqual({
       cwd: fixture.destinationCwd,
       title: "refreshed",
@@ -456,14 +245,14 @@ it.effect("a partial destination is completed instead of kept as existing", () =
     const annotation = path.join(fixture.acpDirectory, "annotations", `${conversationId}.pbtxt`);
     yield* fs.makeDirectory(path.dirname(annotation), { recursive: true });
     yield* fs.writeFileString(annotation, "kept annotation");
-    expect((yield* fixture.importState(false)).status).not.toBe("existing");
+    expect(yield* fixture.importState(false)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
     expect(yield* fs.readFileString(annotation)).toBe("kept annotation");
 
     // A database without its brain is partial too when the source has one.
     yield* fs.remove(fixture.destinationBrain, { recursive: true, force: true });
     yield* writeNativeState(fixture.destinationDatabase, "partial snapshot");
-    expect((yield* fixture.importState(false)).status).not.toBe("existing");
+    expect(yield* fixture.importState(false)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
     expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
       "refreshed brain",
@@ -471,7 +260,7 @@ it.effect("a partial destination is completed instead of kept as existing", () =
 
     // Complete now: a non-refresh import keeps it.
     yield* writeNativeState(fixture.destinationDatabase, "advanced snapshot");
-    expect(yield* fixture.importState(false)).toEqual({ status: "existing" });
+    expect(yield* fixture.importState(false)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("advanced snapshot");
   }).pipe(
     Effect.scoped,
@@ -518,7 +307,7 @@ it.effect("concurrent imports of one conversation serialize", () =>
     const results = yield* Effect.all([fixture.importState(false), fixture.importState(false)], {
       concurrency: 2,
     });
-    expect(results.map((result) => result.status).sort()).toEqual(["copied", "existing"]);
+    expect(results).toEqual([true, true]);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
     const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
       entry.startsWith(".import-"),

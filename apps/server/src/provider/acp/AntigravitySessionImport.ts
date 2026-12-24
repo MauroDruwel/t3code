@@ -1,7 +1,6 @@
 import * as NodeSqlite from "node:sqlite";
 
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -79,12 +78,6 @@ export class AntigravitySessionImportError extends Schema.TaggedError<Antigravit
   }
 }
 
-export type AntigravitySessionImportOutcome =
-  | { readonly status: "copied" }
-  | { readonly status: "refreshed" }
-  | { readonly status: "existing" }
-  | { readonly status: "missing-database" };
-
 const lstatOptional = Effect.fnUntraced(function* (target: string) {
   const fs = yield* FileSystem.FileSystem;
   return yield* fs.lstat(target).pipe(
@@ -96,44 +89,34 @@ const lstatOptional = Effect.fnUntraced(function* (target: string) {
   );
 });
 
-const existingCheckedPath = Effect.fnUntraced(function* (input: {
+// Source paths follow symbolic links like the other providers' stores;
+// only the destination profile (ensureDirectoryPath) and brain entries
+// refuse links, since those are written or copied recursively.
+const existingPath = Effect.fnUntraced(function* (input: {
   readonly root: string;
   readonly segments: ReadonlyArray<string>;
   readonly kind: "file" | "directory";
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  let current = input.root;
-  for (const [index, segment] of input.segments.entries()) {
-    current = path.join(current, segment);
-    const info = yield* lstatOptional(current);
-    if (Option.isNone(info)) return Option.none<string>();
-    if (info.value.type === "SymbolicLink") {
-      return yield* new AntigravitySessionImportError({
-        detail: "Refusing Antigravity session symbolic link",
-        path: current,
-        retryable: false,
-      });
-    }
-    const isFinal = index === input.segments.length - 1;
-    const expectedType = input.kind === "file" && isFinal ? "File" : "Directory";
-    if (info.value.type !== expectedType) {
-      return yield* new AntigravitySessionImportError({
-        detail: `Expected an Antigravity session ${expectedType.toLowerCase()}`,
-        path: current,
-        retryable: false,
-      });
-    }
-  }
-  const canonical = yield* fs.realPath(current);
-  if (canonical !== current) {
+  const target = path.join(input.root, ...input.segments);
+  const info = yield* fs.stat(target).pipe(
+    Effect.asSome,
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeedNone,
+    ),
+  );
+  if (Option.isNone(info)) return Option.none<string>();
+  const expectedType = input.kind === "file" ? "File" : "Directory";
+  if (info.value.type !== expectedType) {
     return yield* new AntigravitySessionImportError({
-      detail: "Refusing non-canonical Antigravity session path",
-      path: current,
+      detail: `Expected an Antigravity session ${expectedType.toLowerCase()}`,
+      path: target,
       retryable: false,
     });
   }
-  return Option.some(current);
+  return Option.some(target);
 });
 
 // POSIX modes only; Windows ACLs are left to the profile defaults.
@@ -193,14 +176,6 @@ const ensureDirectoryPath = Effect.fnUntraced(function* (input: {
     // mkdir mode leaves existing directories unchanged; tighten them too.
     yield* chmodPrivate(current, 0o700);
   }
-  const canonical = yield* fs.realPath(current);
-  if (canonical !== current) {
-    return yield* new AntigravitySessionImportError({
-      detail: "Refusing non-canonical Antigravity profile path",
-      path: current,
-      retryable: false,
-    });
-  }
   return current;
 });
 
@@ -208,7 +183,6 @@ const resolveSourceStore = Effect.fnUntraced(function* (input: {
   readonly conversationId: string;
   readonly filePath: string;
 }) {
-  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   if (!ANTIGRAVITY_SESSION_ID_PATTERN.test(input.conversationId)) {
     return yield* new AntigravitySessionImportError({
@@ -257,24 +231,8 @@ const resolveSourceStore = Effect.fnUntraced(function* (input: {
       retryable: false,
     });
   }
-  const storeInfo = yield* fs.lstat(storeDirectory);
-  if (storeInfo.type !== "Directory") {
-    return yield* new AntigravitySessionImportError({
-      detail: "Antigravity session store is not a directory",
-      path: storeDirectory,
-      retryable: false,
-    });
-  }
-  const canonicalStore = yield* fs.realPath(storeDirectory);
-  if (canonicalStore !== storeDirectory) {
-    return yield* new AntigravitySessionImportError({
-      detail: "Refusing non-canonical Antigravity session store",
-      path: storeDirectory,
-      retryable: false,
-    });
-  }
-  const transcript = yield* existingCheckedPath({
-    root: canonicalStore,
+  const transcript = yield* existingPath({
+    root: storeDirectory,
     segments: ["brain", sourceConversationId, ".system_generated", "logs", fileName],
     kind: "file",
   });
@@ -285,11 +243,10 @@ const resolveSourceStore = Effect.fnUntraced(function* (input: {
       retryable: false,
     });
   }
-  return { storeDirectory: canonicalStore, conversationId: sourceConversationId };
+  return { storeDirectory, conversationId: sourceConversationId };
 });
 
-// The installable destination paths that already exist, validated like the
-// source paths. Annotations are left out: a refresh keeps them, and their
+// The installable destination paths that already exist. Annotations are left out: a refresh keeps them, and their
 // presence alone is only a partial session (see below).
 const destinationSessionPaths = Effect.fnUntraced(function* (
   profileRoot: string,
@@ -297,14 +254,14 @@ const destinationSessionPaths = Effect.fnUntraced(function* (
 ) {
   const paths: Array<string> = [];
   for (const suffix of CONVERSATION_DATABASE_SUFFIXES) {
-    const conversationFile = yield* existingCheckedPath({
+    const conversationFile = yield* existingPath({
       root: profileRoot,
       segments: ["antigravity-acp", "conversations", `${conversationId}${suffix}`],
       kind: "file",
     });
     if (Option.isSome(conversationFile)) paths.push(conversationFile.value);
   }
-  const brainDirectory = yield* existingCheckedPath({
+  const brainDirectory = yield* existingPath({
     root: profileRoot,
     segments: ["antigravity-acp", "brain", conversationId],
     kind: "directory",
@@ -323,14 +280,14 @@ const hasCompleteDestinationSession = Effect.fn(
   readonly conversationId: string;
   readonly sourceHasBrain: boolean;
 }) {
-  const database = yield* existingCheckedPath({
+  const database = yield* existingPath({
     root: input.profileRoot,
     segments: ["antigravity-acp", "conversations", `${input.conversationId}.db`],
     kind: "file",
   });
   if (Option.isNone(database)) return false;
   if (!input.sourceHasBrain) return true;
-  const brain = yield* existingCheckedPath({
+  const brain = yield* existingPath({
     root: input.profileRoot,
     segments: ["antigravity-acp", "brain", input.conversationId],
     kind: "directory",
@@ -362,7 +319,7 @@ const backupConversationDatabase = Effect.fnUntraced(function* (input: {
   });
 });
 
-const copyDirectoryWithoutSymlinks = Effect.fnUntraced(function* (input: {
+const copyBrainDirectory = Effect.fnUntraced(function* (input: {
   readonly source: string;
   readonly destination: string;
   readonly budget: NativeCopyBudget;
@@ -456,7 +413,7 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         filePath: sourceFilePath,
       }).pipe(Effect.option);
       if (Option.isNone(source)) continue;
-      const database = yield* existingCheckedPath({
+      const database = yield* existingPath({
         root: source.value.storeDirectory,
         segments: ["conversations", `${source.value.conversationId}.db`],
         kind: "file",
@@ -472,21 +429,21 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       sourceConversationId === undefined ||
       sourceDatabasePath === undefined
     ) {
-      return { status: "missing-database" } satisfies AntigravitySessionImportOutcome;
+      return false;
     }
     for (const suffix of [".db-wal", ".db-shm", ".db-journal"] as const) {
-      yield* existingCheckedPath({
+      yield* existingPath({
         root: sourceStoreDirectory,
         segments: ["conversations", `${sourceConversationId}${suffix}`],
         kind: "file",
       });
     }
-    const sourceMetadata = yield* existingCheckedPath({
+    const sourceMetadata = yield* existingPath({
       root: sourceStoreDirectory,
       segments: ["conversations", `${sourceConversationId}.meta`],
       kind: "file",
     });
-    const sourceBrain = yield* existingCheckedPath({
+    const sourceBrain = yield* existingPath({
       root: sourceStoreDirectory,
       segments: ["brain", sourceConversationId],
       kind: "directory",
@@ -535,15 +492,6 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       });
     }
     const profileSegments = profileRelative.split(path.sep);
-    if (
-      profileSegments.some((segment) => segment.length === 0 || segment === "." || segment === "..")
-    ) {
-      return yield* new AntigravitySessionImportError({
-        detail: "Antigravity profile directory escapes the state directory",
-        path: directories.profile,
-        retryable: false,
-      });
-    }
     const profileRoot = yield* ensureDirectoryPath({
       root: stateDirRoot,
       segments: profileSegments,
@@ -569,10 +517,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         sourceHasBrain: Option.isSome(sourceBrain),
       }))
     ) {
-      return { status: "existing" } satisfies AntigravitySessionImportOutcome;
+      return true;
     }
 
-    const outcome = yield* Effect.scoped(
+    return yield* Effect.scoped(
       Effect.gen(function* () {
         const stagingDirectory = yield* fs.makeTempDirectoryScoped({
           directory: acpDirectory,
@@ -632,7 +580,7 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
           });
           yield* chmodPrivate(path.join(stagingDirectory, "brain"), 0o700);
           stagedBrain = path.join(stagingDirectory, "brain", input.conversationId);
-          yield* copyDirectoryWithoutSymlinks({
+          yield* copyBrainDirectory({
             source: sourceBrain.value,
             destination: stagedBrain,
             budget,
@@ -640,8 +588,7 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         }
         const existingPaths = yield* destinationSessionPaths(profileRoot, input.conversationId);
         // Recheck after staging: a complete snapshot that appeared while
-        // copying wins; a partial one is completed by this install, which
-        // moves its artifacts aside with the rest of the previous state.
+        // copying wins; a partial one is completed by this install.
         if (
           input.refreshExisting !== true &&
           (yield* hasCompleteDestinationSession({
@@ -650,12 +597,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
             sourceHasBrain: Option.isSome(sourceBrain),
           }))
         ) {
-          return { status: "existing" } satisfies AntigravitySessionImportOutcome;
+          return true;
         }
 
-        const createdPaths: Array<string> = [];
-        const movedPaths: Array<{ readonly from: string; readonly to: string }> = [];
-        let installed = false;
         const finalDatabase = path.join(conversationsDirectory, `${input.conversationId}.db`);
         const finalMetadata =
           stagedMetadata === undefined
@@ -663,80 +607,26 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
             : path.join(conversationsDirectory, `${input.conversationId}.meta`);
         const finalBrain =
           stagedBrain === undefined ? undefined : path.join(brainDirectory, input.conversationId);
-        // Previous snapshot lives outside staging: a failed restore must
-        // not let staging cleanup delete the only copy of prior state.
-        const previousDirectory =
-          existingPaths.length === 0
-            ? undefined
-            : yield* fs.makeTempDirectory({
-                directory: acpDirectory,
-                prefix: `.import-previous-${input.conversationId}-`,
-              });
-        if (previousDirectory !== undefined) yield* chmodPrivate(previousDirectory, 0o700);
-        let preservePrevious = false;
-        const removalFailures: Array<{ readonly path: string; readonly cause: unknown }> = [];
-        const restoreFailures: Array<unknown> = [];
-        let rollbackRan = false;
-        let rollbackCompleted = false;
-        const cleanupPrevious = Effect.suspend(() =>
-          preservePrevious ||
-          restoreFailures.length > 0 ||
-          (rollbackRan && !rollbackCompleted && movedPaths.length > 0) ||
-          previousDirectory === undefined
-            ? Effect.void
-            : fs
-                .remove(previousDirectory, { recursive: true, force: true })
-                .pipe(
-                  Effect.catch((cause) =>
-                    Effect.logWarning(
-                      "Could not remove the previous Antigravity session snapshot directory.",
-                      { path: previousDirectory, cause },
-                    ),
-                  ),
-                ),
-        );
-        // Success supersedes preserved snapshots from earlier failed
-        // refreshes; only remove them now, never before/during install.
-        const cleanupOlderPreserved = Effect.gen(function* () {
-          const prefix = `.import-previous-${input.conversationId}-`;
-          const entries = yield* fs
-            .readDirectory(acpDirectory)
-            .pipe(
-              Effect.catch((cause) =>
-                Effect.logWarning(
-                  "Could not list preserved Antigravity session snapshots for cleanup.",
-                  { path: acpDirectory, cause },
-                ).pipe(Effect.as([] as Array<string>)),
-              ),
-            );
-          for (const entry of entries) {
-            if (!entry.startsWith(prefix)) continue;
-            const stale = path.join(acpDirectory, entry);
-            if (stale === previousDirectory) continue;
-            const info = yield* lstatOptional(stale).pipe(
-              Effect.orElseSucceed(() => Option.none()),
-            );
-            if (Option.isNone(info) || info.value.type !== "Directory") continue;
-            yield* fs
-              .remove(stale, { recursive: true, force: true })
-              .pipe(
-                Effect.catch((cause) =>
-                  Effect.logWarning(
-                    "Could not remove a superseded preserved Antigravity session snapshot.",
-                    { path: stale, cause },
-                  ),
-                ),
-              );
-          }
-        });
-        // Record each mutation after it succeeds, uninterruptibly, so
-        // cleanup knows exactly which paths this install owns.
+        // Replace in place: delete the previous snapshot, then install the
+        // staged one. The source store is untouched, so a failed install
+        // only needs its partial files removed; the importer leaves the
+        // transcript unrecorded and a later pass copies again.
+        const createdPaths: Array<string> = [];
         const install = Effect.uninterruptible(
           Effect.gen(function* () {
-            for (const existingPath of existingPaths) {
-              const previousPath = path.join(previousDirectory!, path.basename(existingPath));
-              yield* fs.rename(existingPath, previousPath);
-              movedPaths.push({ from: existingPath, to: previousPath });
+            // Never recursively delete through a symbolic link; check
+            // every destination path before deleting any of them.
+            for (const destinationPath of existingPaths) {
+              if ((yield* fs.lstat(destinationPath)).type === "SymbolicLink") {
+                return yield* new AntigravitySessionImportError({
+                  detail: "Refusing Antigravity profile symbolic link",
+                  path: destinationPath,
+                  retryable: false,
+                });
+              }
+            }
+            for (const destinationPath of existingPaths) {
+              yield* fs.remove(destinationPath, { recursive: true, force: true });
             }
             yield* fs.link(stagedDatabase, finalDatabase);
             createdPaths.push(finalDatabase);
@@ -748,87 +638,27 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
               yield* fs.rename(stagedBrain, finalBrain);
               createdPaths.push(finalBrain);
             }
-            installed = true;
           }),
         );
-        // Exit-based rollback: remove partial installs, restore the
-        // previous snapshot; only an incomplete restore preserves it.
-        const installExit = yield* install.pipe(
-          Effect.onExit(() =>
-            installed
-              ? Effect.void
-              : Effect.gen(function* () {
-                  rollbackRan = true;
-                  // Preserve from the start of the rollback and clear only
-                  // once every restore is proven: a defect or interruption
-                  // mid-rollback then cannot delete the preserved snapshot.
-                  if (movedPaths.length > 0) preservePrevious = true;
-                  for (const createdPath of createdPaths.toReversed()) {
-                    yield* fs
-                      .remove(createdPath, { recursive: true, force: true })
-                      .pipe(
-                        Effect.catch((cause) =>
-                          Effect.sync(() => removalFailures.push({ path: createdPath, cause })),
-                        ),
-                      );
-                  }
-                  for (const movedPath of movedPaths.toReversed()) {
-                    yield* fs.rename(movedPath.to, movedPath.from).pipe(
-                      Effect.catch((cause) =>
-                        Effect.sync(() => {
-                          restoreFailures.push(cause);
-                          preservePrevious = true;
-                        }),
-                      ),
-                    );
-                  }
-                  if (restoreFailures.length === 0) preservePrevious = false;
-                  rollbackCompleted = true;
-                }),
+        yield* install.pipe(
+          Effect.onError(() =>
+            Effect.forEach(createdPaths.toReversed(), (createdPath) =>
+              fs
+                .remove(createdPath, { recursive: true, force: true })
+                .pipe(
+                  Effect.catch((cause) =>
+                    Effect.logWarning(
+                      "Could not remove partially installed Antigravity session state.",
+                      { path: createdPath, cause },
+                    ),
+                  ),
+                ),
+            ).pipe(Effect.asVoid),
           ),
-          Effect.exit,
-          // Runs on interruption too; preservePrevious (set by an
-          // incomplete rollback above) keeps the prior snapshot in that case.
-          Effect.ensuring(cleanupPrevious),
         );
-        if (removalFailures.length > 0) {
-          yield* Effect.logWarning(
-            "Could not remove partially installed Antigravity session state during rollback.",
-            {
-              paths: removalFailures.map((failure) => failure.path),
-              causes: removalFailures.map((failure) => failure.cause),
-            },
-          );
-        }
-        const restoreIncomplete =
-          restoreFailures.length > 0 ||
-          (rollbackRan && !rollbackCompleted && movedPaths.length > 0);
-        if (restoreIncomplete && previousDirectory !== undefined) {
-          const installErrors =
-            installExit._tag === "Failure" ? Cause.prettyErrors(installExit.cause) : [];
-          return yield* new AntigravitySessionImportError({
-            detail:
-              "Could not restore the previous Antigravity session state; " +
-              "the previous snapshot is preserved",
-            path: previousDirectory,
-            retryable: true,
-            cause: new AggregateError(
-              [...installErrors, ...restoreFailures],
-              "The Antigravity session install failed and restoring the previous snapshot did not complete.",
-            ),
-          }).pipe(Effect.ensuring(cleanupPrevious));
-        }
-        if (installExit._tag === "Failure") {
-          return yield* Effect.failCause(installExit.cause).pipe(Effect.ensuring(cleanupPrevious));
-        }
-        yield* cleanupPrevious;
-        yield* cleanupOlderPreserved;
-        return {
-          status: existingPaths.length > 0 ? "refreshed" : "copied",
-        } satisfies AntigravitySessionImportOutcome;
+        return true;
       }),
     );
-    return outcome;
   },
 );
 

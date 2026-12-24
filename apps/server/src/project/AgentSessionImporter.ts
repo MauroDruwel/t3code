@@ -308,7 +308,6 @@ const make = Effect.gen(function* () {
                   destinationCwd: outcome.worktree?.path ?? project.workspaceRoot,
                   refreshExisting,
                 }).pipe(
-                  Effect.map((result) => result.status !== "missing-database"),
                   Effect.catch((cause) =>
                     Effect.logWarning(
                       "Could not copy Antigravity session state for native resume; imported history only.",
