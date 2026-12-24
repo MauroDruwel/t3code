@@ -5,6 +5,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
 import * as NodeZlib from "node:zlib";
 import { describe, expect, it } from "@effect/vitest";
 import { AgentSessionImportSource } from "@t3tools/contracts/agentSessions";
@@ -218,6 +219,98 @@ const codexRolloutLine = (cwd: string) =>
 const decodeImportSource = Schema.decodeUnknownSync(AgentSessionImportSource);
 
 const encodeTranscriptRecord = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+
+const antigravityTranscript = (prompt: string, reply: string, hiddenToolContent?: string) =>
+  [
+    encodeTranscriptRecord({
+      type: "USER_INPUT",
+      created_at: "2026-08-24T11:00:00.000Z",
+      content: `<USER_REQUEST>${prompt}</USER_REQUEST>`,
+    }),
+    ...(hiddenToolContent === undefined
+      ? []
+      : [encodeTranscriptRecord({ type: "TOOL_CALL", content: hiddenToolContent })]),
+    encodeTranscriptRecord({
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-08-24T11:01:00.000Z",
+      content: reply,
+    }),
+  ].join("\n") + "\n";
+
+const antigravityTranscriptPath = (
+  path: Path.Path,
+  geminiHome: string,
+  store: string,
+  conversationId: string,
+  fileName = "transcript.jsonl",
+) => path.join(geminiHome, store, "brain", conversationId, ".system_generated", "logs", fileName);
+
+const writeAntigravityTranscript = Effect.fn("AgentSessionScanner.test.writeAntigravityTranscript")(
+  function* (input: {
+    readonly geminiHome: string;
+    readonly store: string;
+    readonly conversationId: string;
+    readonly contents: string;
+    readonly mtimeMs: number;
+    readonly fileName?: string;
+  }) {
+    const path = yield* Path.Path;
+    yield* writeTranscript({
+      filePath: antigravityTranscriptPath(
+        path,
+        input.geminiHome,
+        input.store,
+        input.conversationId,
+        input.fileName,
+      ),
+      contents: input.contents,
+      mtimeMs: input.mtimeMs,
+    });
+  },
+);
+
+const writeAntigravitySummaries = Effect.fn("AgentSessionScanner.test.writeAntigravitySummaries")(
+  function* (
+    geminiHome: string,
+    store: string,
+    rows: ReadonlyArray<readonly [string, string, string, string | null]>,
+  ) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const storeDir = path.join(geminiHome, store);
+    yield* fs.makeDirectory(storeDir, { recursive: true });
+    yield* Effect.sync(() => {
+      const db = new NodeSqlite.DatabaseSync(path.join(storeDir, "conversation_summaries.db"));
+      try {
+        db.exec(
+          "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT)",
+        );
+        const insert = db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)");
+        for (const row of rows) insert.run(...row);
+      } finally {
+        db.close();
+      }
+    });
+  },
+);
+
+const antigravityInput = (
+  path: Path.Path,
+  homeDir: string,
+  geminiHome: string,
+  environmentName = "GEMINI_HOME",
+): ScannerTestInput => ({
+  claudeHomePath: path.join(homeDir, "claude"),
+  codexHomePath: path.join(homeDir, "codex"),
+  providerInstances: {
+    [ProviderInstanceId.make("antigravity")]: {
+      driver: ProviderDriverKind.make("antigravity"),
+      enabled: true,
+      config: {},
+      environment: [{ name: environmentName, value: geminiHome, sensitive: false }],
+    },
+  },
+});
 
 const makeFileIdentityFixture = Effect.fn("AgentSessionScanner.test.makeFileIdentityFixture")(
   function* (originalInode = 10_000_000_000_000_001n, replacementInode = 10_000_000_000_000_000n) {
@@ -1128,6 +1221,483 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     );
   });
 
+  it.effect("discovers Antigravity App, IDE, and CLI sessions once per conversation", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      const homeDir = yield* makeTempDir("t3code-antigravity-home-");
+      const workspace = path.join(homeDir, "my project");
+      yield* fs.makeDirectory(workspace, { recursive: true });
+      const geminiHome = path.join(homeDir, ".gemini");
+      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+      const uri = JSON.stringify([workspaceUri]);
+
+      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+        ["11111111-1111-4111-8111-111111111111", "App chat", uri, null],
+        [
+          "22222222-2222-4222-8222-222222222222",
+          "Subagent",
+          uri,
+          "11111111-1111-4111-8111-111111111111",
+        ],
+        ["33333333-3333-4333-8333-333333333333", "Malformed", "not-json", null],
+        ["44444444-4444-4444-8444-444444444444", "Missing transcript", uri, null],
+      ]);
+      yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
+        [
+          "55555555-5555-4555-8555-555555555555",
+          "IDE chat",
+          JSON.stringify(` ${workspaceUri} `),
+          null,
+        ],
+        ["99999999-9999-4999-8999-999999999999", "Empty chat", uri, null],
+      ]);
+      yield* writeAntigravitySummaries(geminiHome, "antigravity-acp", [
+        ["77777777-7777-4777-8777-777777777777", "ACP chat", uri, null],
+      ]);
+      for (const [store, conversationId, contents, mtimeMs, fileName] of [
+        [
+          "antigravity",
+          "11111111-1111-4111-8111-111111111111",
+          antigravityTranscript("App prompt", "App reply"),
+          nowMs - 3_000,
+          undefined,
+        ],
+        [
+          "antigravity",
+          "22222222-2222-4222-8222-222222222222",
+          antigravityTranscript("Subagent prompt", "Subagent reply"),
+          nowMs - 2_500,
+          undefined,
+        ],
+        [
+          "antigravity-ide",
+          "55555555-5555-4555-8555-555555555555",
+          antigravityTranscript("IDE prompt", "IDE reply"),
+          nowMs - 2_000,
+          undefined,
+        ],
+        // The same conversation cloned into the CLI store must not count twice.
+        [
+          "antigravity-cli",
+          "11111111-1111-4111-8111-111111111111",
+          antigravityTranscript("App prompt clone", "App reply clone"),
+          nowMs - 2_500,
+          undefined,
+        ],
+        [
+          "antigravity-cli",
+          "66666666-6666-4666-8666-666666666666",
+          antigravityTranscript("CLI compact prompt", "CLI compact reply"),
+          nowMs - 1_000,
+          undefined,
+        ],
+        [
+          "antigravity-cli",
+          "66666666-6666-4666-8666-666666666666",
+          antigravityTranscript("CLI full prompt", "CLI full reply", "x".repeat(17 * 1024 * 1024)),
+          nowMs - 500,
+          "transcript_full.jsonl",
+        ],
+        [
+          "antigravity-acp",
+          "77777777-7777-4777-8777-777777777777",
+          antigravityTranscript("ACP prompt", "ACP reply"),
+          nowMs - 750,
+          undefined,
+        ],
+        ["antigravity-ide", "99999999-9999-4999-8999-999999999999", "", nowMs - 100, undefined],
+      ] as const) {
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store,
+          conversationId,
+          contents,
+          mtimeMs,
+          ...(fileName === undefined ? {} : { fileName }),
+        });
+      }
+      yield* writeTranscript({
+        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+        contents:
+          [
+            // Older history beyond the 1 MiB tail read must flag truncation.
+            "x".repeat(1_100_000),
+            encodeTranscriptRecord({
+              conversationId: "66666666-6666-4666-8666-666666666666",
+              workspace,
+              display: "",
+            }),
+            encodeTranscriptRecord({
+              conversationId: "66666666-6666-4666-8666-666666666666",
+              workspace,
+              display: "CLI chat",
+            }),
+            encodeTranscriptRecord({
+              conversationId: "66666666-6666-4666-8666-666666666666",
+              workspace,
+              display: "CLI chat duplicate",
+            }),
+            encodeTranscriptRecord({
+              conversationId: "11111111-1111-4111-8111-111111111111",
+              workspace,
+              display: "App chat clone",
+            }),
+            "not-json",
+          ].join("\n") + "\n",
+        mtimeMs: nowMs,
+      });
+
+      const input = antigravityInput(path, homeDir, geminiHome);
+      const result = yield* runScan(input).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      );
+      expect(result.truncated).toBe(true);
+      expect(result.candidates).toEqual([
+        {
+          path: workspace,
+          title: "my project",
+          sources: ["antigravity"],
+          threadCount: 4,
+          lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 500)),
+          alreadyImported: false,
+          git: null,
+        },
+      ]);
+
+      const threads = yield* runRecentThreads({ ...input, workspaceRoot: workspace }).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      );
+      expect(threads.map((thread) => thread.providerSessionId).toSorted()).toEqual([
+        "11111111-1111-4111-8111-111111111111",
+        "55555555-5555-4555-8555-555555555555",
+        "66666666-6666-4666-8666-666666666666",
+        "77777777-7777-4777-8777-777777777777",
+      ]);
+      expect(threads.map((thread) => thread.title).toSorted()).toEqual([
+        "ACP chat",
+        "App chat clone",
+        "CLI chat",
+        "IDE chat",
+      ]);
+      expect(
+        threads
+          .find((thread) => thread.title === "CLI chat")
+          ?.messages.map((message) => message.text),
+      ).toEqual(["CLI full prompt", "CLI full reply"]);
+    }),
+  );
+
+  it.effect("uses Antigravity CLI summary titles and keeps a valid workspace", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      const homeDir = yield* makeTempDir("t3code-antigravity-cli-home-");
+      const workspace = path.join(homeDir, "workspace");
+      const missingWorkspace = path.join(homeDir, "missing-workspace");
+      yield* fs.makeDirectory(workspace, { recursive: true });
+      const geminiHome = path.join(homeDir, ".gemini");
+      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+      const missingWorkspaceUri = NodeURL.pathToFileURL(missingWorkspace).href;
+      const renamedId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      const cliOnlyId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+      const duplicateId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+      const recoveredId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+      const crossStoreId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+
+      yield* writeAntigravitySummaries(geminiHome, "antigravity-cli", [
+        [renamedId, "Renamed CLI chat", JSON.stringify([workspaceUri]), null],
+        [cliOnlyId, "CLI only chat", JSON.stringify([workspaceUri]), null],
+        [recoveredId, "Recovered chat", JSON.stringify([missingWorkspaceUri]), null],
+      ]);
+      for (const [conversationId, prompt] of [
+        [renamedId, "Renamed prompt"],
+        [cliOnlyId, "CLI only prompt"],
+        [duplicateId, "Duplicate prompt"],
+        [recoveredId, "Recovered prompt"],
+      ] as const) {
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity-cli",
+          conversationId,
+          contents: antigravityTranscript(prompt, `${prompt} reply`),
+          mtimeMs: nowMs - 1_000,
+        });
+      }
+      // The same conversation in two stores: the newer copy names a missing
+      // workspace, the older copy names the real one. The newest transcript
+      // wins, but the usable workspace must survive the merge.
+      for (const [store, title, uri, prompt, mtimeMs] of [
+        [
+          "antigravity",
+          "Cross store older",
+          workspaceUri,
+          "Cross store older prompt",
+          nowMs - 2_000,
+        ],
+        [
+          "antigravity-ide",
+          "Cross store newer",
+          missingWorkspaceUri,
+          "Cross store newer prompt",
+          nowMs - 500,
+        ],
+      ] as const) {
+        yield* writeAntigravitySummaries(geminiHome, store, [
+          [crossStoreId, title, JSON.stringify([uri]), null],
+        ]);
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store,
+          conversationId: crossStoreId,
+          contents: antigravityTranscript(prompt, `${prompt} reply`),
+          mtimeMs,
+        });
+      }
+      yield* writeTranscript({
+        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+        contents:
+          [
+            // The first history line is a slash command; the summary title wins.
+            encodeTranscriptRecord({ conversationId: renamedId, workspace, display: "/model" }),
+            // A later duplicate pointing at a missing workspace must not hide
+            // the conversation from the workspace an earlier entry named.
+            encodeTranscriptRecord({
+              conversationId: duplicateId,
+              workspace,
+              display: "Duplicate chat",
+            }),
+            encodeTranscriptRecord({
+              conversationId: duplicateId,
+              workspace: missingWorkspace,
+              display: "Duplicate chat later",
+            }),
+            // The summary workspace is gone, but history still knows the real one.
+            encodeTranscriptRecord({ conversationId: recoveredId, workspace, display: "/model" }),
+          ].join("\n") + "\n",
+        mtimeMs: nowMs,
+      });
+
+      const threads = yield* runRecentThreads({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+
+      expect(threads.map((thread) => thread.title).toSorted()).toEqual([
+        "CLI only chat",
+        "Cross store newer",
+        "Duplicate chat",
+        "Recovered chat",
+        "Renamed CLI chat",
+      ]);
+      expect(
+        threads
+          .find((thread) => thread.title === "Cross store newer")
+          ?.messages.map((message) => message.text),
+      ).toEqual(["Cross store newer prompt", "Cross store newer prompt reply"]);
+    }),
+  );
+
+  it.effect("dedupes Antigravity UUID casing and keeps a title from an older copy", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const homeDir = yield* makeTempDir("t3code-antigravity-case-home-");
+      const workspace = path.join(homeDir, "workspace");
+      const geminiHome = path.join(homeDir, ".gemini");
+      const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+      const lowerId = "abcdefab-cdef-4abc-8def-abcdefabcdef";
+      const upperId = lowerId.toUpperCase();
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      yield* fs.makeDirectory(workspace);
+
+      for (const [store, conversationId, title, mtimeMs] of [
+        ["antigravity", lowerId, "", nowMs - 1_000],
+        ["antigravity-ide", upperId, "Preserved title", nowMs - 2_000],
+        ["antigravity-acp", upperId, "", nowMs - 500],
+      ] as const) {
+        yield* writeAntigravitySummaries(geminiHome, store, [
+          [conversationId, title, JSON.stringify([workspaceUri]), null],
+        ]);
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store,
+          conversationId,
+          contents: antigravityTranscript(store, `${store} reply`),
+          mtimeMs,
+        });
+      }
+
+      const threads = yield* runRecentThreads({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+
+      expect(threads).toHaveLength(1);
+      expect(threads[0]).toMatchObject({
+        providerSessionId: lowerId,
+        nativeSessionId: upperId,
+        title: "Preserved title",
+        messages: [
+          { role: "user", text: "antigravity-acp" },
+          { role: "assistant", text: "antigravity-acp reply" },
+        ],
+      });
+    }),
+  );
+
+  it.effect("matches configured GEMINI_HOME names without case on Windows", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const homeDir = yield* makeTempDir("t3code-antigravity-windows-home-");
+      const workspace = path.join(homeDir, "workspace");
+      // Non-default home: the default ~/.gemini fallback must not be what
+      // makes this pass.
+      const geminiHome = path.join(homeDir, "custom-gemini");
+      const conversationId = "abcdefab-cdef-4abc-8def-abcdefabcdef";
+      yield* fs.makeDirectory(workspace);
+      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+        [
+          conversationId,
+          "Windows configured home",
+          JSON.stringify([NodeURL.pathToFileURL(workspace).href]),
+          null,
+        ],
+      ]);
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId,
+        contents: antigravityTranscript("prompt", "reply"),
+        mtimeMs: Date.parse("2026-08-24T12:00:00.000Z"),
+      });
+
+      const result = yield* runScan(
+        antigravityInput(path, homeDir, geminiHome, "gemini_home"),
+      ).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+        Effect.provideService(HostProcess.Platform, "win32"),
+      );
+
+      expect(result.candidates.map((candidate) => candidate.path)).toEqual([workspace]);
+    }),
+  );
+
+  it.effect("rejects UNC Antigravity workspaces and caps summary titles", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      const homeDir = yield* makeTempDir("t3code-antigravity-unc-home-");
+      const workspace = path.join(homeDir, "workspace");
+      const geminiHome = path.join(homeDir, ".gemini");
+      yield* fs.makeDirectory(workspace, { recursive: true });
+      const validId = "abcdefab-cdef-4abc-8def-abcdefabcdef";
+      const uncId = "abcdefab-cdef-4abc-8def-abcdefabcde0";
+      const historyUncId = "abcdefab-cdef-4abc-8def-abcdefabcde1";
+      for (const [store, conversationId] of [
+        ["antigravity", validId],
+        ["antigravity", uncId],
+        ["antigravity-cli", historyUncId],
+      ] as const) {
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store,
+          conversationId,
+          contents: antigravityTranscript("prompt", "reply"),
+          mtimeMs: nowMs,
+        });
+      }
+      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+        [
+          validId,
+          "x".repeat(10_000),
+          JSON.stringify([NodeURL.pathToFileURL(workspace).href]),
+          null,
+        ],
+        [uncId, "UNC chat", JSON.stringify(["file://evil.example/share"]), null],
+      ]);
+      yield* writeTranscript({
+        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+        contents: `${encodeTranscriptRecord({
+          conversationId: historyUncId,
+          workspace: "\\\\evil.example\\share",
+          display: "History UNC chat",
+        })}\n`,
+        mtimeMs: nowMs,
+      });
+
+      const threads = yield* runRecentThreads({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+
+      expect(threads.map((thread) => thread.providerSessionId)).toEqual([validId]);
+      expect(threads[0]?.title).toBe("x".repeat(100));
+    }),
+  );
+
+  it.effect("imports Antigravity sessions after scan when GEMINI_HOME is a symlink", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      const homeDir = yield* makeTempDir("t3code-antigravity-linked-home-");
+      const workspace = path.join(homeDir, "workspace");
+      const realGeminiHome = path.join(homeDir, "real-gemini");
+      const linkedGeminiHome = path.join(homeDir, "linked-gemini");
+      const conversationId = "abcdefab-cdef-4abc-8def-abcdefabcdef";
+      yield* fs.makeDirectory(workspace);
+      yield* writeAntigravitySummaries(realGeminiHome, "antigravity", [
+        [
+          conversationId,
+          "Symlinked home",
+          JSON.stringify([NodeURL.pathToFileURL(workspace).href]),
+          null,
+        ],
+      ]);
+      yield* writeAntigravityTranscript({
+        geminiHome: realGeminiHome,
+        store: "antigravity",
+        conversationId,
+        contents: antigravityTranscript("prompt", "reply"),
+        mtimeMs: nowMs,
+      });
+      yield* fs.symlink(realGeminiHome, linkedGeminiHome);
+
+      const input = antigravityInput(path, homeDir, linkedGeminiHome);
+      const { scanResult, threads } = yield* Effect.gen(function* () {
+        const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+        const scanResult = yield* scanner.scan;
+        const outcomes = yield* scanner.recentThreads(workspace).pipe(
+          Stream.runCollect,
+          Effect.map((items) => Array.from(items)),
+        );
+        return {
+          scanResult,
+          threads: outcomes.flatMap((outcome) =>
+            outcome._tag === "Importable" ? [outcome.thread] : [],
+          ),
+        };
+      }).pipe(
+        Effect.provide(layerScannerTest(input)),
+        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      );
+
+      expect(scanResult.candidates.map((candidate) => candidate.path)).toEqual([workspace]);
+      expect(threads.map((thread) => thread.providerSessionId)).toEqual([conversationId]);
+      expect(threads[0]?.nativeSessionId).toBe(conversationId);
+    }),
+  );
+
   describe("recentThreads", () => {
     it.effect("imports Codex conversations stored only as zstd-compressed rollouts", () =>
       Effect.gen(function* () {
@@ -1186,6 +1756,66 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
             messages: ["Compressed prompt", "Compressed answer"],
           },
         ]);
+      }),
+    );
+
+    it.effect("titles a renamed Codex session by its newest nonempty session-index name", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const workspace = yield* makeTempDir("t3code-workspace-");
+        yield* writeTranscript({
+          filePath: path.join(
+            codexHomePath,
+            "sessions",
+            "2026",
+            "08",
+            "24",
+            "rollout-codex-renamed.jsonl",
+          ),
+          contents: [
+            encodeTranscriptRecord({
+              type: "session_meta",
+              payload: { id: "codex-renamed", cwd: workspace },
+            }),
+            encodeTranscriptRecord({
+              type: "event_msg",
+              timestamp: "2026-08-24T10:00:00.000Z",
+              payload: { type: "user_message", message: "Original prompt" },
+            }),
+            encodeTranscriptRecord({
+              type: "response_item",
+              timestamp: "2026-08-24T10:01:00.000Z",
+              payload: {
+                type: "message",
+                role: "assistant",
+                content: [{ type: "output_text", text: "Done" }],
+              },
+            }),
+          ].join("\n"),
+          mtimeMs: nowMs - 60_000,
+        });
+        yield* writeTranscript({
+          filePath: path.join(codexHomePath, "session_index.jsonl"),
+          contents:
+            [
+              encodeTranscriptRecord({ id: "codex-renamed", thread_name: "First name" }),
+              encodeTranscriptRecord({ id: "codex-renamed", thread_name: "Newest name" }),
+              encodeTranscriptRecord({ id: "codex-renamed", thread_name: "  " }),
+            ].join("\n") + "\n",
+          mtimeMs: nowMs,
+        });
+
+        const threads = yield* runRecentThreads({
+          claudeHomePath,
+          codexHomePath,
+          workspaceRoot: workspace,
+        });
+
+        expect(threads.map((thread) => thread.title)).toEqual(["Newest name"]);
       }),
     );
 
@@ -2620,5 +3250,61 @@ describe("parseAgentSessionTranscript", () => {
         ? null
         : { title: thread.title, texts: thread.messages.map((message) => message.text) },
     ).toEqual(expected);
+  });
+
+  it("parses Antigravity transcripts, filtering tool/thinking/system and non-string records", () => {
+    const parse = (records: ReadonlyArray<unknown>, initialTitle?: string) =>
+      AgentSessionScanner.parseAgentSessionTranscript({
+        contents: records.map((record) => JSON.stringify(record)).join("\n"),
+        source: "antigravity",
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+        fallbackSessionId: "ag-session-1",
+        lastActiveAtMs: Date.parse("2026-08-24T12:00:03.000Z"),
+        ...(initialTitle === undefined ? {} : { initialTitle }),
+      });
+
+    const thread = parse(
+      [
+        {
+          type: "USER_INPUT",
+          created_at: "2026-08-24T12:00:00.000Z",
+          content:
+            '<system>meta</system>\n<USER_REQUEST sender="user" timestamp="2026-08-24T12:00:00Z">\nFix </USER_REQUEST> handling\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>',
+        },
+        { type: "TOOL_CALL", content: "read_file foo.ts" },
+        { type: "PLANNER_RESPONSE", content: "", thinking: "thinking only" },
+        {
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-08-24T12:00:03.000Z",
+          content: "Fixed the login bug.",
+          model: "gemini-2.5-pro",
+        },
+      ],
+      "Login fix",
+    );
+    expect(thread?.providerSessionId).toBe("ag-session-1");
+    expect(thread?.title).toBe("Login fix");
+    expect(thread?.model).toBe("gemini-2.5-pro");
+    expect(thread?.messages.map((message) => ({ role: message.role, text: message.text }))).toEqual(
+      [
+        { role: "user", text: "Fix </USER_REQUEST> handling" },
+        { role: "assistant", text: "Fixed the login bug." },
+      ],
+    );
+
+    // Non-string content from a future format must not stop later messages.
+    expect(
+      parse([
+        { type: "USER_INPUT", content: { future: "payload" } },
+        { type: "USER_INPUT", content: "<USER_REQUEST>Keep parsing</USER_REQUEST>" },
+        { type: "PLANNER_RESPONSE", content: ["future", "payload"] },
+        { type: "PLANNER_RESPONSE", content: "Still parsed." },
+      ])?.messages.map((message) => message.text),
+    ).toEqual(["Keep parsing", "Still parsed."]);
+
+    // No USER_INPUT: a subagent transcript is not an importable session.
+    expect(
+      parse([{ type: "PLANNER_RESPONSE", content: "Subagent output without user prompt." }]),
+    ).toBeNull();
   });
 });

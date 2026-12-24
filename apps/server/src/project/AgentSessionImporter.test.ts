@@ -1,9 +1,18 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
 import { expect, it } from "@effect/vitest";
 import type { AgentSessionSource } from "@t3tools/contracts/agentSessions";
 import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
-import { EventId, ProjectId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EventId,
+  ProjectId,
+  MessageId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
@@ -19,8 +28,10 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -238,7 +249,15 @@ const makeImporter = Effect.fn(function* (
     ServerSettings.ServerSettingsService,
     ServerSettingsError
   > = ServerSettings.layerTest(),
+  options: {
+    readonly workspaceRoot?: string;
+    readonly realScanner?: boolean;
+    readonly seedProject?: boolean;
+    readonly baseDir?: string;
+    readonly runtimes?: ProviderSessionRuntime.ProviderSessionRuntimeRepository["Service"];
+  } = {},
 ) {
+  const workspaceRoot = options.workspaceRoot ?? "/workspace/project";
   const sql = yield* SqlClient.SqlClient;
   const events = yield* EventStore.EventStoreV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -246,36 +265,40 @@ const makeImporter = Effect.fn(function* (
   const layerDatabase = Layer.succeed(SqlClient.SqlClient, sql);
   const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
   const layerWorkspacePaths = WorkspacePaths.layer.pipe(Layer.provide(NodeServices.layer));
-  const layerConfig = ServerConfig.layerTest("/workspace/project", {
-    prefix: "t3-agent-importer-",
-  }).pipe(Layer.provide(layerNode));
+  const configuredLayer = ServerConfig.layerTest(
+    workspaceRoot,
+    options.baseDir ?? { prefix: "t3-agent-importer-" },
+  ).pipe(Layer.provide(layerNode));
   const layerProjectStore = ProjectStore.layer.pipe(Layer.provide(layerDatabase));
-  const layerSeedProject = Layer.effectDiscard(
-    Effect.gen(function* () {
-      const store = yield* ProjectStore.ProjectStoreV2;
-      yield* store.apply({
-        type: "project.created",
-        eventId: EventId.make(`seed:project:${projectId}`),
-        sequence: 1,
-        aggregateKind: "project",
-        aggregateId: projectId,
-        occurredAt: timestamp,
-        commandId: null,
-        causationEventId: null,
-        correlationId: null,
-        metadata: {},
-        payload: {
-          projectId,
-          title: "Project",
-          workspaceRoot: "/workspace/project",
-          defaultModelSelection: null,
-          scripts: [],
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        },
-      });
-    }),
-  ).pipe(Layer.provide(layerProjectStore));
+  const layerSeedProject =
+    options.seedProject === false
+      ? Layer.empty
+      : Layer.effectDiscard(
+          Effect.gen(function* () {
+            const store = yield* ProjectStore.ProjectStoreV2;
+            yield* store.apply({
+              type: "project.created",
+              eventId: EventId.make(`seed:project:${projectId}`),
+              sequence: 1,
+              aggregateKind: "project",
+              aggregateId: projectId,
+              occurredAt: timestamp,
+              commandId: null,
+              causationEventId: null,
+              correlationId: null,
+              metadata: {},
+              payload: {
+                projectId,
+                title: "Project",
+                workspaceRoot,
+                defaultModelSelection: null,
+                scripts: [],
+                createdAt: timestamp,
+                updatedAt: timestamp,
+              },
+            });
+          }),
+        ).pipe(Layer.provide(layerProjectStore));
   const baseSinkLayer = Layer.fresh(EventSink.layerFromStores).pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -319,7 +342,7 @@ const makeImporter = Effect.fn(function* (
         baseSinkLayer,
         Layer.succeed(IdAllocator.IdAllocatorV2, yield* IdAllocator.IdAllocatorV2),
         LegacyV1ThreadImporter.layer.pipe(Layer.provide(baseSinkLayer)),
-        layerConfig,
+        configuredLayer,
         settings,
         ProjectEnrichmentService.layer.pipe(
           Layer.provide(
@@ -346,6 +369,34 @@ const makeImporter = Effect.fn(function* (
       ),
     ),
   );
+  const projects = Context.get(
+    yield* Layer.build(layerProjectService),
+    ProjectService.ProjectService,
+  );
+  const scanner = options.realScanner
+    ? Context.get(
+        yield* Layer.build(
+          AgentSessionScanner.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                settings,
+                configuredLayer,
+                layerProjectStore,
+                Layer.succeed(
+                  ProviderSessionRuntime.ProviderSessionRuntimeRepository,
+                  yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository,
+                ),
+                NodeServices.layer,
+              ),
+            ),
+          ),
+        ),
+        AgentSessionScanner.AgentSessionScanner,
+      )
+    : AgentSessionScanner.AgentSessionScanner.of({
+        scan: Effect.die("unused in AgentSessionImporter tests"),
+        recentThreads: () => Stream.fromIterable(candidates),
+      });
   const layerAdapterRegistry =
     getAdapter === undefined
       ? ProviderAdapterRegistry.layerFromAdapters([])
@@ -366,7 +417,8 @@ const makeImporter = Effect.fn(function* (
       Layer.provide(
         Layer.mergeAll(
           layerOrchestrator,
-          layerProjectService,
+          configuredLayer,
+          Layer.succeed(ProjectService.ProjectService, projects),
           layerAdapterRegistry,
           sinkLayer,
           settings,
@@ -377,15 +429,9 @@ const makeImporter = Effect.fn(function* (
           ),
           Layer.succeed(
             ProviderSessionRuntime.ProviderSessionRuntimeRepository,
-            yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository,
+            options.runtimes ?? (yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository),
           ),
-          Layer.succeed(
-            AgentSessionScanner.AgentSessionScanner,
-            AgentSessionScanner.AgentSessionScanner.of({
-              scan: Effect.die("unused in AgentSessionImporter tests"),
-              recentThreads: () => Stream.fromIterable(candidates),
-            }),
-          ),
+          Layer.succeed(AgentSessionScanner.AgentSessionScanner, scanner),
           Layer.succeed(
             ThreadCommandExecutor.ThreadCommandExecutor,
             threadCommands ?? (yield* ThreadCommandExecutor.make),
@@ -399,12 +445,38 @@ const makeImporter = Effect.fn(function* (
     run: importer.importRecentAgentThreads({ projectId }),
     importNativeHistory: importer.importNativeHistory,
     published,
+    scan: scanner.scan,
+    projects,
   };
 });
 
 const runtimeOf = Effect.fn(function* (threadId: ThreadId) {
   const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
   return (yield* runtimes.list()).find((runtime) => runtime.threadId === threadId);
+});
+
+const seedRunEvent = (thread: OrchestrationV2AppThread) => ({
+  id: EventId.make(`${thread.id}:run`),
+  type: "run.updated" as const,
+  threadId: thread.id,
+  occurredAt: now,
+  payload: {
+    id: RunId.make(`${thread.id}:run`),
+    threadId: thread.id,
+    ordinal: 1,
+    providerInstanceId: thread.providerInstanceId,
+    modelSelection: thread.modelSelection,
+    providerThreadId: null,
+    userMessageId: MessageId.make(`${thread.id}:prompt`),
+    rootNodeId: null,
+    activeAttemptId: null,
+    status: "queued" as const,
+    requestedAt: now,
+    startedAt: null,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  },
 });
 
 it.effect(
@@ -506,7 +578,10 @@ it.effect(
           },
         });
       }
-    }).pipe(Effect.scoped, Effect.provide(persistence)),
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+    ),
 );
 
 it.effect(
@@ -550,7 +625,10 @@ it.effect(
         resumeCursor: { threadId: source.source.providerSessionId },
         runtimePayload: { importedTranscripts: [source.source] },
       });
-    }).pipe(Effect.scoped, Effect.provide(persistence)),
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+    ),
 );
 
 it.effect("counts only new threads when re-importing cached and recovered transcripts", () =>
@@ -590,7 +668,10 @@ it.effect("counts only new threads when re-importing cached and recovered transc
     expect(yield* runtimeOf(importId(recovered))).toMatchObject({
       runtimePayload: { importedTranscripts: [recovered.source, duplicate] },
     });
-  }).pipe(Effect.scoped, Effect.provide(persistence)),
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
 );
 
 it.effect("re-import brings a continued transcript into an import thread with no runs", () =>
@@ -623,7 +704,86 @@ it.effect("re-import brings a continued transcript into an import thread with no
         (message) => message.text,
       ),
     ).toEqual(["Fix it", "Fixed", "Continue in the terminal", "Continued in the terminal"]);
-  }).pipe(Effect.scoped, Effect.provide(persistence)),
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("re-import refresh holds the thread lock through its runtime writes", () =>
+  Effect.gen(function* () {
+    const first = candidate(
+      CLAUDE_MODEL_SELECTION,
+      "7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5e",
+      "claudeAgent",
+    );
+    yield* (yield* makeImporter([first])).run;
+
+    const continued = candidate(
+      CLAUDE_MODEL_SELECTION,
+      first.source.providerSessionId,
+      "claudeAgent",
+    );
+    continued.source.size = 200;
+    continued.source.mtimeMs = 3;
+    continued.thread.messages.push(
+      { role: "user", text: "Continue in the terminal", createdAt: timestamp },
+      { role: "assistant", text: "Continued in the terminal", createdAt: timestamp },
+    );
+
+    // Dispatch creates runs under this same lock, so the no-runs decision,
+    // the native-state refresh between these writes, and the writes
+    // themselves must all happen inside one lock acquisition.
+    const lock = yield* ThreadCommandExecutor.make;
+    let held = false;
+    let acquisitions = 0;
+    const writes: Array<readonly [string, boolean]> = [];
+    const ambientRuntimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
+    const importer = yield* makeImporter(
+      [continued],
+      Effect.void,
+      undefined,
+      {
+        ...lock,
+        withLock: (key, effect) =>
+          Effect.sync(() => {
+            acquisitions += 1;
+            held = true;
+          }).pipe(
+            Effect.andThen(lock.withLock(key, effect)),
+            Effect.ensuring(
+              Effect.sync(() => {
+                held = false;
+              }),
+            ),
+          ),
+      },
+      undefined,
+      {
+        runtimes: {
+          ...ambientRuntimes,
+          upsert: (runtime) =>
+            Effect.sync(() => writes.push(["upsert", held] as const)).pipe(
+              Effect.andThen(ambientRuntimes.upsert(runtime)),
+            ),
+          recordImportedTranscript: (input) =>
+            Effect.sync(() => writes.push(["recordImportedTranscript", held] as const)).pipe(
+              Effect.andThen(ambientRuntimes.recordImportedTranscript(input)),
+            ),
+        },
+      },
+    );
+
+    expect(yield* importer.run).toMatchObject({ skippedCount: 0 });
+    expect(acquisitions).toBe(1);
+    expect(writes).toEqual([
+      ["upsert", true],
+      ["recordImportedTranscript", true],
+    ]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
 );
 
 it.effect("re-import brings back a deleted import thread with its continued transcript", () =>
@@ -671,7 +831,10 @@ it.effect("re-import brings back a deleted import thread with its continued tran
       deletedAt: null,
       messages: ["Fix it", "Fixed", "Continue in the terminal", "Continued in the terminal"],
     });
-  }).pipe(Effect.scoped, Effect.provide(persistence)),
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
 );
 
 it.effect("re-import leaves an import thread that has runs at its stored messages", () =>
@@ -683,31 +846,7 @@ it.effect("re-import leaves an import thread that has runs at its stored message
     yield* (yield* makeImporter([first])).run;
     const { thread } = yield* projections.getThreadRecords(threadId, []);
     yield* sink.write({
-      events: [
-        {
-          id: EventId.make(`${threadId}:run`),
-          type: "run.updated",
-          threadId,
-          occurredAt: now,
-          payload: {
-            id: RunId.make(`${threadId}:run`),
-            threadId,
-            ordinal: 1,
-            providerInstanceId: thread.providerInstanceId,
-            modelSelection: thread.modelSelection,
-            providerThreadId: null,
-            userMessageId: MessageId.make(`${threadId}:prompt`),
-            rootNodeId: null,
-            activeAttemptId: null,
-            status: "queued",
-            requestedAt: now,
-            startedAt: null,
-            completedAt: null,
-            checkpointId: null,
-            contextHandoffId: null,
-          },
-        },
-      ],
+      events: [seedRunEvent(thread)],
     });
     const continued = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId);
     continued.source.size = 200;
@@ -753,7 +892,10 @@ it.effect("re-import leaves an import thread that has runs at its stored message
         (message) => message.text,
       ),
     ).toEqual(["Fix it", "Fixed", "Continue here", "Continued here"]);
-  }).pipe(Effect.scoped, Effect.provide(persistence)),
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
 );
 
 it.effect(
@@ -862,7 +1004,10 @@ it.effect(
         ["reasoning", null, "Check the build log"],
         ["assistant_message", null, "Fixed it"],
       ]);
-    }).pipe(Effect.scoped, Effect.provide(persistence)),
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+    ),
 );
 
 it.effect("releases the ACP import lock when a native session never answers", () =>
@@ -1017,35 +1162,16 @@ const importDuringCommand = Effect.fn(function* (
 it.effect("skips the native history when a run starts while it loads", () =>
   Effect.gen(function* () {
     const result = yield* importDuringCommand("run-during-load", (thread) => [
-      {
-        id: EventId.make(`${thread.id}:run`),
-        type: "run.updated",
-        threadId: thread.id,
-        occurredAt: now,
-        payload: {
-          id: RunId.make(`${thread.id}:run`),
-          threadId: thread.id,
-          ordinal: 1,
-          providerInstanceId: thread.providerInstanceId,
-          modelSelection: thread.modelSelection,
-          providerThreadId: null,
-          userMessageId: MessageId.make(`${thread.id}:prompt`),
-          rootNodeId: null,
-          activeAttemptId: null,
-          status: "queued",
-          requestedAt: now,
-          startedAt: null,
-          completedAt: null,
-          checkpointId: null,
-          contextHandoffId: null,
-        },
-      },
+      seedRunEvent(thread),
     ]);
     expect(result.imported).toBe(0);
     expect(result.runs).toHaveLength(1);
     expect(result.thread.historyOrigin).toBeUndefined();
     expect(result.items).toEqual([]);
-  }).pipe(Effect.scoped, Effect.provide(persistence)),
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
 );
 
 it.effect("skips the native history when the thread is deleted while it loads", () =>
@@ -1063,7 +1189,10 @@ it.effect("skips the native history when the thread is deleted while it loads", 
     expect(result.thread.deletedAt).toEqual(now);
     expect(result.thread.historyOrigin).toBeUndefined();
     expect(result.items).toEqual([]);
-  }).pipe(Effect.scoped, Effect.provide(persistence)),
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
 );
 
 it.effect("imports under a policy ceiling in the project's default, kept under the ceiling", () =>
@@ -1088,5 +1217,202 @@ it.effect("imports under a policy ceiling in the project's default, kept under t
     expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
     expect((yield* projections.getThread(threadId)).runtimeMode).toBe("auto-accept-edits");
     expect((yield* runtimeOf(threadId))?.runtimeMode).toBe("auto-accept-edits");
-  }).pipe(Effect.scoped, Effect.provide(persistence)),
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("imports an Antigravity session end to end and dedupes a second import", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const events = yield* EventStore.EventStoreV2;
+    const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
+    const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+    yield* TestClock.setTime(nowMs);
+    const homeDir = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3code-antigravity-e2e-" }),
+    );
+    const workspace = path.join(homeDir, "my project");
+    const geminiHome = path.join(homeDir, ".gemini");
+    const serverBaseDir = path.join(homeDir, "server");
+    const conversationId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const storeDir = path.join(geminiHome, "antigravity");
+    yield* fs.makeDirectory(workspace, { recursive: true });
+
+    const transcript = (prompt: string, reply: string) =>
+      [
+        {
+          type: "USER_INPUT",
+          created_at: "2026-08-24T11:00:00.000Z",
+          content: `<system>meta</system>\n<USER_REQUEST>\n${prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>`,
+        },
+        { type: "TOOL_CALL", content: "read_file src/index.ts" },
+        { type: "PLANNER_RESPONSE", content: "", thinking: "thinking only" },
+        {
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-08-24T11:01:00.000Z",
+          content: reply,
+          model: "gemini-3.8-flash-high",
+        },
+      ]
+        .map((record) => JSON.stringify(record))
+        .join("\n") + "\n";
+    const writeTranscript = (contents: string, mtimeMs: number, fileName = "transcript.jsonl") =>
+      Effect.gen(function* () {
+        const filePath = path.join(
+          storeDir,
+          "brain",
+          conversationId,
+          ".system_generated",
+          "logs",
+          fileName,
+        );
+        yield* fs.makeDirectory(path.dirname(filePath), { recursive: true });
+        yield* fs.writeFileString(filePath, contents);
+        yield* fs.utimes(filePath, mtimeMs / 1000, mtimeMs / 1000);
+      });
+
+    yield* fs.makeDirectory(storeDir, { recursive: true });
+    yield* Effect.sync(() => {
+      const db = new NodeSqlite.DatabaseSync(path.join(storeDir, "conversation_summaries.db"));
+      try {
+        db.exec(
+          "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT)",
+        );
+        db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, NULL)").run(
+          conversationId,
+          "App chat",
+          JSON.stringify([NodeURL.pathToFileURL(workspace).href]),
+        );
+      } finally {
+        db.close();
+      }
+    });
+    // An empty transcript_full.jsonl must not shadow the compact transcript.
+    yield* writeTranscript("", nowMs - 2_900, "transcript_full.jsonl");
+    yield* writeTranscript(transcript("App prompt", "App reply"), nowMs - 3_000);
+    const emptyHome = (name: string) => path.join(homeDir, name);
+    const instance = (driver: string, extra: Record<string, unknown> = {}) => ({
+      driver: ProviderDriverKind.make(driver),
+      ...extra,
+    });
+    const importer = yield* makeImporter(
+      [],
+      Effect.void,
+      undefined,
+      undefined,
+      ServerSettings.layerTest({
+        providerInstances: {
+          [ProviderInstanceId.make("claudeAgent")]: instance("claudeAgent", {
+            config: { homePath: emptyHome("claude-home") },
+          }),
+          [ProviderInstanceId.make("codex")]: instance("codex", {
+            config: { homePath: emptyHome("codex-home") },
+          }),
+          [ProviderInstanceId.make("pi")]: instance("pi", {
+            enabled: true,
+            environment: [
+              { name: "PI_CODING_AGENT_DIR", value: emptyHome("pi-agent"), sensitive: false },
+              { name: "PI_CODING_AGENT_SESSION_DIR", value: "", sensitive: false },
+            ],
+            config: {},
+          }),
+          [ProviderInstanceId.make("antigravity")]: instance("antigravity", {
+            enabled: true,
+            environment: [{ name: "GEMINI_HOME", value: geminiHome, sensitive: false }],
+            config: {},
+          }),
+        },
+      }),
+      { workspaceRoot: workspace, realScanner: true, seedProject: false, baseDir: serverBaseDir },
+    );
+
+    // The Welcome flow: scan first, create the chosen project, then import.
+    expect((yield* importer.scan).candidates).toEqual([
+      {
+        path: workspace,
+        title: "my project",
+        sources: ["antigravity"],
+        threadCount: 1,
+        lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 3_000)),
+        alreadyImported: false,
+        git: null,
+      },
+    ]);
+    yield* importer.projects.create({
+      commandId: CommandId.make("create:antigravity-import"),
+      projectId,
+      title: "my project",
+      workspaceRoot: workspace,
+    });
+    expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+
+    const threadId = ThreadId.make(`import:antigravity:${conversationId}`);
+    const records = yield* projections.getThreadRecords(threadId, ["messages", "providerThreads"]);
+    expect(records.thread).toMatchObject({
+      projectId,
+      title: "App chat",
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-3.8-flash-high",
+      },
+      historyOrigin: "v1_import",
+      worktreePath: null,
+    });
+    expect(records.messages.map((message) => message.text)).toEqual(["App prompt", "App reply"]);
+    expect(records.providerThreads).toHaveLength(1);
+    expect(records.providerThreads[0]).toMatchObject({
+      driver: ProviderDriverKind.make("antigravity"),
+      nativeThreadRef: { nativeId: conversationId, strength: "strong" },
+      status: "not_loaded",
+    });
+    const runtime = yield* runtimeOf(threadId);
+    expect(runtime).toMatchObject({
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      resumeCursor: { threadId: conversationId },
+      runtimePayload: { cwd: workspace },
+    });
+    expect(
+      (runtime?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(1);
+    expect(yield* runtimes.list()).toHaveLength(1);
+    const eventCount = (yield* events.read({ threadId }).pipe(Stream.runCollect)).length;
+
+    // A second import creates nothing new.
+    expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect((yield* events.read({ threadId }).pipe(Stream.runCollect)).length).toBe(eventCount);
+
+    // The conversation continues in Antigravity before any T3 run: the
+    // imported history refreshes with it.
+    yield* writeTranscript(
+      transcript("App prompt", "App reply") + transcript("App follow-up", "App follow-up reply"),
+      nowMs - 1_000,
+    );
+    expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect(
+      (yield* projections.getThreadRecords(threadId, ["messages"])).messages.map(
+        (message) => message.text,
+      ),
+    ).toEqual(["App prompt", "App reply", "App follow-up", "App follow-up reply"]);
+    expect((yield* importer.scan).candidates).toEqual([
+      {
+        path: workspace,
+        title: "my project",
+        projectId,
+        sources: ["antigravity"],
+        threadCount: 1,
+        lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 1_000)),
+        alreadyImported: true,
+        git: null,
+      },
+    ]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
 );
