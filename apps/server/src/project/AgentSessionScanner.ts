@@ -1296,15 +1296,6 @@ export const make = Effect.gen(function* () {
 
   const statOption = (target: string) =>
     fileSystem.stat(target).pipe(Effect.asSome, Effect.orElseSucceed(Option.none));
-  const isCanonicalPath = (target: string) =>
-    fileSystem.realPath(target).pipe(
-      Effect.map(
-        (realPath) =>
-          normalizeProjectPathForComparison(realPath) ===
-          normalizeProjectPathForComparison(path.resolve(target)),
-      ),
-      Effect.orElseSucceed(() => false),
-    );
 
   const transcriptChunkReader = Effect.fn("AgentSessionScanner.transcriptChunkReader")(function* (
     file: FileSystem.File,
@@ -1727,7 +1718,6 @@ export const make = Effect.gen(function* () {
       fileSystem.open(filePath, { flag: "r" }).pipe(
         Effect.flatMap((file) =>
           Effect.gen(function* () {
-            if (source === "antigravity" && !(yield* isCanonicalPath(filePath))) return null;
             if (!sameTranscriptIdentity(expected, transcriptIdentity(filePath, yield* file.stat))) {
               return null;
             }
@@ -2205,29 +2195,33 @@ export const make = Effect.gen(function* () {
     conversationId: string,
   ) {
     const logsDir = path.join(storeDir, "brain", conversationId, ".system_generated", "logs");
-    const fullPath = path.join(logsDir, "transcript_full.jsonl");
-    const fullStats = yield* statOption(fullPath);
-    if (
-      Option.isSome(fullStats) &&
-      fullStats.value.type === "File" &&
-      Number(fullStats.value.size) > 0 &&
-      Option.isSome(fullStats.value.mtime) &&
-      (yield* isCanonicalPath(fullPath))
-    ) {
-      return { filePath: fullPath, stats: fullStats.value };
-    }
-    const compactPath = path.join(logsDir, "transcript.jsonl");
-    const compactStats = yield* statOption(compactPath);
-    if (
-      Option.isSome(compactStats) &&
-      compactStats.value.type === "File" &&
-      Number(compactStats.value.size) > 0 &&
-      Option.isSome(compactStats.value.mtime) &&
-      (yield* isCanonicalPath(compactPath))
-    ) {
-      return { filePath: compactPath, stats: compactStats.value };
+    for (const fileName of ["transcript_full.jsonl", "transcript.jsonl"] as const) {
+      const filePath = path.join(logsDir, fileName);
+      const stats = yield* statOption(filePath);
+      if (
+        Option.isSome(stats) &&
+        stats.value.type === "File" &&
+        Number(stats.value.size) > 0 &&
+        Option.isSome(stats.value.mtime)
+      ) {
+        return { filePath, stats: stats.value };
+      }
     }
     return null;
+  });
+
+  const isExistingDirectory = (target: string) =>
+    statOption(target).pipe(
+      Effect.map((stats) => Option.isSome(stats) && stats.value.type === "Directory"),
+    );
+
+  // Keep the preferred workspace unless it is gone from this host and the
+  // fallback exists: a stale path must not hide a conversation that
+  // another copy placed in a real workspace.
+  const pickExistingCwd = Effect.fnUntraced(function* (preferred: string, fallback: string) {
+    return (yield* isExistingDirectory(preferred)) || !(yield* isExistingDirectory(fallback))
+      ? preferred
+      : fallback;
   });
 
   // A workspace recorded in a summary database or history file is
@@ -2259,10 +2253,6 @@ export const make = Effect.gen(function* () {
     let truncated = false;
     const transcripts: Array<TranscriptCandidate> = [];
     const seenPaths = new Map<string, number>();
-    const canonicalHome = yield* fileSystem.realPath(geminiHome).pipe(Effect.option);
-    if (Option.isNone(canonicalHome)) {
-      return { transcripts, truncated, operationsUsed: 0 };
-    }
 
     const addTranscript = Effect.fnUntraced(function* (
       storeDir: string,
@@ -2274,12 +2264,12 @@ export const make = Effect.gen(function* () {
         return;
       }
       if (isUncPath(cwd) || cwd.length > 8192) return;
-      // Reserve for both transcript stats and their canonical-path checks.
-      if (operationsRemaining < 4) {
+      // Reserve for both transcript stats.
+      if (operationsRemaining < 2) {
         truncated = true;
         return;
       }
-      operationsRemaining -= 4;
+      operationsRemaining -= 2;
       const found = yield* resolveAntigravityTranscriptPath(storeDir, conversationId);
       if (found === null) return;
       const seenIndex = seenPaths.get(found.filePath);
@@ -2295,14 +2285,7 @@ export const make = Effect.gen(function* () {
         }
         if (cwd !== existing.cwd && operationsRemaining >= 2) {
           operationsRemaining -= 2;
-          const existingStats = yield* statOption(existing.cwd ?? "");
-          const cwdStats = yield* statOption(cwd);
-          const existingIsDirectory =
-            Option.isSome(existingStats) && existingStats.value.type === "Directory";
-          const cwdIsDirectory = Option.isSome(cwdStats) && cwdStats.value.type === "Directory";
-          if (!existingIsDirectory && cwdIsDirectory) {
-            merged = { ...merged, cwd };
-          }
+          merged = { ...merged, cwd: yield* pickExistingCwd(existing.cwd ?? "", cwd) };
         }
         transcripts[seenIndex] = merged;
         return;
@@ -2315,7 +2298,7 @@ export const make = Effect.gen(function* () {
           onSome: (mtime) => mtime.getTime(),
         }),
         providerInstanceId,
-        homePath: canonicalHome.value,
+        homePath: geminiHome,
         identity: transcriptIdentity(found.filePath, found.stats),
         cwd,
         sessionId: conversationId.toLowerCase(),
@@ -2333,15 +2316,10 @@ export const make = Effect.gen(function* () {
       // reflects /rename; history.jsonl below only knows the first prompt.
       "antigravity-cli",
     ] as const) {
-      const storeDir = path.join(canonicalHome.value, storeName);
+      const storeDir = path.join(geminiHome, storeName);
       const dbPath = path.join(storeDir, "conversation_summaries.db");
       const dbStats = yield* statOption(dbPath);
-      if (
-        Option.isNone(dbStats) ||
-        dbStats.value.type !== "File" ||
-        !(yield* isCanonicalPath(dbPath))
-      )
-        continue;
+      if (Option.isNone(dbStats) || dbStats.value.type !== "File") continue;
       const rowLimit = Math.max(operationsRemaining, 0);
       // Cap every column in SQL and iterate under a byte budget: the
       // summary database is another program's file, and one row must not
@@ -2430,14 +2408,10 @@ export const make = Effect.gen(function* () {
       }
     }
 
-    const cliDir = path.join(canonicalHome.value, "antigravity-cli");
+    const cliDir = path.join(geminiHome, "antigravity-cli");
     const historyPath = path.join(cliDir, "history.jsonl");
     const historyStats = yield* statOption(historyPath);
-    if (
-      Option.isSome(historyStats) &&
-      historyStats.value.type === "File" &&
-      (yield* isCanonicalPath(historyPath))
-    ) {
+    if (Option.isSome(historyStats) && historyStats.value.type === "File") {
       if (operationsRemaining <= 0) {
         if (Number(historyStats.value.size) > 0) truncated = true;
       } else {
@@ -2483,17 +2457,12 @@ export const make = Effect.gen(function* () {
             if (existing === undefined) {
               cliConversations.set(key, { conversationId, cwd, title });
             } else {
-              // Refresh insertion order so newest-first iteration visits recently resumed entries first.
-              // A later entry only moves the workspace when it exists on this
-              // host, so a stale path cannot hide a conversation that an
-              // earlier entry placed in a real workspace.
+              // Refresh insertion order so newest-first iteration visits
+              // recently resumed entries first.
               let nextCwd = existing.cwd;
-              if (cwd !== existing.cwd && operationsRemaining > 0) {
-                operationsRemaining -= 1;
-                const cwdStats = yield* statOption(cwd);
-                if (Option.isSome(cwdStats) && cwdStats.value.type === "Directory") {
-                  nextCwd = cwd;
-                }
+              if (cwd !== existing.cwd && operationsRemaining >= 2) {
+                operationsRemaining -= 2;
+                nextCwd = yield* pickExistingCwd(existing.cwd, cwd);
               }
               cliConversations.delete(key);
               cliConversations.set(key, {
@@ -2533,10 +2502,8 @@ export const make = Effect.gen(function* () {
         ]),
       );
       // Copies in different stores can name different workspaces. Keep the
-      // newest transcript, but select the workspace independently: a winner
-      // naming a workspace that is gone from this host must not hide the
-      // conversation when another copy names one that exists.
-      let cwd = winner.cwd;
+      // newest transcript, but select the workspace independently.
+      let cwd = winner.cwd ?? loser.cwd;
       if (
         winner.cwd !== undefined &&
         loser.cwd !== undefined &&
@@ -2544,16 +2511,7 @@ export const make = Effect.gen(function* () {
         operationsRemaining >= 2
       ) {
         operationsRemaining -= 2;
-        const winnerStats = yield* statOption(winner.cwd);
-        const loserStats = yield* statOption(loser.cwd);
-        const winnerIsDirectory =
-          Option.isSome(winnerStats) && winnerStats.value.type === "Directory";
-        const loserIsDirectory = Option.isSome(loserStats) && loserStats.value.type === "Directory";
-        if (!winnerIsDirectory && loserIsDirectory) {
-          cwd = loser.cwd;
-        }
-      } else if (cwd === undefined) {
-        cwd = loser.cwd;
+        cwd = yield* pickExistingCwd(winner.cwd, loser.cwd);
       }
       byConversationId.set(key, {
         ...winner,
@@ -2686,10 +2644,9 @@ export const make = Effect.gen(function* () {
         let homePath: string;
         if (source === "antigravity") {
           const geminiHome = environmentHome("GEMINI_HOME")?.trim();
-          const resolvedHome = geminiHome
+          homePath = geminiHome
             ? path.resolve(expandHomePath(geminiHome, homeDir))
             : path.join(homeDir, ".gemini");
-          homePath = yield* realPathOf(resolvedHome);
         } else if (source === "pi") {
           const environment = yield* mergeProviderInstanceEnvironment(
             instance.environment,
