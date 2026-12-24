@@ -2471,12 +2471,13 @@ export const make = Effect.gen(function* () {
     const entryCap = Math.max(Math.ceil(operationBudget / 2), 0);
     const queues: Array<Array<AntigravityEntry>> = [];
 
+    // Every store is checked for conversation_summaries.db: its title
+    // reflects /rename, while the CLI history.jsonl below only knows the
+    // first prompt.
     for (const storeName of [
       "antigravity",
       "antigravity-ide",
       "antigravity-acp",
-      // The CLI store also keeps conversation_summaries.db, whose title
-      // reflects /rename; history.jsonl below only knows the first prompt.
       "antigravity-cli",
     ] as const) {
       const storeDir = path.join(geminiHome, storeName);
