@@ -274,6 +274,7 @@ interface AgentSessionTranscriptMetadata {
   readonly lastActiveAtMs: number;
   readonly initialTitle?: string | undefined;
   readonly nativeSessionId?: string | undefined;
+  readonly nativeStateSourceFilePaths?: ReadonlyArray<string> | undefined;
 }
 
 export interface AgentSessionThreadMessage {
@@ -287,6 +288,7 @@ export interface AgentSessionThread {
   readonly providerInstanceId: ProviderInstanceId;
   readonly providerSessionId: string;
   readonly nativeSessionId?: string | undefined;
+  readonly nativeStateSourceFilePaths?: ReadonlyArray<string> | undefined;
   readonly title: string;
   readonly model: string | null;
   readonly createdAt: string;
@@ -341,6 +343,7 @@ interface RawCandidate {
     readonly cwd?: string | undefined;
     readonly sessionId?: string | undefined;
     readonly nativeSessionId?: string | undefined;
+    readonly nativeStateSourceFilePaths?: ReadonlyArray<string> | undefined;
     readonly title?: string | undefined;
   }>;
 }
@@ -355,6 +358,7 @@ interface TranscriptCandidate {
   readonly cwd?: string | undefined;
   readonly sessionId?: string | undefined;
   readonly nativeSessionId?: string | undefined;
+  readonly nativeStateSourceFilePaths?: ReadonlyArray<string> | undefined;
   readonly title?: string | undefined;
 }
 
@@ -1000,6 +1004,9 @@ function parseAgentSessionRecords(
     providerSessionId,
     ...(input.source === "antigravity" && input.nativeSessionId !== undefined
       ? { nativeSessionId: input.nativeSessionId }
+      : {}),
+    ...(input.source === "antigravity" && input.nativeStateSourceFilePaths !== undefined
+      ? { nativeStateSourceFilePaths: input.nativeStateSourceFilePaths }
       : {}),
     title:
       claudeFields.customTitle ?? title ?? derivedTitle ?? bareCommandTitle ?? "Imported thread",
@@ -2296,6 +2303,7 @@ export const make = Effect.gen(function* () {
         cwd,
         sessionId: conversationId.toLowerCase(),
         nativeSessionId: conversationId,
+        nativeStateSourceFilePaths: [found.filePath],
         ...(title ? { title } : {}),
       });
     });
@@ -2487,6 +2495,12 @@ export const make = Effect.gen(function* () {
       const winner = transcriptWins ? transcript : existing;
       const loser = transcriptWins ? existing : transcript;
       const title = winner.title ?? existing.title ?? transcript.title;
+      const nativeStateSourceFilePaths = Array.from(
+        new Set([
+          ...(winner.nativeStateSourceFilePaths ?? []),
+          ...(loser.nativeStateSourceFilePaths ?? []),
+        ]),
+      );
       // Copies in different stores can name different workspaces. Keep the
       // newest transcript, but select the workspace independently.
       let cwd = winner.cwd ?? loser.cwd;
@@ -2503,6 +2517,7 @@ export const make = Effect.gen(function* () {
         ...winner,
         ...(cwd === undefined ? {} : { cwd }),
         title,
+        nativeStateSourceFilePaths,
       });
     }
     return {
@@ -3199,6 +3214,7 @@ export const make = Effect.gen(function* () {
               lastActiveAtMs: transcript.mtimeMs,
               initialTitle: transcript.title,
               nativeSessionId: transcript.nativeSessionId,
+              nativeStateSourceFilePaths: transcript.nativeStateSourceFilePaths,
             },
             inheritedRecords === null
               ? snapshot.records
