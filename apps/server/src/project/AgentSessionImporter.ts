@@ -270,7 +270,9 @@ const make = Effect.gen(function* () {
           const driver = ProviderDriverKind.make(thread.source);
           // Pi resumes by session file path; its session UUID only names the thread.
           const nativeThreadId =
-            thread.source === "pi" ? source.filePath : thread.providerSessionId;
+            thread.source === "pi"
+              ? source.filePath
+              : (thread.nativeSessionId ?? thread.providerSessionId);
           const persistRuntime = runtimes.upsert({
             threadId,
             providerName: driver,
@@ -428,7 +430,7 @@ const make = Effect.gen(function* () {
               strength: "strong",
             },
             nativeConversationHeadRef: null,
-            status: "idle",
+            status: thread.source === "antigravity" ? "not_loaded" : "idle",
             firstRunOrdinal: null,
             lastRunOrdinal: null,
             handoffIds: [],
