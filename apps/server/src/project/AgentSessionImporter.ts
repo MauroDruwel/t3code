@@ -225,6 +225,16 @@ const make = Effect.gen(function* () {
         }
       }
     }
+    // Titles previous imports carried, per session. A title refresh may
+    // only replace one of these; anything else is a manual rename in T3.
+    const previousTitles = new Map<string, Set<string>>();
+    for (const source of completedSources) {
+      if (source.title === undefined) continue;
+      const key = `${source.providerInstanceId}\0${source.providerSessionId}`;
+      const titles = previousTitles.get(key) ?? new Set<string>();
+      titles.add(source.title.trim() === "" ? "Untitled thread" : source.title);
+      previousTitles.set(key, titles);
+    }
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
     const importedThreadIds = new Set<ThreadId>();
     let importedCount = 0;
@@ -324,11 +334,18 @@ const make = Effect.gen(function* () {
                     ? []
                     : messageEvents({ threadId, index, message }),
                 );
-                // A rename in the source index refreshes the title too, but
-                // only while no T3 run could have renamed the thread here.
+                // A rename in the source refreshes the title too, but only
+                // while the thread still carries the title a previous
+                // import gave it and no T3 run could have renamed it here.
+                // A manual rename before any run survives.
                 const importedTitle = thread.title.trim() === "" ? "Untitled thread" : thread.title;
                 const titleEvents: ReadonlyArray<OrchestrationV2DomainEvent> =
-                  runs.length === 0 && lockedThread.title !== importedTitle
+                  runs.length === 0 &&
+                  lockedThread.title !== importedTitle &&
+                  (previousTitles
+                    .get(`${source.providerInstanceId}\0${source.providerSessionId}`)
+                    ?.has(lockedThread.title) ??
+                    false)
                     ? [
                         {
                           id: EventId.make(
