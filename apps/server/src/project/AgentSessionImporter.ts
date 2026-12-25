@@ -230,12 +230,21 @@ const make = Effect.gen(function* () {
     // anything else is a manual rename in T3.
     const previousTitles = new Map<string, string>();
     const previousSources = new Map<string, (typeof completedSources)[number]>();
-    for (const source of completedSources) {
-      if (source.provider !== "antigravity" || source.title === undefined) continue;
-      const key = `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`;
+    const antigravityKey = (source: {
+      readonly providerInstanceId: string;
+      readonly providerSessionId: string;
+    }) => `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`;
+    const rememberPreviousSource = (source: (typeof completedSources)[number]) => {
+      if (source.provider !== "antigravity" || source.title === undefined) return;
+      const key = antigravityKey(source);
       previousTitles.set(key, source.title.trim() === "" ? "Untitled thread" : source.title);
       previousSources.set(key, source);
-    }
+    };
+    const recordImportedSource = (threadId: ThreadId, source: (typeof completedSources)[number]) =>
+      runtimes
+        .recordImportedTranscript({ threadId, source })
+        .pipe(Effect.tap(() => Effect.sync(() => rememberPreviousSource(source))));
+    for (const source of completedSources) rememberPreviousSource(source);
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
     const importedThreadIds = new Set<ThreadId>();
     let importedCount = 0;
@@ -264,7 +273,7 @@ const make = Effect.gen(function* () {
           if (importedThreadIds.has(threadId)) {
             // A duplicate copy must not overwrite the title baseline
             // manual-rename protection relies on.
-            const key = `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`;
+            const key = antigravityKey(source);
             const previousTitle = previousTitles.get(key);
             const previousSource = previousSources.get(key);
             const recorded =
@@ -353,9 +362,7 @@ const make = Effect.gen(function* () {
                 // import gave it and no T3 run could have renamed it here.
                 // A manual rename before any run survives.
                 const importedTitle = thread.title.trim() === "" ? "Untitled thread" : thread.title;
-                const previousTitle = previousTitles.get(
-                  `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`,
-                );
+                const previousTitle = previousTitles.get(antigravityKey(source));
                 const titleEvents: ReadonlyArray<OrchestrationV2DomainEvent> =
                   thread.source === "antigravity" &&
                   runs.length === 0 &&
@@ -376,9 +383,7 @@ const make = Effect.gen(function* () {
                 // A manual rename must not advance the recorded baseline:
                 // recording the new source title would let the next source
                 // rename overwrite the manual title as if it were imported.
-                const previousSource = previousSources.get(
-                  `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`,
-                );
+                const previousSource = previousSources.get(antigravityKey(source));
                 // Diverged transcripts keep their old recorded identity:
                 // only the seen title advances, so divergence stays
                 // visible without re-reading for an ignored rename.
@@ -416,7 +421,7 @@ const make = Effect.gen(function* () {
                 if (changed.length === 0 && stored.length === thread.messages.length) {
                   if (titleEvents.length > 0) yield* writeAllocated(titleEvents);
                   yield* persistRuntime;
-                  yield* runtimes.recordImportedTranscript({ threadId, source: recordedSource });
+                  yield* recordImportedSource(threadId, recordedSource);
                   return "imported" as const;
                 }
                 if (runs.length > 0) {
@@ -435,27 +440,18 @@ const make = Effect.gen(function* () {
                   });
                   if (holdsAll) {
                     if (thread.source === "antigravity" && previousTitle !== undefined) {
-                      yield* runtimes.recordImportedTranscript({
-                        threadId,
-                        source: recordedSource,
-                      });
+                      yield* recordImportedSource(threadId, recordedSource);
                     }
                     return "existing" as const;
                   }
                   if (seenOnlySource !== undefined) {
-                    yield* runtimes.recordImportedTranscript({
-                      threadId,
-                      source: seenOnlySource,
-                    });
+                    yield* recordImportedSource(threadId, seenOnlySource);
                   }
                   return "thread-diverged" as const;
                 }
                 if (stored.length > thread.messages.length) {
                   if (seenOnlySource !== undefined) {
-                    yield* runtimes.recordImportedTranscript({
-                      threadId,
-                      source: seenOnlySource,
-                    });
+                    yield* recordImportedSource(threadId, seenOnlySource);
                   }
                   return "thread-diverged" as const;
                 }
@@ -475,7 +471,7 @@ const make = Effect.gen(function* () {
                 // Import event ids name a message slot, and a slot's later revisions need their own.
                 yield* writeAllocated(events);
                 yield* persistRuntime;
-                yield* runtimes.recordImportedTranscript({ threadId, source: recordedSource });
+                yield* recordImportedSource(threadId, recordedSource);
                 return "imported" as const;
               }),
             );
@@ -617,7 +613,7 @@ const make = Effect.gen(function* () {
           if (committed === null) return "thread-deleting" as const;
           if (committed.length === 0) return "existing" as const;
           yield* persistRuntime;
-          yield* runtimes.recordImportedTranscript({ threadId, source });
+          yield* recordImportedSource(threadId, source);
           return "imported" as const;
         }).pipe(
           Effect.catch((cause) =>

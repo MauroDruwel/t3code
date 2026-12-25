@@ -2135,7 +2135,7 @@ export const make = Effect.gen(function* () {
       try: () => {
         const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
         try {
-          database.exec("PRAGMA busy_timeout = 0");
+          database.exec("PRAGMA busy_timeout = 100");
           return database.prepare(query).all(limit);
         } finally {
           database.close();
@@ -2474,7 +2474,6 @@ export const make = Effect.gen(function* () {
       Array<{
         readonly title: string;
         readonly storeDir: string;
-        readonly databaseMtimeMs: number;
       }>
     >();
     const transcripts: Array<TranscriptCandidate> = [];
@@ -2574,7 +2573,8 @@ export const make = Effect.gen(function* () {
     // history queue does not. Unprocessed summary entries mean titles
     // this scan never saw.
     const queueIsSummary: Array<boolean> = [];
-    let summaryBytesRemaining = 8 * 1024 * 1024;
+    const SUMMARY_BYTES_BUDGET = 8 * 1024 * 1024;
+    const summaryStores: Array<{ readonly storeDir: string; readonly dbPath: string }> = [];
 
     // Every store is checked for conversation_summaries.db: its title
     // reflects /rename, while the CLI history.jsonl below only knows the
@@ -2594,8 +2594,14 @@ export const make = Effect.gen(function* () {
         summaryScanIncomplete = true;
         continue;
       }
-      const dbStats = dbStat.info;
-      if (Option.isNone(dbStats) || dbStats.value.type !== "File") continue;
+      if (Option.isNone(dbStat.info) || dbStat.info.value.type !== "File") continue;
+      summaryStores.push({ storeDir, dbPath });
+    }
+    // Partition the summary byte budget per present store so one oversized
+    // database cannot starve later stores' summaries or /rename titles.
+    const summaryShares = splitOperationBudget(SUMMARY_BYTES_BUDGET, summaryStores.length);
+    for (const [storeIndex, { storeDir, dbPath }] of summaryStores.entries()) {
+      const storeByteBudget = summaryShares[storeIndex] ?? 0;
       // Cap every column in SQL and iterate under a byte budget: the
       // summary database is another program's file, and one row must not
       // be able to allocate unbounded title/workspace strings.
@@ -2608,7 +2614,7 @@ export const make = Effect.gen(function* () {
           try {
             database.exec("PRAGMA busy_timeout = 100");
             const rows: Array<unknown> = [];
-            let bytesRemaining = summaryBytesRemaining;
+            let bytesUsed = 0;
             let overflow = false;
             const statement = database.prepare(
               "SELECT substr(conversation_id, 1, 64) AS conversation_id, " +
@@ -2627,18 +2633,20 @@ export const make = Effect.gen(function* () {
                 overflow = true;
                 break;
               }
+              let rowBytes = 0;
               if (row !== null && typeof row === "object") {
                 for (const value of Object.values(row)) {
-                  if (typeof value === "string") bytesRemaining -= value.length * 2;
+                  if (typeof value === "string") rowBytes += value.length * 2;
                 }
               }
-              if (bytesRemaining < 0) {
+              if (bytesUsed + rowBytes > storeByteBudget) {
                 overflow = true;
                 break;
               }
+              bytesUsed += rowBytes;
               rows.push(row);
             }
-            return { rows, overflow, bytesRemaining };
+            return { rows, overflow };
           } finally {
             database.close();
           }
@@ -2651,42 +2659,13 @@ export const make = Effect.gen(function* () {
           return Effect.logWarning("Could not read Antigravity conversation summaries", {
             databasePath: dbPath,
             cause,
-          }).pipe(
-            Effect.as({
-              rows: [] as Array<unknown>,
-              overflow: false,
-              bytesRemaining: summaryBytesRemaining,
-            }),
-          );
+          }).pipe(Effect.as({ rows: [] as Array<unknown>, overflow: false }));
         }),
       );
-      summaryBytesRemaining = summaryRead.bytesRemaining;
       if (summaryRead.overflow) {
         truncated = true;
         summaryScanIncomplete = true;
       }
-      // A /rename in WAL mode lands in the -wal file until checkpoint, so
-      // the store's recency is the newer of the two mtimes. It stays a
-      // store-wide heuristic, not per-row proof of rename order.
-      const walStat = yield* statChecked(`${dbPath}-wal`);
-      if (walStat.failed) {
-        truncated = true;
-        summaryScanIncomplete = true;
-      }
-      const walMtimeMs =
-        !walStat.failed && Option.isSome(walStat.info) && walStat.info.value.type === "File"
-          ? Option.match(walStat.info.value.mtime, {
-              onNone: () => 0,
-              onSome: (mtime) => mtime.getTime(),
-            })
-          : 0;
-      const databaseMtimeMs = Math.max(
-        Option.match(dbStats.value.mtime, {
-          onNone: () => 0,
-          onSome: (mtime) => mtime.getTime(),
-        }),
-        walMtimeMs,
-      );
       const queue: Array<AntigravityEntry> = [];
       for (const rawRow of summaryRead.rows) {
         const decodedRow = decodeAntigravitySummaryRow(rawRow);
@@ -2740,7 +2719,7 @@ export const make = Effect.gen(function* () {
           // Rows arrive newest-first within one database, so its first
           // title for a conversation is that store's only candidate.
           if (!candidates.some((candidate) => candidate.storeDir === storeDir)) {
-            candidates.push({ title, storeDir, databaseMtimeMs });
+            candidates.push({ title, storeDir });
             summaryTitlesByConversationId.set(key, candidates);
           }
         }
@@ -2902,10 +2881,6 @@ export const make = Effect.gen(function* () {
             Number(path.basename(left.filePath) === "transcript_full.jsonl"),
       );
       const winner = ordered[0]!;
-      // A summary (/rename) title beats the CLI first-prompt title.
-      // Between stores the newest wins, scored by max(transcript,
-      // summary database) mtime: a /rename touches only the database.
-      // Tradeoff: database mtime is store-wide, not per-row.
       const summaryTitleCandidates =
         winner.sessionId === undefined
           ? []
@@ -3614,59 +3589,24 @@ export const make = Effect.gen(function* () {
           // Antigravity keeps several copies of one conversation. Try them in
           // preference order: a copy that is unreadable, empty, or holds no
           // user message must not hide a usable older copy.
+          const sessionKeyFor = (
+            provider: AgentSessionSource,
+            providerInstanceId: ProviderInstanceId,
+            providerSessionId: string,
+          ) =>
+            `${providerInstanceId}\0${
+              provider === "antigravity" ? providerSessionId.toLowerCase() : providerSessionId
+            }`;
           const attempts = [
             { filePath: transcript.filePath, mtimeMs: transcript.mtimeMs },
             ...(transcript.fallbackTranscripts ?? []),
           ];
           let skipped: AgentSessionRecentThread | undefined;
-          // A recorded fallback copy settles the conversation before
-          // any budget is spent re-reading a corrupt newer copy.
-          if (attempts.length > 1) {
-            for (const attempt of attempts) {
-              const completed = completedByFile.get(
-                `${candidate.providerInstanceId}\0${attempt.filePath}`,
-              );
-              if (completed === undefined) continue;
-              const stats = yield* statOption(attempt.filePath);
-              if (Option.isNone(stats) || stats.value.type !== "File") continue;
-              const identity = transcriptIdentity(attempt.filePath, stats.value);
-              const completedSource = completed.find(
-                (source) =>
-                  source.provider === candidate.source && sameTranscriptIdentity(source, identity),
-              );
-              const titleChanged =
-                candidate.source === "antigravity" &&
-                transcript.title !== undefined &&
-                transcript.titleMayBeStale !== true &&
-                completedSource?.title !== undefined &&
-                completedSource.title !== transcript.title &&
-                completedSource.seenTitle !== transcript.title;
-              if (completedSource !== undefined && !titleChanged) {
-                const sessionKey = `${completedSource.providerInstanceId}\0${
-                  completedSource.provider === "antigravity"
-                    ? completedSource.providerSessionId.toLowerCase()
-                    : completedSource.providerSessionId
-                }`;
-                if (importedSessions.has(sessionKey)) {
-                  return Option.none<AgentSessionRecentThread>();
-                }
-                importedSessions.add(sessionKey);
-                return Option.some<AgentSessionRecentThread>({
-                  _tag: "AlreadyImported",
-                  source: completedSource,
-                });
-              }
-            }
-          }
-          let chargedBytes = 0;
           for (const attempt of attempts) {
             const completed = completedByFile.get(
               `${candidate.providerInstanceId}\0${attempt.filePath}`,
             );
-            if (
-              completed === undefined &&
-              (transcriptsRemaining === 0 || bytesRemaining + chargedBytes === 0)
-            ) {
+            if (completed === undefined && (transcriptsRemaining === 0 || bytesRemaining === 0)) {
               return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
             }
             const stats = yield* statOption(attempt.filePath);
@@ -3690,11 +3630,11 @@ export const make = Effect.gen(function* () {
               completedSource.title !== transcript.title &&
               completedSource.seenTitle !== transcript.title;
             if (completedSource !== undefined && !titleChanged) {
-              const sessionKey = `${completedSource.providerInstanceId}\0${
-                completedSource.provider === "antigravity"
-                  ? completedSource.providerSessionId.toLowerCase()
-                  : completedSource.providerSessionId
-              }`;
+              const sessionKey = sessionKeyFor(
+                completedSource.provider,
+                completedSource.providerInstanceId,
+                completedSource.providerSessionId,
+              );
               if (importedSessions.has(sessionKey)) return Option.none<AgentSessionRecentThread>();
               importedSessions.add(sessionKey);
               return Option.some<AgentSessionRecentThread>({
@@ -3721,7 +3661,6 @@ export const make = Effect.gen(function* () {
               return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
             }
             bytesRemaining -= charge;
-            chargedBytes += identity.size;
             const snapshot = yield* readTranscript(
               attempt.filePath,
               identity,
@@ -3840,7 +3779,11 @@ export const make = Effect.gen(function* () {
               // refresh can tell a source rename from a manual rename in T3.
               ...(parsedThread.source === "antigravity" ? { title: parsedThread.title } : {}),
             };
-            const sessionKey = `${parsedThread.providerInstanceId}\0${parsedThread.providerSessionId}`;
+            const sessionKey = sessionKeyFor(
+              parsedThread.source,
+              parsedThread.providerInstanceId,
+              parsedThread.providerSessionId,
+            );
             if (importedSessions.has(sessionKey)) {
               return Option.some<AgentSessionRecentThread>({ _tag: "Duplicate", source });
             }
