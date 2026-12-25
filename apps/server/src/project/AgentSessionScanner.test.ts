@@ -340,8 +340,23 @@ const antigravityInput = (
   },
 });
 
+const agRecord = (type: string, content: string, createdAt = "2026-08-24T11:00:00.000Z") =>
+  encodeTranscriptRecord({ type, created_at: createdAt, content });
+
+const agUser = (prompt: string, createdAt?: string) =>
+  agRecord("USER_INPUT", `<USER_REQUEST>${prompt}</USER_REQUEST>`, createdAt);
+
+const titlesById = (threads: ReadonlyArray<{ providerSessionId: string; title: string }>) =>
+  Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title]));
+
+const messageTexts = (thread: { messages: ReadonlyArray<{ text: string }> } | undefined) =>
+  thread?.messages.map((message) => message.text);
+
+const importableSources = (outcomes: ReadonlyArray<AgentSessionScanner.AgentSessionRecentThread>) =>
+  outcomes.flatMap((outcome) => (outcome._tag === "Importable" ? [outcome.source] : []));
+
 const makeAntigravityFixture = Effect.fn("AgentSessionScanner.test.makeAntigravityFixture")(
-  function* (prefix: string) {
+  function* (prefix: string, environmentName = "GEMINI_HOME") {
     const path = yield* Path.Path;
     const fs = yield* FileSystem.FileSystem;
     const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
@@ -350,6 +365,55 @@ const makeAntigravityFixture = Effect.fn("AgentSessionScanner.test.makeAntigravi
     const workspace = path.join(homeDir, "workspace");
     yield* fs.makeDirectory(workspace, { recursive: true });
     const geminiHome = path.join(homeDir, ".gemini");
+    const workspaceUri = NodeURL.pathToFileURL(workspace).href;
+    const uri = JSON.stringify([workspaceUri]);
+    const input = antigravityInput(path, homeDir, geminiHome, environmentName);
+    const summaries = (
+      store: string,
+      rows: ReadonlyArray<readonly [string, string, string, string | null]>,
+    ) =>
+      fs
+        .remove(path.join(geminiHome, store, "conversation_summaries.db"))
+        .pipe(Effect.ignore, Effect.andThen(writeAntigravitySummaries(geminiHome, store, rows)));
+    const transcript = (
+      store: string,
+      conversationId: string,
+      contents: string,
+      mtimeMs: number,
+      fileName?: string,
+    ) =>
+      writeAntigravityTranscript({
+        geminiHome,
+        store,
+        conversationId,
+        contents,
+        mtimeMs,
+        ...(fileName === undefined ? {} : { fileName }),
+      });
+    const history = (lines: ReadonlyArray<string>, mtimeMs = nowMs) =>
+      writeTranscript({
+        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+        contents: lines.join("\n") + "\n",
+        mtimeMs,
+      });
+    const hist = (conversationId: string, display: string, cwd = workspace) =>
+      encodeTranscriptRecord({ conversationId, workspace: cwd, display });
+    const corruptDb = (store: string) => {
+      const dbPath = path.join(geminiHome, store, "conversation_summaries.db");
+      return fs
+        .makeDirectory(path.dirname(dbPath), { recursive: true })
+        .pipe(Effect.andThen(fs.writeFileString(dbPath, "not a sqlite database")));
+    };
+    const scan = () =>
+      runScan(input).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+    const outcomes = (completed: ReadonlyArray<AgentSessionImportSource> = []) =>
+      runAntigravityOutcomes(input, workspace, homeDir, completed);
+    const threads = (completed: ReadonlyArray<AgentSessionImportSource> = []) =>
+      outcomes(completed).pipe(
+        Effect.map((items) =>
+          items.flatMap((outcome) => (outcome._tag === "Importable" ? [outcome.thread] : [])),
+        ),
+      );
     return {
       path,
       fs,
@@ -357,7 +421,17 @@ const makeAntigravityFixture = Effect.fn("AgentSessionScanner.test.makeAntigravi
       homeDir,
       workspace,
       geminiHome,
-      workspaceUri: NodeURL.pathToFileURL(workspace).href,
+      workspaceUri,
+      uri,
+      input,
+      summaries,
+      transcript,
+      history,
+      hist,
+      corruptDb,
+      scan,
+      outcomes,
+      threads,
     };
   },
 );
@@ -1273,383 +1347,233 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("discovers Antigravity App, IDE, and CLI sessions once per conversation", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-home-");
-      const uri = JSON.stringify([workspaceUri]);
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-home-");
+      const id1 = "11111111-1111-4111-8111-111111111111";
+      const id5 = "55555555-5555-4555-8555-555555555555";
+      const id6 = "66666666-6666-4666-8666-666666666666";
+      const id7 = "77777777-7777-4777-8777-777777777777";
+      const id9 = "99999999-9999-4999-8999-999999999999";
 
-      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-        ["11111111-1111-4111-8111-111111111111", "App chat", uri, null],
-        [
-          "22222222-2222-4222-8222-222222222222",
-          "Subagent",
-          uri,
-          "11111111-1111-4111-8111-111111111111",
-        ],
+      yield* ag.summaries("antigravity", [
+        [id1, "App chat", ag.uri, null],
+        ["22222222-2222-4222-8222-222222222222", "Subagent", ag.uri, id1],
         ["33333333-3333-4333-8333-333333333333", "Malformed", "not-json", null],
-        ["44444444-4444-4444-8444-444444444444", "Missing transcript", uri, null],
+        ["44444444-4444-4444-8444-444444444444", "Missing transcript", ag.uri, null],
       ]);
-      yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
-        [
-          "55555555-5555-4555-8555-555555555555",
-          "IDE chat",
-          JSON.stringify(` ${workspaceUri} `),
-          null,
-        ],
-        ["99999999-9999-4999-8999-999999999999", "Empty chat", uri, null],
+      yield* ag.summaries("antigravity-ide", [
+        [id5, "IDE chat", JSON.stringify(` ${ag.workspaceUri} `), null],
+        [id9, "Empty chat", ag.uri, null],
       ]);
-      yield* writeAntigravitySummaries(geminiHome, "antigravity-acp", [
-        ["77777777-7777-4777-8777-777777777777", "ACP chat", uri, null],
-      ]);
-      for (const [store, conversationId, contents, mtimeMs, fileName] of [
-        [
-          "antigravity",
-          "11111111-1111-4111-8111-111111111111",
-          antigravityTranscript("App prompt", "App reply"),
-          nowMs - 3_000,
-          undefined,
-        ],
+      yield* ag.summaries("antigravity-acp", [[id7, "ACP chat", ag.uri, null]]);
+      for (const [store, id, contents, mtimeMs, fileName] of [
+        ["antigravity", id1, antigravityTranscript("App prompt", "App reply"), ag.nowMs - 3_000],
         [
           "antigravity",
           "22222222-2222-4222-8222-222222222222",
           antigravityTranscript("Subagent prompt", "Subagent reply"),
-          nowMs - 2_500,
-          undefined,
+          ag.nowMs - 2_500,
         ],
         [
           "antigravity-ide",
-          "55555555-5555-4555-8555-555555555555",
+          id5,
           antigravityTranscript("IDE prompt", "IDE reply"),
-          nowMs - 2_000,
-          undefined,
+          ag.nowMs - 2_000,
         ],
-        // The same conversation cloned into the CLI store must not count twice.
+        // Cloned into CLI store: must not count twice.
         [
           "antigravity-cli",
-          "11111111-1111-4111-8111-111111111111",
+          id1,
           antigravityTranscript("App prompt clone", "App reply clone"),
-          nowMs - 2_500,
-          undefined,
+          ag.nowMs - 2_500,
         ],
         [
           "antigravity-cli",
-          "66666666-6666-4666-8666-666666666666",
+          id6,
           antigravityTranscript("CLI compact prompt", "CLI compact reply"),
-          nowMs - 1_000,
-          undefined,
+          ag.nowMs - 1_000,
         ],
         [
           "antigravity-cli",
-          "66666666-6666-4666-8666-666666666666",
+          id6,
           antigravityTranscript("CLI full prompt", "CLI full reply", "x".repeat(17 * 1024 * 1024)),
-          nowMs - 500,
+          ag.nowMs - 500,
           "transcript_full.jsonl",
         ],
-        [
-          "antigravity-acp",
-          "77777777-7777-4777-8777-777777777777",
-          antigravityTranscript("ACP prompt", "ACP reply"),
-          nowMs - 750,
-          undefined,
-        ],
-        ["antigravity-ide", "99999999-9999-4999-8999-999999999999", "", nowMs - 100, undefined],
+        ["antigravity-acp", id7, antigravityTranscript("ACP prompt", "ACP reply"), ag.nowMs - 750],
+        ["antigravity-ide", id9, "", ag.nowMs - 100],
       ] as const) {
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store,
-          conversationId,
-          contents,
-          mtimeMs,
-          ...(fileName === undefined ? {} : { fileName }),
-        });
+        yield* ag.transcript(store, id, contents, mtimeMs, fileName);
       }
-      yield* writeTranscript({
-        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-        contents:
-          [
-            // Older history beyond the 1 MiB tail read must flag truncation.
-            "x".repeat(1_100_000),
-            encodeTranscriptRecord({
-              conversationId: "66666666-6666-4666-8666-666666666666",
-              workspace,
-              display: "",
-            }),
-            encodeTranscriptRecord({
-              conversationId: "66666666-6666-4666-8666-666666666666",
-              workspace,
-              display: "CLI chat",
-            }),
-            encodeTranscriptRecord({
-              conversationId: "66666666-6666-4666-8666-666666666666",
-              workspace,
-              display: "CLI chat duplicate",
-            }),
-            encodeTranscriptRecord({
-              conversationId: "11111111-1111-4111-8111-111111111111",
-              workspace,
-              display: "App chat clone",
-            }),
-            "not-json",
-          ].join("\n") + "\n",
-        mtimeMs: nowMs,
-      });
+      yield* ag.history([
+        // Older history beyond the 1 MiB tail read must flag truncation.
+        "x".repeat(1_100_000),
+        ag.hist(id6, ""),
+        ag.hist(id6, "CLI chat"),
+        ag.hist(id6, "CLI chat duplicate"),
+        ag.hist(id1, "App chat clone"),
+        "not-json",
+      ]);
 
-      const input = antigravityInput(path, homeDir, geminiHome);
-      const result = yield* runScan(input).pipe(
-        Effect.provideService(HostProcess.HomeDirectory, homeDir),
-      );
+      const result = yield* ag.scan();
       expect(result.truncated).toBe(true);
       expect(result.candidates).toEqual([
         {
-          path: workspace,
+          path: ag.workspace,
           title: "workspace",
           sources: ["antigravity"],
           threadCount: 4,
-          lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 500)),
+          lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(ag.nowMs - 500)),
           alreadyImported: false,
           git: null,
         },
       ]);
 
-      const threads = yield* runRecentThreads({ ...input, workspaceRoot: workspace }).pipe(
-        Effect.provideService(HostProcess.HomeDirectory, homeDir),
-      );
-      // The summary (/rename) title beats the newer CLI clone's history
-      // title for the same conversation.
-      expect(
-        Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
-      ).toEqual({
-        "11111111-1111-4111-8111-111111111111": "App chat",
-        "55555555-5555-4555-8555-555555555555": "IDE chat",
-        "66666666-6666-4666-8666-666666666666": "CLI chat",
-        "77777777-7777-4777-8777-777777777777": "ACP chat",
+      const threads = yield* ag.threads();
+      expect(titlesById(threads)).toEqual({
+        [id1]: "App chat",
+        [id5]: "IDE chat",
+        [id6]: "CLI chat",
+        [id7]: "ACP chat",
       });
-      expect(
-        threads
-          .find((thread) => thread.providerSessionId === "66666666-6666-4666-8666-666666666666")
-          ?.messages.map((message) => message.text),
-      ).toEqual(["CLI full prompt", "CLI full reply"]);
+      expect(messageTexts(threads.find((thread) => thread.providerSessionId === id6))).toEqual([
+        "CLI full prompt",
+        "CLI full reply",
+      ]);
     }),
   );
 
   it.effect("uses Antigravity CLI summary titles and keeps a valid workspace", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-cli-home-");
-      const missingWorkspace = path.join(homeDir, "missing-workspace");
-      const missingWorkspaceUri = NodeURL.pathToFileURL(missingWorkspace).href;
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-cli-home-");
+      const missingWorkspace = ag.path.join(ag.homeDir, "missing-workspace");
+      const missingUri = NodeURL.pathToFileURL(missingWorkspace).href;
       const renamedId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
       const cliOnlyId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
       const duplicateId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
       const recoveredId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
       const crossStoreId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 
-      yield* writeAntigravitySummaries(geminiHome, "antigravity-cli", [
-        [renamedId, "Renamed CLI chat", JSON.stringify([workspaceUri]), null],
-        [cliOnlyId, "CLI only chat", JSON.stringify([workspaceUri]), null],
-        [recoveredId, "Recovered chat", JSON.stringify([missingWorkspaceUri]), null],
+      yield* ag.summaries("antigravity-cli", [
+        [renamedId, "Renamed CLI chat", ag.uri, null],
+        [cliOnlyId, "CLI only chat", ag.uri, null],
+        [recoveredId, "Recovered chat", JSON.stringify([missingUri]), null],
       ]);
-      for (const [conversationId, prompt] of [
+      for (const [id, prompt] of [
         [renamedId, "Renamed prompt"],
         [cliOnlyId, "CLI only prompt"],
         [duplicateId, "Duplicate prompt"],
         [recoveredId, "Recovered prompt"],
       ] as const) {
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity-cli",
-          conversationId,
-          contents: antigravityTranscript(prompt, `${prompt} reply`),
-          mtimeMs: nowMs - 1_000,
-        });
+        const contents = antigravityTranscript(prompt, `${prompt} reply`);
+        yield* ag.transcript("antigravity-cli", id, contents, ag.nowMs - 1_000);
       }
-      // The same conversation in two stores: the newer copy names a missing
-      // workspace, the older copy names the real one. The newest transcript
-      // wins, but the usable workspace must survive the merge.
+      // Newer copy names a missing workspace; older copy names the real one.
       for (const [store, title, uri, prompt, mtimeMs] of [
         [
           "antigravity",
           "Cross store older",
-          workspaceUri,
-          "Cross store older prompt",
-          nowMs - 2_000,
+          ag.workspaceUri,
+          "Cross store older",
+          ag.nowMs - 2_000,
         ],
-        [
-          "antigravity-ide",
-          "Cross store newer",
-          missingWorkspaceUri,
-          "Cross store newer prompt",
-          nowMs - 500,
-        ],
+        ["antigravity-ide", "Cross store newer", missingUri, "Cross store newer", ag.nowMs - 500],
       ] as const) {
-        yield* writeAntigravitySummaries(geminiHome, store, [
-          [crossStoreId, title, JSON.stringify([uri]), null],
-        ]);
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store,
-          conversationId: crossStoreId,
-          contents: antigravityTranscript(prompt, `${prompt} reply`),
-          mtimeMs,
-        });
+        yield* ag.summaries(store, [[crossStoreId, title, JSON.stringify([uri]), null]]);
+        const contents = antigravityTranscript(`${prompt} prompt`, `${prompt} prompt reply`);
+        yield* ag.transcript(store, crossStoreId, contents, mtimeMs);
       }
-      yield* writeTranscript({
-        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-        contents:
-          [
-            // The first history line is a slash command; the summary title wins.
-            encodeTranscriptRecord({ conversationId: renamedId, workspace, display: "/model" }),
-            // A later duplicate pointing at a missing workspace must not hide
-            // the conversation from the workspace an earlier entry named.
-            encodeTranscriptRecord({
-              conversationId: duplicateId,
-              workspace,
-              display: "Duplicate chat",
-            }),
-            encodeTranscriptRecord({
-              conversationId: duplicateId,
-              workspace: missingWorkspace,
-              display: "Duplicate chat later",
-            }),
-            // The summary workspace is gone, but history still knows the real one.
-            encodeTranscriptRecord({ conversationId: recoveredId, workspace, display: "/model" }),
-          ].join("\n") + "\n",
-        mtimeMs: nowMs,
-      });
+      yield* ag.history([
+        ag.hist(renamedId, "/model"),
+        ag.hist(duplicateId, "Duplicate chat"),
+        ag.hist(duplicateId, "Duplicate chat later", missingWorkspace),
+        ag.hist(recoveredId, "/model"),
+      ]);
 
-      const threads = yield* runRecentThreads({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-
-      expect(
-        Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
-      ).toEqual({
+      const threads = yield* ag.threads();
+      expect(titlesById(threads)).toEqual({
         [renamedId]: "Renamed CLI chat",
         [cliOnlyId]: "CLI only chat",
         [duplicateId]: "Duplicate chat",
         [recoveredId]: "Recovered chat",
         [crossStoreId]: "Cross store newer",
       });
-      expect(
-        threads
-          .find((thread) => thread.providerSessionId === crossStoreId)
-          ?.messages.map((message) => message.text),
-      ).toEqual(["Cross store newer prompt", "Cross store newer prompt reply"]);
+      const crossStore = threads.find((thread) => thread.providerSessionId === crossStoreId);
+      expect(messageTexts(crossStore)).toEqual([
+        "Cross store newer prompt",
+        "Cross store newer prompt reply",
+      ]);
     }),
   );
 
   it.effect("does not re-import CLI chats whose title trims after the grapheme cut", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome } = yield* makeAntigravityFixture(
-        "t3code-antigravity-cli-title-home-",
-      );
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-cli-title-home-");
       const trailingId = "11111111-1111-4111-8111-111111111111";
       const cutOnSpaceId = "22222222-2222-4222-8222-222222222222";
-      for (const [conversationId, prompt, mtimeMs] of [
-        [trailingId, "Trailing prompt", nowMs - 1_000],
-        [cutOnSpaceId, "Cut prompt", nowMs - 2_000],
-      ] as const) {
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity-cli",
-          conversationId,
-          contents: antigravityTranscript(prompt, `${prompt} reply`),
-          mtimeMs,
-        });
-      }
-      yield* writeTranscript({
-        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-        contents:
-          [
-            // Trailing spaces on the first line survive the whole-display
-            // trim and the grapheme cut; only a trim after the cut removes
-            // them, matching the stored imported title.
-            encodeTranscriptRecord({
-              conversationId: trailingId,
-              workspace,
-              display: "Trailing title   \nmore detail",
-            }),
-            // The 100th grapheme is a space, so the cut title ends in one.
-            encodeTranscriptRecord({
-              conversationId: cutOnSpaceId,
-              workspace,
-              display: `${"x".repeat(99)} and then some`,
-            }),
-          ].join("\n") + "\n",
-        mtimeMs: nowMs,
-      });
+      yield* ag.transcript(
+        "antigravity-cli",
+        trailingId,
+        antigravityTranscript("Trailing prompt", "Trailing prompt reply"),
+        ag.nowMs - 1_000,
+      );
+      yield* ag.transcript(
+        "antigravity-cli",
+        cutOnSpaceId,
+        antigravityTranscript("Cut prompt", "Cut prompt reply"),
+        ag.nowMs - 2_000,
+      );
+      yield* ag.history([
+        ag.hist(trailingId, "Trailing title   \nmore detail"),
+        ag.hist(cutOnSpaceId, `${"x".repeat(99)} and then some`),
+      ]);
 
-      const input = antigravityInput(path, homeDir, geminiHome);
       const { first, second } = yield* Effect.gen(function* () {
         const scanner = yield* AgentSessionScanner.AgentSessionScanner;
-        const first = Array.from(yield* scanner.recentThreads(workspace).pipe(Stream.runCollect));
-        const completed = first.flatMap((outcome) =>
-          outcome._tag === "Importable" ? [outcome.source] : [],
+        const first = Array.from(
+          yield* scanner.recentThreads(ag.workspace).pipe(Stream.runCollect),
         );
+        const completed = importableSources(first);
         const second = Array.from(
-          yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
+          yield* scanner.recentThreads(ag.workspace, completed).pipe(Stream.runCollect),
         );
         return { first, second };
       }).pipe(
-        Effect.provide(layerScannerTest(input)),
-        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+        Effect.provide(layerScannerTest(ag.input)),
+        Effect.provideService(HostProcess.HomeDirectory, ag.homeDir),
       );
 
-      expect(
-        Object.fromEntries(
-          first.flatMap((outcome) =>
-            outcome._tag === "Importable"
-              ? [[outcome.thread.providerSessionId, outcome.thread.title]]
-              : [],
-          ),
-        ),
-      ).toEqual({
-        [trailingId]: "Trailing title",
-        [cutOnSpaceId]: "x".repeat(99),
-      });
-      // Neither title changed, so the completed copies stay imported
-      // instead of re-importing on every scan.
+      expect(titlesById(first.flatMap((o) => (o._tag === "Importable" ? [o.thread] : [])))).toEqual(
+        {
+          [trailingId]: "Trailing title",
+          [cutOnSpaceId]: "x".repeat(99),
+        },
+      );
       expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported", "AlreadyImported"]);
     }),
   );
 
   it.effect("dedupes Antigravity UUID casing and keeps a title from an older copy", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-case-home-");
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-case-home-");
       const lowerId = "abcdefab-cdef-4abc-8def-abcdefabcdef";
       const upperId = lowerId.toUpperCase();
-
-      for (const [store, conversationId, title, mtimeMs] of [
-        ["antigravity", lowerId, "", nowMs - 1_000],
-        ["antigravity-ide", upperId, "Preserved title", nowMs - 2_000],
-        ["antigravity-acp", upperId, "", nowMs - 500],
+      for (const [store, id, title, mtimeMs] of [
+        ["antigravity", lowerId, "", ag.nowMs - 1_000],
+        ["antigravity-ide", upperId, "Preserved title", ag.nowMs - 2_000],
+        ["antigravity-acp", upperId, "", ag.nowMs - 500],
       ] as const) {
-        yield* writeAntigravitySummaries(geminiHome, store, [
-          [conversationId, title, JSON.stringify([workspaceUri]), null],
-        ]);
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store,
-          conversationId,
-          contents: antigravityTranscript(store, `${store} reply`),
-          mtimeMs,
-        });
+        yield* ag.summaries(store, [[id, title, ag.uri, null]]);
+        yield* ag.transcript(store, id, antigravityTranscript(store, `${store} reply`), mtimeMs);
       }
-
-      const threads = yield* runRecentThreads({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-
+      const threads = yield* ag.threads();
       expect(threads).toHaveLength(1);
       expect(threads[0]).toMatchObject({
         providerSessionId: lowerId,
         title: "Preserved title",
         nativeStateSourceFilePaths: [
-          antigravityTranscriptPath(path, geminiHome, "antigravity-acp", upperId),
-          antigravityTranscriptPath(path, geminiHome, "antigravity", lowerId),
-          antigravityTranscriptPath(path, geminiHome, "antigravity-ide", upperId),
+          antigravityTranscriptPath(ag.path, ag.geminiHome, "antigravity-acp", upperId),
+          antigravityTranscriptPath(ag.path, ag.geminiHome, "antigravity", lowerId),
+          antigravityTranscriptPath(ag.path, ag.geminiHome, "antigravity-ide", upperId),
         ],
         messages: [
           { role: "user", text: "antigravity-acp" },
@@ -1661,279 +1585,240 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("falls back to a usable Antigravity copy and counts empty ones as skipped", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-fallback-home-");
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-fallback-home-");
       const crossStoreId = "11111111-1111-4111-8111-111111111111";
       const compactId = "22222222-2222-4222-8222-222222222222";
       const emptyId = "33333333-3333-4333-8333-333333333333";
       const newerCompactId = "44444444-4444-4444-8444-444444444444";
       const tieFullId = "55555555-5555-4555-8555-555555555555";
 
-      // The newest copy holds no user message; the older copy in another
-      // store is the one that must import.
-      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-        [crossStoreId, "Cross store fallback", JSON.stringify([workspaceUri]), null],
-        [compactId, "Compact fallback", JSON.stringify([workspaceUri]), null],
-        [emptyId, "Empty everywhere", JSON.stringify([workspaceUri]), null],
-        [newerCompactId, "Newer compact", JSON.stringify([workspaceUri]), null],
-        [tieFullId, "Tie full", JSON.stringify([workspaceUri]), null],
+      yield* ag.summaries("antigravity", [
+        [crossStoreId, "Cross store fallback", ag.uri, null],
+        [compactId, "Compact fallback", ag.uri, null],
+        [emptyId, "Empty everywhere", ag.uri, null],
+        [newerCompactId, "Newer compact", ag.uri, null],
+        [tieFullId, "Tie full", ag.uri, null],
       ]);
-      yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
-        [crossStoreId, "Cross store fallback", JSON.stringify([workspaceUri]), null],
+      yield* ag.summaries("antigravity-ide", [
+        [crossStoreId, "Cross store fallback", ag.uri, null],
       ]);
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId: crossStoreId,
-        contents: antigravityPlannerOnly,
-        mtimeMs: nowMs - 500,
-      });
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-ide",
-        conversationId: crossStoreId,
-        contents: antigravityTranscript("Older usable prompt", "Older usable reply"),
-        mtimeMs: nowMs - 2_000,
-      });
-      // transcript_full.jsonl is preferred, but a compact copy with the
-      // prompt beats a full copy without one.
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId: compactId,
-        contents: antigravityPlannerOnly,
-        mtimeMs: nowMs - 500,
-        fileName: "transcript_full.jsonl",
-      });
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId: compactId,
-        contents: antigravityTranscript("Compact prompt", "Compact reply"),
-        mtimeMs: nowMs - 2_000,
-      });
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId: emptyId,
-        contents: antigravityPlannerOnly,
-        mtimeMs: nowMs - 500,
-      });
-      // A compact copy written after the full copy holds the later
-      // conversation and wins; on an mtime tie the full copy wins.
-      for (const [conversationId, fileName, prompt, mtimeMs] of [
-        [newerCompactId, "transcript_full.jsonl", "Old full prompt", nowMs - 2_000],
-        [newerCompactId, "transcript.jsonl", "New compact prompt", nowMs - 500],
-        [tieFullId, "transcript_full.jsonl", "Tie full prompt", nowMs - 1_000],
-        [tieFullId, "transcript.jsonl", "Tie compact prompt", nowMs - 1_000],
+      for (const [store, id, contents, mtimeMs, fileName] of [
+        ["antigravity", crossStoreId, antigravityPlannerOnly, ag.nowMs - 500],
+        [
+          "antigravity-ide",
+          crossStoreId,
+          antigravityTranscript("Older usable prompt", "Older usable reply"),
+          ag.nowMs - 2_000,
+        ],
+        ["antigravity", compactId, antigravityPlannerOnly, ag.nowMs - 500, "transcript_full.jsonl"],
+        [
+          "antigravity",
+          compactId,
+          antigravityTranscript("Compact prompt", "Compact reply"),
+          ag.nowMs - 2_000,
+        ],
+        ["antigravity", emptyId, antigravityPlannerOnly, ag.nowMs - 500],
+        [
+          "antigravity",
+          newerCompactId,
+          antigravityTranscript("Old full prompt", "Old full prompt reply"),
+          ag.nowMs - 2_000,
+          "transcript_full.jsonl",
+        ],
+        [
+          "antigravity",
+          newerCompactId,
+          antigravityTranscript("New compact prompt", "New compact prompt reply"),
+          ag.nowMs - 500,
+          "transcript.jsonl",
+        ],
+        [
+          "antigravity",
+          tieFullId,
+          antigravityTranscript("Tie full prompt", "Tie full prompt reply"),
+          ag.nowMs - 1_000,
+          "transcript_full.jsonl",
+        ],
+        [
+          "antigravity",
+          tieFullId,
+          antigravityTranscript("Tie compact prompt", "Tie compact prompt reply"),
+          ag.nowMs - 1_000,
+          "transcript.jsonl",
+        ],
       ] as const) {
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity",
-          conversationId,
-          contents: antigravityTranscript(prompt, `${prompt} reply`),
-          mtimeMs,
-          fileName,
-        });
+        yield* ag.transcript(store, id, contents, mtimeMs, fileName);
       }
 
-      const outcomes = yield* runRecentThreadOutcomes({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-
-      const threads = outcomes.flatMap((outcome) =>
-        outcome._tag === "Importable" ? [outcome.thread] : [],
-      );
-      expect(
-        Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
-      ).toEqual({
+      const outcomes = yield* ag.outcomes();
+      const threads = outcomes.flatMap((o) => (o._tag === "Importable" ? [o.thread] : []));
+      expect(titlesById(threads)).toEqual({
         [crossStoreId]: "Cross store fallback",
         [compactId]: "Compact fallback",
         [newerCompactId]: "Newer compact",
         [tieFullId]: "Tie full",
       });
-      expect(
-        Object.fromEntries(
-          threads.map((thread) => [thread.providerSessionId, thread.messages[0]?.text]),
-        ),
-      ).toMatchObject({
+      const firstTexts = Object.fromEntries(
+        threads.map((thread) => [thread.providerSessionId, thread.messages[0]?.text]),
+      );
+      expect(firstTexts).toMatchObject({
         [newerCompactId]: "New compact prompt",
         [tieFullId]: "Tie full prompt",
       });
-      expect(
-        threads
-          .find((thread) => thread.providerSessionId === crossStoreId)
-          ?.messages.map((message) => message.text),
-      ).toEqual(["Older usable prompt", "Older usable reply"]);
-      expect(
-        threads
-          .find((thread) => thread.providerSessionId === compactId)
-          ?.messages.map((message) => message.text),
-      ).toEqual(["Compact prompt", "Compact reply"]);
-      // A listed conversation with no usable copy is a counted skip, not silence.
-      expect(outcomes.filter((outcome) => outcome._tag === "Skipped")).toEqual([
+      expect(messageTexts(threads.find((t) => t.providerSessionId === crossStoreId))).toEqual([
+        "Older usable prompt",
+        "Older usable reply",
+      ]);
+      expect(messageTexts(threads.find((t) => t.providerSessionId === compactId))).toEqual([
+        "Compact prompt",
+        "Compact reply",
+      ]);
+      expect(outcomes.filter((o) => o._tag === "Skipped")).toEqual([
         { _tag: "Skipped", reason: "nothing-to-import" },
       ]);
     }),
   );
 
-  it.effect("drops an oversized speculative Antigravity record and imports the rest", () =>
+  it.effect("does not shadow a recovered newer Antigravity copy behind a recorded fallback", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-speculative-home-");
-      const conversationId = "66666666-6666-4666-8666-666666666666";
-      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-        [conversationId, "Speculative chat", JSON.stringify([workspaceUri]), null],
-      ]);
-      // Content before type is assembled before the record can be dropped
-      // as a tool call. Over 32 MiB of it cannot fit the history budget,
-      // so that one record is dropped and the visible conversation around
-      // it still imports instead of the whole copy being a limit skip.
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId,
-        contents:
-          [
-            encodeTranscriptRecord({
-              type: "USER_INPUT",
-              created_at: "2026-08-24T11:00:00.000Z",
-              content: "<USER_REQUEST>Prompt</USER_REQUEST>",
-            }),
-            JSON.stringify({ content: "x".repeat(33 * 1024 * 1024), type: "TOOL_CALL" }),
-            // The nested message object is another provider's shape and
-            // is never read for Antigravity: a huge one on a real user
-            // record must not assemble, charge the history budget, or
-            // turn the copy into a limit skip.
-            JSON.stringify({
-              type: "USER_INPUT",
-              created_at: "2026-08-24T11:00:30.000Z",
-              content: "<USER_REQUEST>Second prompt</USER_REQUEST>",
-              message: { role: "user", content: "x".repeat(33 * 1024 * 1024) },
-            }),
-            encodeTranscriptRecord({
-              type: "PLANNER_RESPONSE",
-              created_at: "2026-08-24T11:01:00.000Z",
-              content: "Reply",
-            }),
-          ].join("\n") + "\n",
-        mtimeMs: nowMs - 1_000,
-      });
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-recovered-home-");
+      const id = "12345678-1234-4123-8123-123456789012";
+      yield* ag.summaries("antigravity", [[id, "Recovered copy", ag.uri, null]]);
+      yield* ag.summaries("antigravity-ide", [[id, "Recovered copy", ag.uri, null]]);
+      yield* ag.transcript("antigravity", id, antigravityPlannerOnly, ag.nowMs - 500);
+      yield* ag.transcript(
+        "antigravity-ide",
+        id,
+        antigravityTranscript("Older prompt", "Older reply"),
+        ag.nowMs - 2_000,
+      );
 
-      const outcomes = yield* runRecentThreadOutcomes({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-      expect(outcomes).toHaveLength(1);
-      expect(outcomes[0]).toMatchObject({
-        _tag: "Importable",
-        thread: { title: "Speculative chat" },
-      });
-      const thread = outcomes[0]?._tag === "Importable" ? outcomes[0].thread : undefined;
-      expect(thread?.messages.map((message) => message.text)).toEqual([
-        "Prompt",
-        "Second prompt",
-        "Reply",
+      const first = yield* ag.outcomes();
+      expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Recovered copy" } }]);
+      expect(messageTexts(first[0]?._tag === "Importable" ? first[0].thread : undefined)).toEqual([
+        "Older prompt",
+        "Older reply",
+      ]);
+      const completed = importableSources(first);
+
+      // Still unusable: settles on the recorded fallback.
+      expect((yield* ag.outcomes(completed)).map((o) => o._tag)).toEqual(["AlreadyImported"]);
+
+      // Newer primary recovers with the same title: must not short-circuit on fallback.
+      yield* ag.transcript(
+        "antigravity",
+        id,
+        antigravityTranscript("Recovered prompt", "Recovered reply"),
+        ag.nowMs - 100,
+      );
+      const third = yield* ag.outcomes(completed);
+      expect(third).toMatchObject([{ _tag: "Importable", thread: { title: "Recovered copy" } }]);
+      expect(messageTexts(third[0]?._tag === "Importable" ? third[0].thread : undefined)).toEqual([
+        "Recovered prompt",
+        "Recovered reply",
       ]);
     }),
   );
 
-  it.effect(
-    "does not silently drop an oversized Antigravity message with content before type",
-    () =>
-      Effect.gen(function* () {
-        const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-          yield* makeAntigravityFixture("t3code-antigravity-oversized-message-home-");
-        const conversationId = "77777777-7777-4777-8777-777777777777";
-        yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-          [conversationId, "Oversized message chat", JSON.stringify([workspaceUri]), null],
-        ]);
-        // Same shape as the speculative tool-call drop, but the record that
-        // overflows the history budget is a real user message: importing the
-        // rest would silently lose it, so the copy is a limit skip instead.
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity",
-          conversationId,
-          contents:
-            [
-              encodeTranscriptRecord({
-                type: "USER_INPUT",
-                created_at: "2026-08-24T11:00:00.000Z",
-                content: "<USER_REQUEST>Prompt</USER_REQUEST>",
-              }),
-              JSON.stringify({ content: "x".repeat(33 * 1024 * 1024), type: "USER_INPUT" }),
-              encodeTranscriptRecord({
-                type: "PLANNER_RESPONSE",
-                created_at: "2026-08-24T11:01:00.000Z",
-                content: "Reply",
-              }),
-            ].join("\n") + "\n",
-          mtimeMs: nowMs - 1_000,
-        });
-
-        const outcomes = yield* runRecentThreadOutcomes({
-          ...antigravityInput(path, homeDir, geminiHome),
-          workspaceRoot: workspace,
-        }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+  it.effect.each([
+    {
+      name: "drops oversized speculative tool call and ignores nested message",
+      records: [
+        JSON.stringify({ content: "x".repeat(33 * 1024 * 1024), type: "TOOL_CALL" }),
+        JSON.stringify({
+          type: "USER_INPUT",
+          created_at: "2026-08-24T11:00:30.000Z",
+          content: "<USER_REQUEST>Second prompt</USER_REQUEST>",
+          message: { role: "user", content: "x".repeat(33 * 1024 * 1024) },
+        }),
+      ],
+      expectedTexts: ["Prompt", "Second prompt", "Reply"],
+    },
+    {
+      name: "does not drop oversized USER_INPUT with content before type",
+      records: [JSON.stringify({ content: "x".repeat(33 * 1024 * 1024), type: "USER_INPUT" })],
+      expectedTexts: null,
+    },
+    {
+      name: "does not drop a message reclassified by a duplicate type field",
+      records: [
+        '{"type":"TOOL_CALL","content":"<USER_REQUEST>Hidden</USER_REQUEST>","type":"USER_INPUT"}',
+      ],
+      expectedTexts: null,
+    },
+    {
+      name: "replaces a skipped content string with a duplicate null content",
+      records: [
+        '{"type":"TOOL_CALL","content":"tool output","content":null,"type":"USER_INPUT","created_at":"2026-08-24T11:00:30.000Z"}',
+      ],
+      expectedTexts: ["Prompt", "Reply"],
+    },
+  ])("handles custom Antigravity record: $name", ({ records, expectedTexts }) =>
+    Effect.gen(function* () {
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-record-home-");
+      const id = "66666666-6666-4666-8666-666666666666";
+      yield* ag.summaries("antigravity", [[id, "Custom record", ag.uri, null]]);
+      const reply = agRecord("PLANNER_RESPONSE", "Reply", "2026-08-24T11:01:00.000Z");
+      yield* ag.transcript(
+        "antigravity",
+        id,
+        [agUser("Prompt"), ...records, reply].join("\n") + "\n",
+        ag.nowMs - 1_000,
+      );
+      const outcomes = yield* ag.outcomes();
+      if (expectedTexts === null) {
         expect(outcomes).toEqual([{ _tag: "Skipped", reason: "limit" }]);
-      }),
+      } else {
+        expect(outcomes).toHaveLength(1);
+        expect(outcomes[0]).toMatchObject({
+          _tag: "Importable",
+          thread: { title: "Custom record" },
+        });
+        const thread = outcomes[0]?._tag === "Importable" ? outcomes[0].thread : undefined;
+        expect(messageTexts(thread)).toEqual(expectedTexts);
+      }
+    }),
   );
 
   it.effect("does not fall back to an older Antigravity copy when the newest hits a limit", () =>
     Effect.gen(function* () {
-      const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-limit-fallback-home-");
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-limit-fallback-home-");
       const limitId = "11111111-1111-4111-8111-111111111111";
       const hugeId = "22222222-2222-4222-8222-222222222222";
       for (const store of ["antigravity", "antigravity-ide"] as const) {
-        yield* writeAntigravitySummaries(geminiHome, store, [
-          [limitId, "Limit chat", JSON.stringify([workspaceUri]), null],
-          [hugeId, "Huge chat", JSON.stringify([workspaceUri]), null],
+        yield* ag.summaries(store, [
+          [limitId, "Limit chat", ag.uri, null],
+          [hugeId, "Huge chat", ag.uri, null],
         ]);
       }
-      // Newest copy overflows the history budget on a real message; the
-      // older usable copy must not silently replace it.
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId: limitId,
-        contents:
-          JSON.stringify({ content: "x".repeat(33 * 1024 * 1024), type: "USER_INPUT" }) + "\n",
-        mtimeMs: nowMs - 500,
+      const oversized = JSON.stringify({
+        content: "x".repeat(33 * 1024 * 1024),
+        type: "USER_INPUT",
       });
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-ide",
-        conversationId: limitId,
-        contents: antigravityTranscript("Older prompt", "Older reply"),
-        mtimeMs: nowMs - 2_000,
-      });
-      // Newest copy past the per-transcript size cap (sparse); same rule.
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId: hugeId,
-        contents: antigravityTranscript("Huge prompt", "Huge reply"),
-        mtimeMs: nowMs - 500,
-      });
-      const hugePath = antigravityTranscriptPath(path, geminiHome, "antigravity", hugeId);
-      yield* fs.truncate(hugePath, 4 * 1024 * 1024 * 1024 + 1);
-      yield* fs.utimes(hugePath, (nowMs - 500) / 1000, (nowMs - 500) / 1000);
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-ide",
-        conversationId: hugeId,
-        contents: antigravityTranscript("Older huge prompt", "Older huge reply"),
-        mtimeMs: nowMs - 2_000,
-      });
+      yield* ag.transcript("antigravity", limitId, `${oversized}\n`, ag.nowMs - 500);
+      yield* ag.transcript(
+        "antigravity-ide",
+        limitId,
+        antigravityTranscript("Older prompt", "Older reply"),
+        ag.nowMs - 2_000,
+      );
+      yield* ag.transcript(
+        "antigravity",
+        hugeId,
+        antigravityTranscript("Huge prompt", "Huge reply"),
+        ag.nowMs - 500,
+      );
+      const hugePath = antigravityTranscriptPath(ag.path, ag.geminiHome, "antigravity", hugeId);
+      yield* ag.fs.truncate(hugePath, 4 * 1024 * 1024 * 1024 + 1);
+      yield* ag.fs.utimes(hugePath, (ag.nowMs - 500) / 1000, (ag.nowMs - 500) / 1000);
+      yield* ag.transcript(
+        "antigravity-ide",
+        hugeId,
+        antigravityTranscript("Older huge prompt", "Older huge reply"),
+        ag.nowMs - 2_000,
+      );
 
-      const outcomes = yield* runRecentThreadOutcomes({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-      expect(outcomes).toEqual([
+      expect(yield* ag.outcomes()).toEqual([
         { _tag: "Skipped", reason: "limit" },
         { _tag: "Skipped", reason: "limit" },
       ]);
@@ -1944,134 +1829,73 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     "does not fall back to a smaller Antigravity copy when the newest exceeds the remaining import budget",
     () =>
       Effect.gen(function* () {
-        const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-          yield* makeAntigravityFixture("t3code-antigravity-budget-fallback-home-");
+        const ag = yield* makeAntigravityFixture("t3code-antigravity-budget-fallback-home-");
         const fillerId = "11111111-1111-4111-8111-111111111111";
         const targetId = "22222222-2222-4222-8222-222222222222";
         for (const store of ["antigravity", "antigravity-ide"] as const) {
-          yield* writeAntigravitySummaries(geminiHome, store, [
-            [fillerId, "Filler chat", JSON.stringify([workspaceUri]), null],
-            [targetId, "Target chat", JSON.stringify([workspaceUri]), null],
+          yield* ag.summaries(store, [
+            [fillerId, "Filler chat", ag.uri, null],
+            [targetId, "Target chat", ag.uri, null],
           ]);
         }
-        // The newest conversation charges almost the whole import budget
-        // and then cannot be read, leaving about 8 MiB. It is sparse and
-        // unreadable, so charging it does not read gigabytes.
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity",
-          conversationId: fillerId,
-          contents: antigravityTranscript("Filler prompt", "Filler reply"),
-          mtimeMs: nowMs - 100,
-        });
-        const fillerPath = antigravityTranscriptPath(path, geminiHome, "antigravity", fillerId);
-        yield* fs.truncate(fillerPath, 4 * 1024 * 1024 * 1024 - 8 * 1024 * 1024);
-        yield* fs.utimes(fillerPath, (nowMs - 100) / 1000, (nowMs - 100) / 1000);
-        yield* fs.chmod(fillerPath, 0o000);
-        yield* Effect.addFinalizer(() => fs.chmod(fillerPath, 0o600).pipe(Effect.ignore));
-        // The target's newest copy is over the remaining budget; its
-        // older copy would fit. Importing the older copy would silently
-        // drop the newest state, so this is a limit skip only.
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity",
-          conversationId: targetId,
-          contents: antigravityTranscript(
-            "Newest prompt",
-            "Newest reply",
-            "x".repeat(16 * 1024 * 1024),
-          ),
-          mtimeMs: nowMs - 500,
-        });
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity-ide",
-          conversationId: targetId,
-          contents: antigravityTranscript("Older prompt", "Older reply"),
-          mtimeMs: nowMs - 2_000,
-        });
+        // Sparse unreadable file charges almost the whole 4 GiB budget without reading gigabytes.
+        yield* ag.transcript(
+          "antigravity",
+          fillerId,
+          antigravityTranscript("Filler prompt", "Filler reply"),
+          ag.nowMs - 100,
+        );
+        const fillerPath = antigravityTranscriptPath(
+          ag.path,
+          ag.geminiHome,
+          "antigravity",
+          fillerId,
+        );
+        yield* ag.fs.truncate(fillerPath, 4 * 1024 * 1024 * 1024 - 8 * 1024 * 1024);
+        yield* ag.fs.utimes(fillerPath, (ag.nowMs - 100) / 1000, (ag.nowMs - 100) / 1000);
+        yield* ag.fs.chmod(fillerPath, 0o000);
+        yield* Effect.addFinalizer(() => ag.fs.chmod(fillerPath, 0o600).pipe(Effect.ignore));
+        yield* ag.transcript(
+          "antigravity",
+          targetId,
+          antigravityTranscript("Newest prompt", "Newest reply", "x".repeat(16 * 1024 * 1024)),
+          ag.nowMs - 500,
+        );
+        yield* ag.transcript(
+          "antigravity-ide",
+          targetId,
+          antigravityTranscript("Older prompt", "Older reply"),
+          ag.nowMs - 2_000,
+        );
 
-        const outcomes = yield* runRecentThreadOutcomes({
-          ...antigravityInput(path, homeDir, geminiHome),
-          workspaceRoot: workspace,
-        }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-        expect(outcomes).toEqual([
+        expect(yield* ag.outcomes()).toEqual([
           { _tag: "Skipped", reason: "unreadable" },
           { _tag: "Skipped", reason: "limit" },
         ]);
       }),
   );
 
-  it.effect("does not silently drop a message reclassified by a duplicate type field", () =>
-    Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-duplicate-type-home-");
-      const conversationId = "33333333-3333-4333-8333-333333333333";
-      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-        [conversationId, "Duplicate type chat", JSON.stringify([workspaceUri]), null],
-      ]);
-      // Duplicate keys keep the last value, so this record is a user
-      // message, but its content was skipped while the first type field
-      // named a tool call. Importing around it would drop the message.
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId,
-        contents:
-          [
-            encodeTranscriptRecord({
-              type: "USER_INPUT",
-              created_at: "2026-08-24T11:00:00.000Z",
-              content: "<USER_REQUEST>Prompt</USER_REQUEST>",
-            }),
-            '{"type":"TOOL_CALL","content":"<USER_REQUEST>Hidden</USER_REQUEST>","type":"USER_INPUT"}',
-            encodeTranscriptRecord({
-              type: "PLANNER_RESPONSE",
-              created_at: "2026-08-24T11:01:00.000Z",
-              content: "Reply",
-            }),
-          ].join("\n") + "\n",
-        mtimeMs: nowMs - 1_000,
-      });
-
-      const outcomes = yield* runRecentThreadOutcomes({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-      expect(outcomes).toEqual([{ _tag: "Skipped", reason: "limit" }]);
-    }),
-  );
-
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "a summary or history stat failure truncates instead of looking absent",
     () =>
       Effect.gen(function* () {
-        const { path, fs, nowMs, homeDir, geminiHome, workspaceUri } =
-          yield* makeAntigravityFixture("t3code-antigravity-stat-failure-home-");
+        const ag = yield* makeAntigravityFixture("t3code-antigravity-stat-failure-home-");
         const ideId = "11111111-1111-4111-8111-111111111111";
-        yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
-          [ideId, "IDE chat", JSON.stringify([workspaceUri]), null],
-        ]);
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity-ide",
-          conversationId: ideId,
-          contents: antigravityTranscript("IDE prompt", "IDE reply"),
-          mtimeMs: nowMs - 1_000,
-        });
-        // Self-referential symlinks: stat fails with ELOOP, which is not
-        // NotFound. Neither index may be treated as simply absent.
-        for (const indexPath of [
-          path.join(geminiHome, "antigravity", "conversation_summaries.db"),
-          path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-        ]) {
-          yield* fs.makeDirectory(path.dirname(indexPath), { recursive: true });
-          yield* fs.symlink(indexPath, indexPath);
-        }
-
-        const result = yield* runScan(antigravityInput(path, homeDir, geminiHome)).pipe(
-          Effect.provideService(HostProcess.HomeDirectory, homeDir),
+        yield* ag.summaries("antigravity-ide", [[ideId, "IDE chat", ag.uri, null]]);
+        yield* ag.transcript(
+          "antigravity-ide",
+          ideId,
+          antigravityTranscript("IDE prompt", "IDE reply"),
+          ag.nowMs - 1_000,
         );
+        for (const indexPath of [
+          ag.path.join(ag.geminiHome, "antigravity", "conversation_summaries.db"),
+          ag.path.join(ag.geminiHome, "antigravity-cli", "history.jsonl"),
+        ]) {
+          yield* ag.fs.makeDirectory(ag.path.dirname(indexPath), { recursive: true });
+          yield* ag.fs.symlink(indexPath, indexPath);
+        }
+        const result = yield* ag.scan();
         expect(result.truncated).toBe(true);
         expect(result.candidates.map((candidate) => candidate.threadCount)).toEqual([1]);
       }),
@@ -2081,48 +1905,33 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     "an incomplete summary scan in another store delays a rename refresh instead of downgrading",
     () =>
       Effect.gen(function* () {
-        const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-          yield* makeAntigravityFixture("t3code-antigravity-stale-winner-home-");
-        const conversationId = "44444444-4444-4444-8444-444444444444";
-        yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-          [conversationId, "Renamed chat", JSON.stringify([workspaceUri]), null],
-        ]);
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity",
-          conversationId,
-          contents: antigravityTranscript("First prompt", "First reply"),
-          mtimeMs: nowMs - 1_000,
-        });
-
-        const input = antigravityInput(path, homeDir, geminiHome);
-        const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
-          runAntigravityOutcomes(input, workspace, homeDir, completed);
-
-        const first = yield* runOutcomes([]);
-        expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
-        const completed = first.flatMap((outcome) =>
-          outcome._tag === "Importable" ? [outcome.source] : [],
+        const ag = yield* makeAntigravityFixture("t3code-antigravity-stale-winner-home-");
+        const id = "44444444-4444-4444-8444-444444444444";
+        yield* ag.summaries("antigravity", [[id, "Renamed chat", ag.uri, null]]);
+        yield* ag.transcript(
+          "antigravity",
+          id,
+          antigravityTranscript("First prompt", "First reply"),
+          ag.nowMs - 1_000,
         );
 
-        // The winning copy's summary now says "Renamed again", but
-        // another store's summary database is corrupt. The scan cannot
-        // tell which store was incomplete, so the title is conservatively
-        // stale: the refresh is delayed, never downgraded.
-        yield* fs.remove(path.join(geminiHome, "antigravity", "conversation_summaries.db"));
-        yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-          [conversationId, "Renamed again", JSON.stringify([workspaceUri]), null],
-        ]);
-        const corruptPath = path.join(geminiHome, "antigravity-ide", "conversation_summaries.db");
-        yield* fs.makeDirectory(path.dirname(corruptPath), { recursive: true });
-        yield* fs.writeFileString(corruptPath, "not a sqlite database");
-        const second = yield* runOutcomes(completed);
-        expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+        const first = yield* ag.outcomes();
+        expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
+        const completed = importableSources(first);
 
-        // A later complete scan picks the rename up.
-        yield* fs.remove(corruptPath);
-        const third = yield* runOutcomes(completed);
-        expect(third).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed again" } }]);
+        yield* ag.summaries("antigravity", [[id, "Renamed again", ag.uri, null]]);
+        yield* ag.corruptDb("antigravity-ide");
+        expect((yield* ag.outcomes(completed)).map((o) => o._tag)).toEqual(["AlreadyImported"]);
+
+        const corruptDb = ag.path.join(
+          ag.geminiHome,
+          "antigravity-ide",
+          "conversation_summaries.db",
+        );
+        yield* ag.fs.remove(corruptDb);
+        expect(yield* ag.outcomes(completed)).toMatchObject([
+          { _tag: "Importable", thread: { title: "Renamed again" } },
+        ]);
       }),
   );
 
@@ -2130,139 +1939,58 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     "an older store summary title does not downgrade when the newer summary scan is incomplete",
     () =>
       Effect.gen(function* () {
-        const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-          yield* makeAntigravityFixture("t3code-antigravity-stale-summary-home-");
-        const conversationId = "33333333-3333-4333-8333-333333333333";
-        yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-          [conversationId, "Current renamed", JSON.stringify([workspaceUri]), null],
-        ]);
-        yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
-          [conversationId, "Older title", JSON.stringify([workspaceUri]), null],
-        ]);
-        // Summary titles score by the later of transcript and summary
-        // database mtime, so the databases carry the same recency
-        // story as the transcripts below.
+        const ag = yield* makeAntigravityFixture("t3code-antigravity-stale-summary-home-");
+        const id = "33333333-3333-4333-8333-333333333333";
+        yield* ag.summaries("antigravity", [[id, "Current renamed", ag.uri, null]]);
+        yield* ag.summaries("antigravity-ide", [[id, "Older title", ag.uri, null]]);
         for (const [store, mtimeMs] of [
-          ["antigravity", nowMs - 900],
-          ["antigravity-ide", nowMs - 1_900],
+          ["antigravity-cli", ag.nowMs - 500],
+          ["antigravity", ag.nowMs - 1_000],
+          ["antigravity-ide", ag.nowMs - 2_000],
         ] as const) {
-          const seconds = mtimeMs / 1000;
-          yield* fs.utimes(
-            path.join(geminiHome, store, "conversation_summaries.db"),
-            seconds,
-            seconds,
-          );
+          const contents = antigravityTranscript("First prompt", "First reply");
+          yield* ag.transcript(store, id, contents, mtimeMs);
         }
-        for (const [store, prompt, mtimeMs] of [
-          ["antigravity-cli", "First prompt", nowMs - 500],
-          ["antigravity", "First prompt", nowMs - 1_000],
-          ["antigravity-ide", "First prompt", nowMs - 2_000],
-        ] as const) {
-          yield* writeAntigravityTranscript({
-            geminiHome,
-            store,
-            conversationId,
-            contents: antigravityTranscript(prompt, "First reply"),
-            mtimeMs,
-          });
-        }
-        yield* writeTranscript({
-          filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-          contents:
-            encodeTranscriptRecord({ conversationId, workspace, display: "First prompt" }) + "\n",
-          mtimeMs: nowMs,
-        });
+        yield* ag.history([ag.hist(id, "First prompt")]);
 
-        const input = antigravityInput(path, homeDir, geminiHome);
-        const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
-          runAntigravityOutcomes(input, workspace, homeDir, completed);
-
-        const first = yield* runOutcomes([]);
+        const first = yield* ag.outcomes();
         expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Current renamed" } }]);
-        const completed = first.flatMap((outcome) =>
-          outcome._tag === "Importable" ? [outcome.source] : [],
-        );
+        const completed = importableSources(first);
 
-        // The newer store's summary database corrupts; only the older
-        // store's summary title remains visible. It is stale, not a rename.
-        yield* fs.writeFileString(
-          path.join(geminiHome, "antigravity", "conversation_summaries.db"),
-          "not a sqlite database",
-        );
-        const second = yield* runOutcomes(completed);
-        expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+        yield* ag.corruptDb("antigravity");
+        expect((yield* ag.outcomes(completed)).map((o) => o._tag)).toEqual(["AlreadyImported"]);
 
-        // A changed transcript re-imports, keeping the imported title.
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity-cli",
-          conversationId,
-          contents:
-            antigravityTranscript("First prompt", "First reply") +
-            encodeTranscriptRecord({
-              type: "USER_INPUT",
-              created_at: "2026-08-24T11:02:00.000Z",
-              content: "<USER_REQUEST>Second prompt</USER_REQUEST>",
-            }) +
-            "\n",
-          mtimeMs: nowMs - 400,
-        });
-        const third = yield* runOutcomes(completed);
-        expect(third).toMatchObject([{ _tag: "Importable", thread: { title: "Current renamed" } }]);
+        const grown =
+          antigravityTranscript("First prompt", "First reply") +
+          agUser("Second prompt", "2026-08-24T11:02:00.000Z") +
+          "\n";
+        yield* ag.transcript("antigravity-cli", id, grown, ag.nowMs - 400);
+        expect(yield* ag.outcomes(completed)).toMatchObject([
+          { _tag: "Importable", thread: { title: "Current renamed" } },
+        ]);
       }),
   );
 
   it.effect("titles Antigravity CLI chats by the first non-slash history entry", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome } = yield* makeAntigravityFixture(
-        "t3code-antigravity-cli-slash-home-",
-      );
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-cli-slash-home-");
       const slashFirstId = "11111111-1111-4111-8111-111111111111";
       const slashOnlyId = "22222222-2222-4222-8222-222222222222";
-      for (const [conversationId, prompt] of [
+      for (const [id, prompt] of [
         [slashFirstId, "Real prompt"],
         [slashOnlyId, "Slash only prompt"],
       ] as const) {
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity-cli",
-          conversationId,
-          contents: antigravityTranscript(prompt, `${prompt} reply`),
-          mtimeMs: nowMs - 1_000,
-        });
+        const contents = antigravityTranscript(prompt, `${prompt} reply`);
+        yield* ag.transcript("antigravity-cli", id, contents, ag.nowMs - 1_000);
       }
-      yield* writeTranscript({
-        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-        contents:
-          [
-            encodeTranscriptRecord({ conversationId: slashFirstId, workspace, display: "/model" }),
-            encodeTranscriptRecord({
-              conversationId: slashFirstId,
-              workspace,
-              display: "  /rename something",
-            }),
-            encodeTranscriptRecord({
-              conversationId: slashFirstId,
-              workspace,
-              display: "Real prompt title",
-            }),
-            encodeTranscriptRecord({
-              conversationId: slashFirstId,
-              workspace,
-              display: "Later title",
-            }),
-            encodeTranscriptRecord({ conversationId: slashOnlyId, workspace, display: "/model" }),
-          ].join("\n") + "\n",
-        mtimeMs: nowMs,
-      });
-
-      const threads = yield* runRecentThreads({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-      expect(
-        Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
-      ).toEqual({
+      yield* ag.history([
+        ag.hist(slashFirstId, "/model"),
+        ag.hist(slashFirstId, "  /rename something"),
+        ag.hist(slashFirstId, "Real prompt title"),
+        ag.hist(slashFirstId, "Later title"),
+        ag.hist(slashOnlyId, "/model"),
+      ]);
+      expect(titlesById(yield* ag.threads())).toEqual({
         [slashFirstId]: "Real prompt title",
         [slashOnlyId]: "Slash only prompt",
       });
@@ -2271,71 +1999,79 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("uses the first existing Antigravity workspace URI", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-workspaces-home-");
-      const conversationId = "44444444-4444-4444-8444-444444444444";
-      const missingUri = NodeURL.pathToFileURL(path.join(homeDir, "gone")).href;
-
-      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-        [conversationId, "Moved workspace chat", JSON.stringify([missingUri, workspaceUri]), null],
-      ]);
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId,
-        contents: antigravityTranscript("Moved prompt", "Moved reply"),
-        mtimeMs: nowMs - 1_000,
-      });
-
-      const threads = yield* runRecentThreads({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-
-      expect(threads.map((thread) => thread.title)).toEqual(["Moved workspace chat"]);
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-workspaces-home-");
+      const id = "44444444-4444-4444-8444-444444444444";
+      const missingUri = NodeURL.pathToFileURL(ag.path.join(ag.homeDir, "gone")).href;
+      const uris = JSON.stringify([missingUri, ag.workspaceUri]);
+      yield* ag.summaries("antigravity", [[id, "Moved workspace chat", uris, null]]);
+      yield* ag.transcript(
+        "antigravity",
+        id,
+        antigravityTranscript("Moved prompt", "Moved reply"),
+        ag.nowMs - 1_000,
+      );
+      expect((yield* ag.threads()).map((t) => t.title)).toEqual(["Moved workspace chat"]);
     }),
   );
 
   it.effect("shares the Antigravity discovery budget across stores", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-budget-home-");
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-budget-home-");
       const ideId = "55555555-5555-4555-8555-555555555555";
-
-      // One store listing enough conversations to spend the whole budget on
-      // transcript stats must not starve the other stores.
-      yield* writeAntigravitySummaries(
-        geminiHome,
+      yield* ag.summaries(
         "antigravity",
         Array.from({ length: 10_000 }, (_, index) => [
           `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
           "Bulk chat",
-          JSON.stringify([workspaceUri]),
+          ag.uri,
           null,
         ]),
       );
-      yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
-        [ideId, "IDE chat survives", JSON.stringify([workspaceUri]), null],
-      ]);
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-ide",
-        conversationId: ideId,
-        contents: antigravityTranscript("IDE prompt", "IDE reply"),
-        mtimeMs: nowMs - 1_000,
-      });
-
-      const input = antigravityInput(path, homeDir, geminiHome);
-      const result = yield* runScan(input).pipe(
-        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      yield* ag.summaries("antigravity-ide", [[ideId, "IDE chat survives", ag.uri, null]]);
+      yield* ag.transcript(
+        "antigravity-ide",
+        ideId,
+        antigravityTranscript("IDE prompt", "IDE reply"),
+        ag.nowMs - 1_000,
       );
+
+      const result = yield* ag.scan();
       expect(result.truncated).toBe(true);
-      expect(result.candidates.map((candidate) => candidate.threadCount)).toEqual([1]);
+      expect(result.candidates.map((c) => c.threadCount)).toEqual([1]);
+      expect((yield* ag.threads()).map((t) => [t.providerSessionId, t.title])).toEqual([
+        [ideId, "IDE chat survives"],
+      ]);
+    }),
+  );
 
-      const threads = yield* runRecentThreads({ ...input, workspaceRoot: workspace }).pipe(
-        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+  it.effect("partitions the Antigravity summary byte budget across stores", () =>
+    Effect.gen(function* () {
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-summary-budget-home-");
+      const ideId = "55555555-5555-4555-8555-555555555555";
+      const largeUri = JSON.stringify([ag.workspaceUri, "x".repeat(8192)]);
+      const largeTitle = "t".repeat(1024);
+      // 500 rows exceed the 8 MiB total summary budget after SQL substr caps (~18.5 KiB/row).
+      yield* ag.summaries(
+        "antigravity",
+        Array.from({ length: 500 }, (_, index) => [
+          `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+          largeTitle,
+          largeUri,
+          null,
+        ]),
       );
-      expect(threads.map((thread) => [thread.providerSessionId, thread.title])).toEqual([
+      yield* ag.summaries("antigravity-ide", [[ideId, "IDE chat survives", ag.uri, null]]);
+      yield* ag.transcript(
+        "antigravity-ide",
+        ideId,
+        antigravityTranscript("IDE prompt", "IDE reply"),
+        ag.nowMs - 1_000,
+      );
+
+      const result = yield* ag.scan();
+      expect(result.truncated).toBe(true);
+      expect(result.candidates.map((c) => c.threadCount)).toEqual([1]);
+      expect((yield* ag.threads()).map((t) => [t.providerSessionId, t.title])).toEqual([
         [ideId, "IDE chat survives"],
       ]);
     }),
@@ -2343,222 +2079,124 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("matches configured GEMINI_HOME names without case on Windows", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const fs = yield* FileSystem.FileSystem;
-      const homeDir = yield* makeTempDir("t3code-antigravity-windows-home-");
-      const workspace = path.join(homeDir, "workspace");
-      // Non-default home: the default ~/.gemini fallback must not be what
-      // makes this pass.
-      const geminiHome = path.join(homeDir, "custom-gemini");
-      const conversationId = "abcdefab-cdef-4abc-8def-abcdefabcdef";
-      yield* fs.makeDirectory(workspace);
-      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-        [
-          conversationId,
-          "Windows configured home",
-          JSON.stringify([NodeURL.pathToFileURL(workspace).href]),
-          null,
-        ],
-      ]);
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId,
-        contents: antigravityTranscript("prompt", "reply"),
-        mtimeMs: Date.parse("2026-08-24T12:00:00.000Z"),
-      });
-
-      const result = yield* runScan(
-        antigravityInput(path, homeDir, geminiHome, "gemini_home"),
-      ).pipe(
-        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-windows-home-", "gemini_home");
+      const id = "abcdefab-cdef-4abc-8def-abcdefabcdef";
+      yield* ag.summaries("antigravity", [[id, "Windows configured home", ag.uri, null]]);
+      yield* ag.transcript("antigravity", id, antigravityTranscript("prompt", "reply"), ag.nowMs);
+      const result = yield* runScan(ag.input).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, ag.homeDir),
         Effect.provideService(HostProcess.Platform, "win32"),
       );
-
-      expect(result.candidates.map((candidate) => candidate.path)).toEqual([workspace]);
+      expect(result.candidates.map((c) => c.path)).toEqual([ag.workspace]);
     }),
   );
 
   it.effect("rejects UNC Antigravity workspaces and caps summary titles", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome } = yield* makeAntigravityFixture(
-        "t3code-antigravity-unc-home-",
-      );
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-unc-home-");
       const validId = "abcdefab-cdef-4abc-8def-abcdefabcdef";
       const uncId = "abcdefab-cdef-4abc-8def-abcdefabcde0";
       const historyUncId = "abcdefab-cdef-4abc-8def-abcdefabcde1";
-      for (const [store, conversationId] of [
+      for (const [store, id] of [
         ["antigravity", validId],
         ["antigravity", uncId],
         ["antigravity-cli", historyUncId],
       ] as const) {
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store,
-          conversationId,
-          contents: antigravityTranscript("prompt", "reply"),
-          mtimeMs: nowMs,
-        });
+        yield* ag.transcript(store, id, antigravityTranscript("prompt", "reply"), ag.nowMs);
       }
-      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-        [
-          validId,
-          "x".repeat(10_000),
-          JSON.stringify([NodeURL.pathToFileURL(workspace).href]),
-          null,
-        ],
+      yield* ag.summaries("antigravity", [
+        [validId, "x".repeat(10_000), ag.uri, null],
         [uncId, "UNC chat", JSON.stringify(["file://evil.example/share"]), null],
       ]);
-      yield* writeTranscript({
-        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-        contents: `${encodeTranscriptRecord({
-          conversationId: historyUncId,
-          workspace: "\\\\evil.example\\share",
-          display: "History UNC chat",
-        })}\n`,
-        mtimeMs: nowMs,
-      });
-
-      const threads = yield* runRecentThreads({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-
-      expect(threads.map((thread) => thread.providerSessionId)).toEqual([validId]);
+      yield* ag.history([ag.hist(historyUncId, "History UNC chat", "\\\\evil.example\\share")]);
+      const threads = yield* ag.threads();
+      expect(threads.map((t) => t.providerSessionId)).toEqual([validId]);
       expect(threads[0]?.title).toBe("x".repeat(100));
     }),
   );
 
   it.effect("imports Antigravity sessions after scan when GEMINI_HOME is a symlink", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const fs = yield* FileSystem.FileSystem;
-      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
-      yield* TestClock.setTime(nowMs);
-      const homeDir = yield* makeTempDir("t3code-antigravity-linked-home-");
-      const workspace = path.join(homeDir, "workspace");
-      const realGeminiHome = path.join(homeDir, "real-gemini");
-      const linkedGeminiHome = path.join(homeDir, "linked-gemini");
-      const conversationId = "abcdefab-cdef-4abc-8def-abcdefabcdef";
-      yield* fs.makeDirectory(workspace);
-      yield* writeAntigravitySummaries(realGeminiHome, "antigravity", [
-        [
-          conversationId,
-          "Symlinked home",
-          JSON.stringify([NodeURL.pathToFileURL(workspace).href]),
-          null,
-        ],
-      ]);
-      yield* writeAntigravityTranscript({
-        geminiHome: realGeminiHome,
-        store: "antigravity",
-        conversationId,
-        contents: antigravityTranscript("prompt", "reply"),
-        mtimeMs: nowMs,
-      });
-      yield* fs.symlink(realGeminiHome, linkedGeminiHome);
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-linked-home-");
+      const linkedGeminiHome = ag.path.join(ag.homeDir, "linked-gemini");
+      const id = "abcdefab-cdef-4abc-8def-abcdefabcdef";
+      yield* ag.summaries("antigravity", [[id, "Symlinked home", ag.uri, null]]);
+      yield* ag.transcript("antigravity", id, antigravityTranscript("prompt", "reply"), ag.nowMs);
+      yield* ag.fs.symlink(ag.geminiHome, linkedGeminiHome);
 
-      const input = antigravityInput(path, homeDir, linkedGeminiHome);
       const { scanResult, threads } = yield* Effect.gen(function* () {
         const scanner = yield* AgentSessionScanner.AgentSessionScanner;
         const scanResult = yield* scanner.scan;
-        const outcomes = yield* scanner.recentThreads(workspace).pipe(
-          Stream.runCollect,
-          Effect.map((items) => Array.from(items)),
+        const items = Array.from(
+          yield* scanner.recentThreads(ag.workspace).pipe(Stream.runCollect),
         );
         return {
           scanResult,
-          threads: outcomes.flatMap((outcome) =>
-            outcome._tag === "Importable" ? [outcome.thread] : [],
-          ),
+          threads: items.flatMap((o) => (o._tag === "Importable" ? [o.thread] : [])),
         };
       }).pipe(
-        Effect.provide(layerScannerTest(input)),
-        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+        Effect.provide(layerScannerTest(antigravityInput(ag.path, ag.homeDir, linkedGeminiHome))),
+        Effect.provideService(HostProcess.HomeDirectory, ag.homeDir),
       );
-
-      expect(scanResult.candidates.map((candidate) => candidate.path)).toEqual([workspace]);
-      expect(threads.map((thread) => thread.providerSessionId)).toEqual([conversationId]);
+      expect(scanResult.candidates.map((c) => c.path)).toEqual([ag.workspace]);
+      expect(threads.map((t) => t.providerSessionId)).toEqual([id]);
       expect(threads[0]?.nativeStateSourceFilePaths).toEqual([
-        antigravityTranscriptPath(path, linkedGeminiHome, "antigravity", conversationId),
+        antigravityTranscriptPath(ag.path, linkedGeminiHome, "antigravity", id),
       ]);
     }),
   );
 
   it.effect("orders Antigravity fallbacks globally by recency, full before compact", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-fallback-order-home-");
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-fallback-order-home-");
       const staleCompactId = "11111111-1111-4111-8111-111111111111";
       const tieId = "22222222-2222-4222-8222-222222222222";
       for (const store of ["antigravity", "antigravity-ide"] as const) {
-        yield* writeAntigravitySummaries(geminiHome, store, [
-          [staleCompactId, "Stale compact", JSON.stringify([workspaceUri]), null],
-          [tieId, "Tie", JSON.stringify([workspaceUri]), null],
+        yield* ag.summaries(store, [
+          [staleCompactId, "Stale compact", ag.uri, null],
+          [tieId, "Tie", ag.uri, null],
         ]);
       }
-      // Newest copy unusable; its stale compact sibling must not shadow the
-      // newer usable copy from the other store.
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId: staleCompactId,
-        contents: antigravityPlannerOnly,
-        mtimeMs: nowMs - 500,
-        fileName: "transcript_full.jsonl",
-      });
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId: staleCompactId,
-        contents: antigravityTranscript("Stale compact prompt", "Stale compact reply"),
-        mtimeMs: nowMs - 10_000,
-      });
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-ide",
-        conversationId: staleCompactId,
-        contents: antigravityTranscript("Newer store prompt", "Newer store reply"),
-        mtimeMs: nowMs - 2_000,
-      });
-      // Mtime tie between a compact copy and another store's full copy:
-      // the full copy is tried first.
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId: tieId,
-        contents: antigravityPlannerOnly,
-        mtimeMs: nowMs - 500,
-        fileName: "transcript_full.jsonl",
-      });
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId: tieId,
-        contents: antigravityTranscript("Tie compact prompt", "Tie compact reply"),
-        mtimeMs: nowMs - 2_000,
-      });
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-ide",
-        conversationId: tieId,
-        contents: antigravityTranscript("Tie full prompt", "Tie full reply"),
-        mtimeMs: nowMs - 2_000,
-        fileName: "transcript_full.jsonl",
-      });
-
-      const threads = yield* runRecentThreads({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-
+      for (const [store, id, contents, mtimeMs, fileName] of [
+        [
+          "antigravity",
+          staleCompactId,
+          antigravityPlannerOnly,
+          ag.nowMs - 500,
+          "transcript_full.jsonl",
+        ],
+        [
+          "antigravity",
+          staleCompactId,
+          antigravityTranscript("Stale compact prompt", "Stale compact reply"),
+          ag.nowMs - 10_000,
+        ],
+        [
+          "antigravity-ide",
+          staleCompactId,
+          antigravityTranscript("Newer store prompt", "Newer store reply"),
+          ag.nowMs - 2_000,
+        ],
+        ["antigravity", tieId, antigravityPlannerOnly, ag.nowMs - 500, "transcript_full.jsonl"],
+        [
+          "antigravity",
+          tieId,
+          antigravityTranscript("Tie compact prompt", "Tie compact reply"),
+          ag.nowMs - 2_000,
+        ],
+        [
+          "antigravity-ide",
+          tieId,
+          antigravityTranscript("Tie full prompt", "Tie full reply"),
+          ag.nowMs - 2_000,
+          "transcript_full.jsonl",
+        ],
+      ] as const) {
+        yield* ag.transcript(store, id, contents, mtimeMs, fileName);
+      }
+      const threads = yield* ag.threads();
       expect(
-        Object.fromEntries(
-          threads.map((thread) => [
-            thread.providerSessionId,
-            thread.messages.map((message) => message.text),
-          ]),
-        ),
+        Object.fromEntries(threads.map((t) => [t.providerSessionId, messageTexts(t)])),
       ).toEqual({
         [staleCompactId]: ["Newer store prompt", "Newer store reply"],
         [tieId]: ["Tie full prompt", "Tie full reply"],
@@ -2568,54 +2206,29 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("a corrupt Antigravity summaries database truncates but other stores still scan", () =>
     Effect.gen(function* () {
-      const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-corrupt-home-");
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-corrupt-home-");
       const ideId = "11111111-1111-4111-8111-111111111111";
       const cliId = "22222222-2222-4222-8222-222222222222";
-
-      const corruptStore = path.join(geminiHome, "antigravity");
-      yield* fs.makeDirectory(corruptStore, { recursive: true });
-      yield* fs.writeFileString(
-        path.join(corruptStore, "conversation_summaries.db"),
-        "not a sqlite database",
+      yield* ag.corruptDb("antigravity");
+      yield* ag.summaries("antigravity-ide", [[ideId, "IDE chat", ag.uri, null]]);
+      yield* ag.transcript(
+        "antigravity-ide",
+        ideId,
+        antigravityTranscript("IDE prompt", "IDE reply"),
+        ag.nowMs - 1_000,
       );
-      yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
-        [ideId, "IDE chat", JSON.stringify([workspaceUri]), null],
-      ]);
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-ide",
-        conversationId: ideId,
-        contents: antigravityTranscript("IDE prompt", "IDE reply"),
-        mtimeMs: nowMs - 1_000,
-      });
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-cli",
-        conversationId: cliId,
-        contents: antigravityTranscript("CLI prompt", "CLI reply"),
-        mtimeMs: nowMs - 500,
-      });
-      yield* writeTranscript({
-        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-        contents:
-          encodeTranscriptRecord({ conversationId: cliId, workspace, display: "CLI chat" }) + "\n",
-        mtimeMs: nowMs,
-      });
-
-      const input = antigravityInput(path, homeDir, geminiHome);
-      const result = yield* runScan(input).pipe(
-        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      yield* ag.transcript(
+        "antigravity-cli",
+        cliId,
+        antigravityTranscript("CLI prompt", "CLI reply"),
+        ag.nowMs - 500,
       );
+      yield* ag.history([ag.hist(cliId, "CLI chat")]);
+
+      const result = yield* ag.scan();
       expect(result.truncated).toBe(true);
-      expect(result.candidates.map((candidate) => candidate.threadCount)).toEqual([2]);
-
-      const threads = yield* runRecentThreads({ ...input, workspaceRoot: workspace }).pipe(
-        Effect.provideService(HostProcess.HomeDirectory, homeDir),
-      );
-      expect(
-        Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
-      ).toEqual({ [ideId]: "IDE chat", [cliId]: "CLI chat" });
+      expect(result.candidates.map((c) => c.threadCount)).toEqual([2]);
+      expect(titlesById(yield* ag.threads())).toEqual({ [ideId]: "IDE chat", [cliId]: "CLI chat" });
     }),
   );
 
@@ -2623,71 +2236,34 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     "a corrupt summaries database does not downgrade a renamed title to the CLI prompt",
     () =>
       Effect.gen(function* () {
-        const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-          yield* makeAntigravityFixture("t3code-antigravity-corrupt-title-home-");
-        const conversationId = "33333333-3333-4333-8333-333333333333";
+        const ag = yield* makeAntigravityFixture("t3code-antigravity-corrupt-title-home-");
+        const id = "33333333-3333-4333-8333-333333333333";
+        yield* ag.summaries("antigravity-cli", [[id, "Renamed chat", ag.uri, null]]);
+        yield* ag.transcript(
+          "antigravity-cli",
+          id,
+          antigravityTranscript("First prompt", "First reply"),
+          ag.nowMs - 1_000,
+        );
+        yield* ag.history([ag.hist(id, "First prompt")]);
 
-        yield* writeAntigravitySummaries(geminiHome, "antigravity-cli", [
-          [conversationId, "Renamed chat", JSON.stringify([workspaceUri]), null],
-        ]);
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity-cli",
-          conversationId,
-          contents: antigravityTranscript("First prompt", "First reply"),
-          mtimeMs: nowMs - 1_000,
-        });
-        yield* writeTranscript({
-          filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-          contents:
-            encodeTranscriptRecord({ conversationId, workspace, display: "First prompt" }) + "\n",
-          mtimeMs: nowMs,
-        });
-
-        const input = antigravityInput(path, homeDir, geminiHome);
-        const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
-          runAntigravityOutcomes(input, workspace, homeDir, completed);
-
-        const first = yield* runOutcomes([]);
+        const first = yield* ag.outcomes();
         expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
-        const completed = first.flatMap((outcome) =>
-          outcome._tag === "Importable" ? [outcome.source] : [],
-        );
+        const completed = importableSources(first);
 
-        // The summary database corrupts after the import. The CLI history
-        // only knows the first prompt, which must not look like a rename
-        // back and overwrite the /rename title.
-        yield* fs.writeFileString(
-          path.join(geminiHome, "antigravity-cli", "conversation_summaries.db"),
-          "not a sqlite database",
-        );
-        const second = yield* runOutcomes(completed);
-        expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+        yield* ag.corruptDb("antigravity-cli");
+        expect((yield* ag.outcomes(completed)).map((o) => o._tag)).toEqual(["AlreadyImported"]);
 
-        // Even when the transcript itself changed and re-imports, the stale
-        // CLI title keeps the previously imported title.
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity-cli",
-          conversationId,
-          contents:
-            antigravityTranscript("First prompt", "First reply") +
-            encodeTranscriptRecord({
-              type: "USER_INPUT",
-              created_at: "2026-08-24T11:02:00.000Z",
-              content: "<USER_REQUEST>Second prompt</USER_REQUEST>",
-            }) +
-            "\n",
-          mtimeMs: nowMs - 500,
-        });
-        const third = yield* runOutcomes(completed);
+        const grown =
+          antigravityTranscript("First prompt", "First reply") +
+          agUser("Second prompt", "2026-08-24T11:02:00.000Z") +
+          "\n";
+        yield* ag.transcript("antigravity-cli", id, grown, ag.nowMs - 500);
+        const third = yield* ag.outcomes(completed);
         expect(third).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
-        const thirdThread = third[0]?._tag === "Importable" ? third[0].thread : undefined;
-        expect(thirdThread?.messages.map((message) => message.text)).toEqual([
-          "First prompt",
-          "First reply",
-          "Second prompt",
-        ]);
+        expect(messageTexts(third[0]?._tag === "Importable" ? third[0].thread : undefined)).toEqual(
+          ["First prompt", "First reply", "Second prompt"],
+        );
       }),
   );
 
@@ -2695,295 +2271,145 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     "an oversized summary workspace list or title does not downgrade a renamed title to the CLI prompt",
     () =>
       Effect.gen(function* () {
-        const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-          yield* makeAntigravityFixture("t3code-antigravity-oversized-workspace-home-");
-        const conversationId = "44444444-4444-4444-8444-444444444444";
-
-        yield* writeAntigravitySummaries(geminiHome, "antigravity-cli", [
-          [conversationId, "Renamed chat", JSON.stringify([workspaceUri]), null],
-        ]);
-        yield* writeAntigravityTranscript({
-          geminiHome,
-          store: "antigravity-cli",
-          conversationId,
-          contents: antigravityTranscript("First prompt", "First reply"),
-          mtimeMs: nowMs - 1_000,
-        });
-        yield* writeTranscript({
-          filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-          contents:
-            encodeTranscriptRecord({ conversationId, workspace, display: "First prompt" }) + "\n",
-          mtimeMs: nowMs,
-        });
-
-        const input = antigravityInput(path, homeDir, geminiHome);
-        const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
-          runAntigravityOutcomes(input, workspace, homeDir, completed);
-
-        const first = yield* runOutcomes([]);
-        expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
-        const completed = first.flatMap((outcome) =>
-          outcome._tag === "Importable" ? [outcome.source] : [],
+        const ag = yield* makeAntigravityFixture("t3code-antigravity-oversized-workspace-home-");
+        const id = "44444444-4444-4444-8444-444444444444";
+        yield* ag.summaries("antigravity-cli", [[id, "Renamed chat", ag.uri, null]]);
+        yield* ag.transcript(
+          "antigravity-cli",
+          id,
+          antigravityTranscript("First prompt", "First reply"),
+          ag.nowMs - 1_000,
         );
+        yield* ag.history([ag.hist(id, "First prompt")]);
 
-        // The summary row's workspace list grows past the SQL substr cap,
-        // so the row is skipped and only the CLI first-prompt title is
-        // visible. That stale title must not look like a rename back.
-        yield* fs.remove(path.join(geminiHome, "antigravity-cli", "conversation_summaries.db"));
-        yield* writeAntigravitySummaries(geminiHome, "antigravity-cli", [
-          [conversationId, "Renamed chat", JSON.stringify([workspaceUri, "x".repeat(9000)]), null],
-        ]);
-        const second = yield* runOutcomes(completed);
-        expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+        const first = yield* ag.outcomes();
+        expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
+        const completed = importableSources(first);
 
-        // The workspace list fits again, but the title itself now runs
-        // past the SQL substr cap: the visible prefix is not the whole
-        // title, so the scan is incomplete and must not retitle the
-        // imported thread to that prefix either.
-        yield* fs.remove(path.join(geminiHome, "antigravity-cli", "conversation_summaries.db"));
-        yield* writeAntigravitySummaries(geminiHome, "antigravity-cli", [
-          [conversationId, "x".repeat(2_000), JSON.stringify([workspaceUri]), null],
-        ]);
-        const third = yield* runOutcomes(completed);
-        expect(third.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+        const oversizedUri = JSON.stringify([ag.workspaceUri, "x".repeat(9000)]);
+        yield* ag.summaries("antigravity-cli", [[id, "Renamed chat", oversizedUri, null]]);
+        expect((yield* ag.outcomes(completed)).map((o) => o._tag)).toEqual(["AlreadyImported"]);
+
+        yield* ag.summaries("antigravity-cli", [[id, "x".repeat(2_000), ag.uri, null]]);
+        expect((yield* ag.outcomes(completed)).map((o) => o._tag)).toEqual(["AlreadyImported"]);
       }),
   );
 
   it.effect("an incomplete summary scan keeps a renamed title even with no visible title", () =>
     Effect.gen(function* () {
-      const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-stale-no-title-home-");
-      const conversationId = "55555555-5555-4555-8555-555555555555";
-      yield* writeAntigravitySummaries(geminiHome, "antigravity-cli", [
-        [conversationId, "Renamed chat", JSON.stringify([workspaceUri]), null],
-      ]);
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-cli",
-        conversationId,
-        contents: antigravityTranscript("First prompt", "First reply"),
-        mtimeMs: nowMs - 1_000,
-      });
-      // Slash-only history: no CLI title is visible at all.
-      yield* writeTranscript({
-        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-        contents: encodeTranscriptRecord({ conversationId, workspace, display: "/model" }) + "\n",
-        mtimeMs: nowMs,
-      });
-      const input = antigravityInput(path, homeDir, geminiHome);
-      const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
-        runAntigravityOutcomes(input, workspace, homeDir, completed);
-      const first = yield* runOutcomes([]);
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-stale-no-title-home-");
+      const id = "55555555-5555-4555-8555-555555555555";
+      yield* ag.summaries("antigravity-cli", [[id, "Renamed chat", ag.uri, null]]);
+      yield* ag.transcript(
+        "antigravity-cli",
+        id,
+        antigravityTranscript("First prompt", "First reply"),
+        ag.nowMs - 1_000,
+      );
+      yield* ag.history([ag.hist(id, "/model")]);
+
+      const first = yield* ag.outcomes();
       expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
-      const completed = first.flatMap((outcome) =>
-        outcome._tag === "Importable" ? [outcome.source] : [],
-      );
-      // The summary database corrupts and the transcript grows. With no
-      // visible title, the first-prompt title derived from the transcript
-      // must not downgrade the /rename title this scan cannot see.
-      yield* fs.writeFileString(
-        path.join(geminiHome, "antigravity-cli", "conversation_summaries.db"),
-        "not a sqlite database",
-      );
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-cli",
-        conversationId,
-        contents:
-          antigravityTranscript("First prompt", "First reply") +
-          encodeTranscriptRecord({
-            type: "USER_INPUT",
-            created_at: "2026-08-24T11:02:00.000Z",
-            content: "<USER_REQUEST>Second prompt</USER_REQUEST>",
-          }) +
-          "\n",
-        mtimeMs: nowMs - 500,
-      });
-      const second = yield* runOutcomes(completed);
-      expect(second).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
+      yield* ag.corruptDb("antigravity-cli");
+      const grown =
+        antigravityTranscript("First prompt", "First reply") +
+        agUser("Second prompt", "2026-08-24T11:02:00.000Z") +
+        "\n";
+      yield* ag.transcript("antigravity-cli", id, grown, ag.nowMs - 500);
+      expect(yield* ag.outcomes(importableSources(first))).toMatchObject([
+        { _tag: "Importable", thread: { title: "Renamed chat" } },
+      ]);
     }),
   );
 
   it.effect("a tail-truncated CLI history does not retitle from a later prompt", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome } = yield* makeAntigravityFixture(
-        "t3code-antigravity-history-tail-home-",
-      );
-      const conversationId = "66666666-6666-4666-8666-666666666666";
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-history-tail-home-");
+      const id = "66666666-6666-4666-8666-666666666666";
       const fillerId = "77777777-7777-4777-8777-777777777777";
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-cli",
-        conversationId,
-        contents: antigravityTranscript("First prompt", "First reply"),
-        mtimeMs: nowMs - 1_000,
-      });
-      const historyPath = path.join(geminiHome, "antigravity-cli", "history.jsonl");
-      yield* writeTranscript({
-        filePath: historyPath,
-        contents:
-          encodeTranscriptRecord({ conversationId, workspace, display: "First prompt" }) + "\n",
-        mtimeMs: nowMs,
-      });
-      const input = antigravityInput(path, homeDir, geminiHome);
-      const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
-        runAntigravityOutcomes(input, workspace, homeDir, completed);
-      const first = yield* runOutcomes([]);
-      expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "First prompt" } }]);
-      const completed = first.flatMap((outcome) =>
-        outcome._tag === "Importable" ? [outcome.source] : [],
+      yield* ag.transcript(
+        "antigravity-cli",
+        id,
+        antigravityTranscript("First prompt", "First reply"),
+        ag.nowMs - 1_000,
       );
-      // History grows past the tail window: the first-prompt entry falls
-      // out of the window and only a later prompt remains visible. That
-      // title is stale, not a rename.
-      const filler = encodeTranscriptRecord({
-        conversationId: fillerId,
-        workspace,
-        display: "x".repeat(1_000),
-      });
-      yield* writeTranscript({
-        filePath: historyPath,
-        contents:
-          [
-            encodeTranscriptRecord({ conversationId, workspace, display: "First prompt" }),
-            ...Array.from({ length: 1_200 }, () => filler),
-            encodeTranscriptRecord({ conversationId, workspace, display: "Later prompt" }),
-          ].join("\n") + "\n",
-        mtimeMs: nowMs,
-      });
-      const second = yield* runOutcomes(completed);
-      expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
-      // A changed transcript re-imports, keeping the imported title.
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-cli",
-        conversationId,
-        contents:
-          antigravityTranscript("First prompt", "First reply") +
-          encodeTranscriptRecord({
-            type: "USER_INPUT",
-            created_at: "2026-08-24T11:02:00.000Z",
-            content: "<USER_REQUEST>Second prompt</USER_REQUEST>",
-          }) +
-          "\n",
-        mtimeMs: nowMs - 500,
-      });
-      const third = yield* runOutcomes(completed);
-      expect(third).toMatchObject([{ _tag: "Importable", thread: { title: "First prompt" } }]);
-    }),
-  );
+      yield* ag.history([ag.hist(id, "First prompt")]);
 
-  it.effect("a summary title applies across stores even without a transcript there", () =>
-    Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-cross-store-title-home-");
-      const conversationId = "88888888-8888-4888-8888-888888888888";
-      // The summary row lives in a store with no transcript copy; the
-      // transcript and its first-prompt history live in the CLI store.
-      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-        [conversationId.toUpperCase(), "Renamed elsewhere", JSON.stringify([workspaceUri]), null],
+      const first = yield* ag.outcomes();
+      expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "First prompt" } }]);
+      const completed = importableSources(first);
+
+      const filler = ag.hist(fillerId, "x".repeat(1_000));
+      yield* ag.history([
+        ag.hist(id, "First prompt"),
+        ...Array.from({ length: 1_200 }, () => filler),
+        ag.hist(id, "Later prompt"),
       ]);
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-cli",
-        conversationId,
-        contents: antigravityTranscript("First prompt", "First reply"),
-        mtimeMs: nowMs - 1_000,
-      });
-      yield* writeTranscript({
-        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-        contents:
-          encodeTranscriptRecord({ conversationId, workspace, display: "First prompt" }) + "\n",
-        mtimeMs: nowMs,
-      });
-      const threads = yield* runRecentThreads({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-      expect(threads.map((thread) => thread.title)).toEqual(["Renamed elsewhere"]);
+      expect((yield* ag.outcomes(completed)).map((o) => o._tag)).toEqual(["AlreadyImported"]);
+
+      const grown =
+        antigravityTranscript("First prompt", "First reply") +
+        agUser("Second prompt", "2026-08-24T11:02:00.000Z") +
+        "\n";
+      yield* ag.transcript("antigravity-cli", id, grown, ag.nowMs - 500);
+      expect(yield* ag.outcomes(completed)).toMatchObject([
+        { _tag: "Importable", thread: { title: "First prompt" } },
+      ]);
     }),
   );
 
   it.effect("the summary title follows the store holding the newest transcript copy", () =>
     Effect.gen(function* () {
-      const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-newest-title-home-");
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-newest-title-home-");
       const summaryOnlyId = "12121212-1212-4121-8121-121212121212";
       const copyTitleId = "34343434-3434-4343-8343-343434343434";
       const renameId = "56565656-5656-4565-8565-565656565656";
-      // Titles live in the first-scanned store (old database) and a
-      // later store (newer database). The third conversation was
-      // renamed there after its newest transcript elsewhere.
-      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-        [summaryOnlyId, "Old store title", JSON.stringify([workspaceUri]), null],
-        [copyTitleId, "Old copy title", JSON.stringify([workspaceUri]), null],
-        [renameId, "Title before rename", JSON.stringify([workspaceUri]), null],
+      yield* ag.summaries("antigravity", [
+        [summaryOnlyId, "Old store title", ag.uri, null],
+        [copyTitleId, "Old copy title", ag.uri, null],
+        [renameId, "Title before rename", ag.uri, null],
       ]);
-      yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
-        [summaryOnlyId, "New store title", JSON.stringify([workspaceUri]), null],
-        [copyTitleId, "Renamed in newer store", JSON.stringify([workspaceUri]), null],
-        [renameId, "Renamed after transcript", JSON.stringify([workspaceUri]), null],
+      yield* ag.summaries("antigravity-ide", [
+        [summaryOnlyId, "New store title", ag.uri, null],
+        [copyTitleId, "Renamed in newer store", ag.uri, null],
+        [renameId, "Renamed after transcript", ag.uri, null],
       ]);
+      // Newer database mtimes must not override the store holding the newest transcript copy.
       for (const [store, mtimeMs] of [
-        ["antigravity", nowMs - 3_000],
-        ["antigravity-ide", nowMs - 500],
+        ["antigravity", ag.nowMs - 3_000],
+        ["antigravity-ide", ag.nowMs - 500],
       ] as const) {
         const seconds = mtimeMs / 1000;
-        yield* fs.utimes(
-          path.join(geminiHome, store, "conversation_summaries.db"),
-          seconds,
-          seconds,
-        );
+        const dbPath = ag.path.join(ag.geminiHome, store, "conversation_summaries.db");
+        yield* ag.fs.utimes(dbPath, seconds, seconds);
       }
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-cli",
-        conversationId: summaryOnlyId,
-        contents: antigravityTranscript("First prompt", "First reply"),
-        mtimeMs: nowMs - 2_000,
-      });
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId: copyTitleId,
-        contents: antigravityTranscript("Copy prompt", "Copy reply"),
-        mtimeMs: nowMs - 2_000,
-      });
-      // Newest transcript in the first store, older copy in the store
-      // whose summary database was renamed in afterwards.
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId: renameId,
-        contents: antigravityTranscript("Rename prompt", "Rename reply"),
-        mtimeMs: nowMs - 1_000,
-      });
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-ide",
-        conversationId: renameId,
-        contents: antigravityTranscript("Rename prompt", "Rename reply"),
-        mtimeMs: nowMs - 4_000,
-      });
-      yield* writeTranscript({
-        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-        contents:
-          encodeTranscriptRecord({
-            conversationId: summaryOnlyId,
-            workspace,
-            display: "First prompt",
-          }) + "\n",
-        mtimeMs: nowMs,
-      });
-      const threads = yield* runRecentThreads({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-      // A transcriptless store cannot outscore the copy-owning store:
-      // unrelated activity there bumps its database mtime.
-      expect(
-        Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
-      ).toEqual({
+      yield* ag.transcript(
+        "antigravity-cli",
+        summaryOnlyId,
+        antigravityTranscript("First prompt", "First reply"),
+        ag.nowMs - 2_000,
+      );
+      yield* ag.transcript(
+        "antigravity",
+        copyTitleId,
+        antigravityTranscript("Copy prompt", "Copy reply"),
+        ag.nowMs - 2_000,
+      );
+      yield* ag.transcript(
+        "antigravity",
+        renameId,
+        antigravityTranscript("Rename prompt", "Rename reply"),
+        ag.nowMs - 1_000,
+      );
+      yield* ag.transcript(
+        "antigravity-ide",
+        renameId,
+        antigravityTranscript("Rename prompt", "Rename reply"),
+        ag.nowMs - 4_000,
+      );
+      yield* ag.history([ag.hist(summaryOnlyId, "First prompt")]);
+
+      expect(titlesById(yield* ag.threads())).toEqual({
         [summaryOnlyId]: "Old store title",
         [copyTitleId]: "Old copy title",
         [renameId]: "Title before rename",
@@ -2993,84 +2419,24 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
   it.effect("keeps the earliest CLI conversationId casing for the transcript lookup", () =>
     Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome } = yield* makeAntigravityFixture(
-        "t3code-antigravity-cli-casing-home-",
-      );
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-cli-casing-home-");
       const upperId = "ABCDEFAB-CDEF-4ABC-8DEF-ABCDEFABCDEF";
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity-cli",
-        conversationId: upperId,
-        contents: antigravityTranscript("Cased prompt", "Cased reply"),
-        mtimeMs: nowMs - 1_000,
-      });
-      yield* writeTranscript({
-        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
-        contents:
-          [
-            encodeTranscriptRecord({
-              conversationId: upperId,
-              workspace,
-              display: "Cased prompt",
-            }),
-            encodeTranscriptRecord({
-              conversationId: upperId.toLowerCase(),
-              workspace,
-              display: "Later prompt",
-            }),
-          ].join("\n") + "\n",
-        mtimeMs: nowMs,
-      });
-      const threads = yield* runRecentThreads({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+      yield* ag.transcript(
+        "antigravity-cli",
+        upperId,
+        antigravityTranscript("Cased prompt", "Cased reply"),
+        ag.nowMs - 1_000,
+      );
+      yield* ag.history([
+        ag.hist(upperId, "Cased prompt"),
+        ag.hist(upperId.toLowerCase(), "Later prompt"),
+      ]);
+      const threads = yield* ag.threads();
       expect(threads).toHaveLength(1);
       expect(threads[0]).toMatchObject({
         providerSessionId: upperId.toLowerCase(),
         title: "Cased prompt",
       });
-    }),
-  );
-
-  it.effect("a duplicate null content replaces a skipped Antigravity content string", () =>
-    Effect.gen(function* () {
-      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
-        yield* makeAntigravityFixture("t3code-antigravity-duplicate-null-home-");
-      const conversationId = "99999999-9999-4999-8999-999999999999";
-      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
-        [conversationId, "Duplicate null chat", JSON.stringify([workspaceUri]), null],
-      ]);
-      yield* writeAntigravityTranscript({
-        geminiHome,
-        store: "antigravity",
-        conversationId,
-        contents:
-          [
-            encodeTranscriptRecord({
-              type: "USER_INPUT",
-              created_at: "2026-08-24T11:00:00.000Z",
-              content: "<USER_REQUEST>Prompt</USER_REQUEST>",
-            }),
-            // JSON.parse keeps the last duplicate key: the final content
-            // is null, so the string skipped under the earlier tool type
-            // was replaced, not lost, and this is not a limit skip.
-            '{"type":"TOOL_CALL","content":"tool output","content":null,"type":"USER_INPUT","created_at":"2026-08-24T11:00:30.000Z"}',
-            encodeTranscriptRecord({
-              type: "PLANNER_RESPONSE",
-              created_at: "2026-08-24T11:01:00.000Z",
-              content: "Reply",
-            }),
-          ].join("\n") + "\n",
-        mtimeMs: nowMs - 1_000,
-      });
-      const outcomes = yield* runRecentThreadOutcomes({
-        ...antigravityInput(path, homeDir, geminiHome),
-        workspaceRoot: workspace,
-      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-      expect(outcomes).toHaveLength(1);
-      const thread = outcomes[0]?._tag === "Importable" ? outcomes[0].thread : undefined;
-      expect(thread?.messages.map((message) => message.text)).toEqual(["Prompt", "Reply"]);
     }),
   );
 

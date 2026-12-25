@@ -716,7 +716,21 @@ it.effect("re-import refreshes a source rename but keeps a manual rename", () =>
       });
       return next;
     });
-    expect(yield* (yield* makeImporter(continued)).run).toMatchObject({ skippedCount: 0 });
+    const duplicate = {
+      ...continued[0]!.source,
+      filePath: "/tmp/codex/source-renamed-duplicate.jsonl",
+      title: "Stale duplicate title",
+    };
+    expect(
+      yield* (yield* makeImporter([...continued, { _tag: "Duplicate", source: duplicate }])).run,
+    ).toMatchObject({ skippedCount: 0 });
+    expect(
+      (
+        (yield* runtimeOf(importId(sourceRenamed)))?.runtimePayload as {
+          importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+        }
+      )?.importedTranscripts?.at(-1),
+    ).toMatchObject({ title: "Renamed in source", seenTitle: "Renamed in source" });
 
     const titles = yield* Effect.forEach([sourceRenamed, manualRenamed], (first) =>
       projections
