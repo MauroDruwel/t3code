@@ -1924,6 +1924,12 @@ it.effect("a refreshed transcript whose copy failed retryably retries the native
     yield* fs.truncate(fixture.sourceDatabase, 0);
     expect(yield* fixture.runImport(continued)).toEqual({ importedCount: 0, skippedCount: 0 });
     expect(yield* fixture.readDestinationState).toBe("source snapshot");
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const refreshed = yield* projections.getThreadRecords(fixture.threadId, ["messages"]);
+    expect(refreshed.messages.map((message) => message.text)).toEqual([
+      "Fix it",
+      "Fixed, continued",
+    ]);
     const pending = yield* runtimeOf(fixture.threadId);
     expect(
       (pending?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)

@@ -19,6 +19,7 @@ import {
   DEFAULT_RUNTIME_MODE,
   isRuntimeModeAbove,
 } from "@t3tools/contracts/providerPolicy";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Context from "effect/Context";
@@ -162,6 +163,7 @@ const make = Effect.gen(function* () {
   const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;
+  const nativeCopyLock = yield* KeyedLock.make<string>();
   const importRecentAgentThreads = Effect.fn("importRecentAgentThreadsV2")(function* (
     input: AgentSessionImportInput,
   ) {
@@ -235,10 +237,12 @@ const make = Effect.gen(function* () {
     // appended in import order). A refresh may only replace that title;
     // anything else is a manual rename in T3.
     const previousTitles = new Map<string, string>();
+    const previousSources = new Map<string, (typeof completedSources)[number]>();
     for (const source of completedSources) {
       if (source.provider !== "antigravity" || source.title === undefined) continue;
       const key = `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`;
       previousTitles.set(key, source.title.trim() === "" ? "Untitled thread" : source.title);
+      previousSources.set(key, source);
     }
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
     const importedThreadIds = new Set<ThreadId>();
@@ -316,15 +320,18 @@ const make = Effect.gen(function* () {
           const copyAntigravityState = (refreshExisting: boolean) =>
             thread.source !== "antigravity"
               ? Effect.succeed(true)
-              : importAntigravitySessionState({
-                  stateDir: serverConfig.stateDir,
-                  providerInstanceId: thread.providerInstanceId,
-                  conversationId: thread.nativeSessionId ?? thread.providerSessionId,
-                  sourceFilePath: source.filePath,
-                  sourceFilePaths: thread.nativeStateSourceFilePaths,
-                  destinationCwd: outcome.worktree?.path ?? project.workspaceRoot,
-                  refreshExisting,
-                }).pipe(
+              : importAntigravitySessionState(
+                  {
+                    stateDir: serverConfig.stateDir,
+                    providerInstanceId: thread.providerInstanceId,
+                    conversationId: thread.nativeSessionId ?? thread.providerSessionId,
+                    sourceFilePath: source.filePath,
+                    sourceFilePaths: thread.nativeStateSourceFilePaths,
+                    destinationCwd: outcome.worktree?.path ?? project.workspaceRoot,
+                    refreshExisting,
+                  },
+                  nativeCopyLock,
+                ).pipe(
                   Effect.catch((cause) =>
                     Effect.logWarning(
                       "Could not copy Antigravity session state for native resume; imported history only.",
@@ -388,15 +395,18 @@ const make = Effect.gen(function* () {
                   return "existing" as const;
                 });
                 const finishRefreshed = Effect.fn("AgentSessionImporter.finishRefreshed")(
-                  function* (events: ReadonlyArray<OrchestrationV2DomainEvent> = []) {
-                    // No runs: refresh the snapshot with the history.
-                    // Events and the recorded baseline only land once
-                    // the copy does, so a retryable copy failure cannot
-                    // desync the title baseline from the thread title.
+                  function* (
+                    messageEvents: ReadonlyArray<OrchestrationV2DomainEvent> = [],
+                    titleEv: ReadonlyArray<OrchestrationV2DomainEvent> = [],
+                  ) {
+                    // History lands even if the copy fails retryably;
+                    // only the title and recorded baseline wait for the
+                    // copy, so they cannot desync from the snapshot.
                     copied = yield* copyAntigravityState(true);
+                    if (messageEvents.length > 0) yield* writeAllocated(messageEvents);
                     yield* persistRuntime;
                     if (copied) {
-                      if (events.length > 0) yield* writeAllocated(events);
+                      if (titleEv.length > 0) yield* writeAllocated(titleEv);
                       yield* runtimes.recordImportedTranscript({
                         threadId,
                         source: sourceToRecord,
@@ -446,13 +456,18 @@ const make = Effect.gen(function* () {
                 // A manual rename must not advance the recorded baseline:
                 // recording the new source title would let the next source
                 // rename overwrite the manual title as if it were imported.
+                const previousSource = previousSources.get(
+                  `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`,
+                );
+                const seenOnlySource =
+                  thread.source === "antigravity" &&
+                  previousTitle !== undefined &&
+                  previousSource !== undefined
+                    ? { ...previousSource, title: previousTitle, seenTitle: importedTitle }
+                    : undefined;
                 if (thread.source === "antigravity" && previousTitle !== undefined) {
                   sourceToRecord = {
                     ...source,
-                    // Baseline only advances when the refresh was
-                    // actually applied; an ignored rename (manual
-                    // rename, or runs already exist) is remembered
-                    // as seen so it is not re-read every import.
                     title: titleEvents.length > 0 ? importedTitle : previousTitle,
                     seenTitle: importedTitle,
                   };
@@ -471,7 +486,7 @@ const make = Effect.gen(function* () {
                   );
                   return yield* runs.length > 0 || recorded
                     ? finishExisting(titleEvents)
-                    : finishRefreshed(titleEvents);
+                    : finishRefreshed([], titleEvents);
                 }
                 if (runs.length > 0) {
                   // Turns run here shift positions against a capped transcript window, so match
@@ -488,19 +503,24 @@ const make = Effect.gen(function* () {
                     return left > 0;
                   });
                   if (holdsAll) return yield* finishExisting();
-                  // Record the seen title even when diverged, or an
-                  // ignored rename re-reads the transcript every import.
-                  if (thread.source === "antigravity" && previousTitle !== undefined) {
+                  if (seenOnlySource !== undefined) {
                     yield* runtimes.recordImportedTranscript({
                       threadId,
-                      source: sourceToRecord,
+                      source: seenOnlySource,
                     });
                   }
                   return "thread-diverged" as const;
                 }
-                if (stored.length > thread.messages.length) return "thread-diverged" as const;
+                if (stored.length > thread.messages.length) {
+                  if (seenOnlySource !== undefined) {
+                    yield* runtimes.recordImportedTranscript({
+                      threadId,
+                      source: seenOnlySource,
+                    });
+                  }
+                  return "thread-diverged" as const;
+                }
                 const events = [
-                  ...titleEvents,
                   ...(thread.omittedMessageCount > 0
                     ? [
                         historyTruncatedEvent({
@@ -513,7 +533,7 @@ const make = Effect.gen(function* () {
                   ...changed,
                 ];
                 // Import event ids name a message slot, and a slot's later revisions need their own.
-                return yield* finishRefreshed(events);
+                return yield* finishRefreshed(events, titleEvents);
               }),
             );
             if (current === "existing" && copied) {

@@ -1,7 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- brain copies open with O_NOFOLLOW/O_NONBLOCK, which Effect's FileSystem cannot pass
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
-import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -140,49 +139,56 @@ const tagPlatformError =
 // writes destination-side (ENOSPC/EDQUOT stops the candidate
 // loop), and at most maxBytes are staged; one extra byte is
 // read only to prove overflow, never written.
-const copyFileWithSide = Effect.fnUntraced(function* (from: string, to: string, maxBytes: number) {
+const openRegularFile = (target: string, noFollow: boolean) =>
+  Effect.acquireRelease(
+    Effect.tryPromise({
+      try: async () => {
+        const handle = await NodeFSP.open(
+          target,
+          NodeFS.constants.O_RDONLY |
+            (noFollow ? (NodeFS.constants.O_NOFOLLOW ?? 0) : 0) |
+            (NodeFS.constants.O_NONBLOCK ?? 0),
+        );
+        try {
+          if (!(await handle.stat()).isFile()) {
+            throw importError("Refusing unsupported Antigravity session entry", target);
+          }
+        } catch (cause) {
+          await handle.close();
+          throw cause;
+        }
+        return handle;
+      },
+      catch: (cause) =>
+        isImportError(cause)
+          ? cause
+          : cause instanceof Error && "code" in cause && cause.code === "ELOOP"
+            ? importError("Refusing Antigravity session symbolic link", target)
+            : importError(
+                "Could not copy the Antigravity session state",
+                target,
+                true,
+                cause,
+                "source",
+              ),
+    }),
+    (handle) => Effect.promise(() => handle.close().catch(() => undefined)),
+  );
+
+const copyFileWithSide = Effect.fnUntraced(function* (
+  from: string,
+  to: string,
+  maxBytes: number,
+  buffer: Buffer,
+) {
   const fs = yield* FileSystem.FileSystem;
   yield* Effect.scoped(
     Effect.gen(function* () {
-      const source = yield* Effect.acquireRelease(
-        Effect.tryPromise({
-          try: async () => {
-            const handle = await NodeFSP.open(
-              from,
-              NodeFS.constants.O_RDONLY |
-                (NodeFS.constants.O_NOFOLLOW ?? 0) |
-                (NodeFS.constants.O_NONBLOCK ?? 0),
-            );
-            try {
-              if (!(await handle.stat()).isFile()) {
-                throw importError("Refusing unsupported Antigravity session entry", from);
-              }
-            } catch (cause) {
-              await handle.close();
-              throw cause;
-            }
-            return handle;
-          },
-          catch: (cause) =>
-            isImportError(cause)
-              ? cause
-              : cause instanceof Error && "code" in cause && cause.code === "ELOOP"
-                ? importError("Refusing Antigravity session symbolic link", from)
-                : importError(
-                    "Could not copy the Antigravity session state",
-                    from,
-                    true,
-                    cause,
-                    "source",
-                  ),
-        }),
-        (handle) => Effect.promise(() => handle.close().catch(() => undefined)),
-      );
+      const source = yield* openRegularFile(from, true);
       const destination = yield* fs
         .open(to, { flag: "w", mode: 0o600 })
         .pipe(tagPlatformError("destination", to));
       let copied = 0;
-      const buffer = Buffer.alloc(1024 * 1024);
       while (copied <= maxBytes) {
         const { bytesRead } = yield* Effect.tryPromise({
           try: () =>
@@ -220,36 +226,7 @@ const readMetadataBounded = Effect.fnUntraced(function* (source: string) {
     Effect.gen(function* () {
       // O_NONBLOCK + isFile: a FIFO swapped in after stat must not
       // hang the copy. Source links still follow (own profile).
-      const file = yield* Effect.acquireRelease(
-        Effect.tryPromise({
-          try: async () => {
-            const handle = await NodeFSP.open(
-              source,
-              NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0),
-            );
-            try {
-              if (!(await handle.stat()).isFile()) {
-                throw importError("Refusing unsupported Antigravity session entry", source);
-              }
-            } catch (cause) {
-              await handle.close();
-              throw cause;
-            }
-            return handle;
-          },
-          catch: (cause) =>
-            isImportError(cause)
-              ? cause
-              : importError(
-                  "Could not copy the Antigravity session state",
-                  source,
-                  true,
-                  cause,
-                  "source",
-                ),
-        }),
-        (handle) => Effect.promise(() => handle.close().catch(() => undefined)),
-      );
+      const file = yield* openRegularFile(source, false);
       const chunks: Array<Uint8Array> = [];
       let total = 0;
       while (total <= MAX_METADATA_READ_BYTES) {
@@ -351,11 +328,15 @@ const chmodPrivate = Effect.fnUntraced(function* (target: string, mode: number) 
 const ensureDirectoryPath = Effect.fnUntraced(function* (input: {
   readonly root: string;
   readonly segments: ReadonlyArray<string>;
+  // Shared parents (providers/antigravity) keep their permissions;
+  // only the instance profile directory downward is tightened.
+  readonly privateFromIndex?: number;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   let current = input.root;
-  for (const segment of input.segments) {
+  for (const [index, segment] of input.segments.entries()) {
+    const tighten = index >= (input.privateFromIndex ?? 0);
     current = path.join(current, segment);
     const info = yield* lstatOptional(current).pipe(tagPlatformError("destination", current));
     if (Option.isNone(info)) {
@@ -375,7 +356,9 @@ const ensureDirectoryPath = Effect.fnUntraced(function* (input: {
           "destination",
         );
       }
-      yield* chmodPrivate(current, 0o700).pipe(tagPlatformError("destination", current));
+      if (tighten) {
+        yield* chmodPrivate(current, 0o700).pipe(tagPlatformError("destination", current));
+      }
       continue;
     }
     if (info.value.type === "SymbolicLink") {
@@ -395,7 +378,9 @@ const ensureDirectoryPath = Effect.fnUntraced(function* (input: {
       );
     }
     // mkdir mode leaves existing directories unchanged; tighten them too.
-    yield* chmodPrivate(current, 0o700).pipe(tagPlatformError("destination", current));
+    if (tighten) {
+      yield* chmodPrivate(current, 0o700).pipe(tagPlatformError("destination", current));
+    }
   }
   return current;
 });
@@ -720,7 +705,7 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
         for (const { to } of previous) {
           const livePiece = yield* lstatOptional(to).pipe(tagPlatformError("destination", to));
           const expectedType = to === liveBrain ? "Directory" : "File";
-          if (Option.isSome(livePiece) && livePiece.value.type !== expectedType) {
+          if (Option.isNone(livePiece) || livePiece.value.type !== expectedType) {
             missingPiece = true;
           }
         }
@@ -866,6 +851,7 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
   // never exceeds the entry budget. The brain root is level 1 of 32,
   // so depth 31 fits and depth 32 refuses before queueing.
   yield* chargeNativeCopy(input.budget, { bytes: 0, entries: 1, path: input.source });
+  const copyBuffer = Buffer.alloc(64 * 1024);
   const pending: Array<{
     readonly source: string;
     readonly destination: string;
@@ -879,18 +865,40 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
     yield* chmodPrivate(current.destination, 0o700).pipe(
       tagPlatformError("destination", current.destination),
     );
-    const entries = yield* fs
-      .readDirectoryEntries(current.source)
-      .pipe(tagPlatformError("source", current.source));
-    if (entries.length > input.budget.entriesRemaining) {
+    // Stream names with a hard stop past the entry budget instead of
+    // buffering a whole directory before checking its width.
+    const entryNames = yield* Effect.tryPromise({
+      try: async () => {
+        const names: Array<string> = [];
+        const directory = await NodeFSP.opendir(current.source);
+        try {
+          for await (const entry of directory) {
+            names.push(entry.name);
+            if (names.length > input.budget.entriesRemaining) break;
+          }
+        } finally {
+          await directory.close().catch(() => undefined);
+        }
+        return names;
+      },
+      catch: (cause) =>
+        importError(
+          "Could not copy the Antigravity session state",
+          current.source,
+          true,
+          cause,
+          "source",
+        ),
+    });
+    if (entryNames.length > input.budget.entriesRemaining) {
       return yield* refuse(
         "Antigravity session state exceeds the native copy entry budget",
         current.source,
       );
     }
-    for (const entry of entries) {
-      const from = path.join(current.source, entry.name);
-      const to = path.join(current.destination, entry.name);
+    for (const entryName of entryNames) {
+      const from = path.join(current.source, entryName);
+      const to = path.join(current.destination, entryName);
       const info = yield* fs.lstat(from).pipe(tagPlatformError("source", from));
       if (info.type === "SymbolicLink") {
         return yield* refuse("Refusing Antigravity session symbolic link", from);
@@ -920,6 +928,7 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
           from,
           to,
           Math.min(MAX_NATIVE_COPY_FILE_BYTES, chargedBytes + input.budget.bytesRemaining),
+          copyBuffer,
         );
         // Charge any staged growth the stream allowed (the recheck
         // also guards a staged file changed after the copy) so the
@@ -1055,7 +1064,8 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
     );
     if (
       profileRelative.length === 0 ||
-      profileRelative.startsWith("..") ||
+      profileRelative === ".." ||
+      profileRelative.startsWith(`..${path.sep}`) ||
       path.isAbsolute(profileRelative)
     ) {
       return yield* refuse(
@@ -1069,19 +1079,23 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
     const profileRoot = yield* ensureDirectoryPath({
       root: stateDirRoot,
       segments: profileSegments,
+      privateFromIndex: 2,
     });
     const acpSegments = [...profileSegments, "antigravity-acp"];
     const acpDirectory = yield* ensureDirectoryPath({
       root: stateDirRoot,
       segments: acpSegments,
+      privateFromIndex: 2,
     });
     const conversationsDirectory = yield* ensureDirectoryPath({
       root: stateDirRoot,
       segments: [...acpSegments, "conversations"],
+      privateFromIndex: 2,
     });
     const brainDirectory = yield* ensureDirectoryPath({
       root: stateDirRoot,
       segments: [...acpSegments, "brain"],
+      privateFromIndex: 2,
     });
     yield* refuseDestinationSymlinks(profileRoot, destinationId);
     // Crash recovery runs even when no source copy can be copied
@@ -1522,7 +1536,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
                     ),
                   );
                   if (renamed) restored.push(entry);
-                  else restoreFailed = true;
+                  else {
+                    restoreFailed = true;
+                    break;
+                  }
                 }
                 if (restoreFailed) {
                   // Keep the whole previous snapshot recoverable:
@@ -1588,14 +1605,21 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
 type AntigravitySessionImportInput = Parameters<typeof importAntigravitySessionStateUnlocked>[0];
 
 // Concurrent imports of one conversation serialize; others copy in
-// parallel. The importer also holds its thread lock across the copy
-// (bounded above), so dispatch waits: that keeps a T3 turn from
-// advancing the snapshot mid-install. One lock for all importers.
-const nativeCopyLock = Effect.runSync(KeyedLock.make<string>());
-
-export const importAntigravitySessionState = (input: AntigravitySessionImportInput) =>
-  nativeCopyLock.withLock(
-    `${NodePath.resolve(input.stateDir)}\0${input.providerInstanceId}\0${input.conversationId.toLowerCase()}`,
+// parallel. The importer owns the lock and also holds its thread lock
+// across the copy (bounded above), so dispatch waits: that keeps a T3
+// turn from advancing the snapshot mid-install.
+export const importAntigravitySessionState = Effect.fn("importAntigravitySessionState")(function* (
+  input: AntigravitySessionImportInput,
+  lock?: KeyedLock.KeyedLock<string>,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const nativeCopyLock = lock ?? (yield* KeyedLock.make<string>());
+  const canonicalStateDir = yield* fs
+    .realPath(input.stateDir)
+    .pipe(Effect.orElseSucceed(() => path.resolve(input.stateDir)));
+  return yield* nativeCopyLock.withLock(
+    `${canonicalStateDir}\0${input.providerInstanceId}\0${input.conversationId.toLowerCase()}`,
     importAntigravitySessionStateUnlocked(input).pipe(
       // Filesystem failures are transient or fixable: typed, retryable.
       // Anything untagged reaching here is outside the candidate loop
@@ -1616,3 +1640,4 @@ export const importAntigravitySessionState = (input: AntigravitySessionImportInp
       ),
     ),
   );
+});

@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqlite from "node:sqlite";
 import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ByteSize from "effect/ByteSize";
 import * as Cause from "effect/Cause";
@@ -95,15 +96,19 @@ const makeFixture = Effect.fn(function* () {
   const destinationBrain = path.join(acpDirectory, "brain", conversationId);
   const destinationMetadata = path.join(acpDirectory, "conversations", `${conversationId}.meta`);
   const destinationCwd = path.join(root, "workspace");
+  const nativeCopyLock = yield* KeyedLock.make<string>();
   const importState = (refreshExisting: boolean) =>
-    importAntigravitySessionState({
-      stateDir,
-      providerInstanceId,
-      conversationId,
-      sourceFilePath: transcriptPath,
-      destinationCwd,
-      refreshExisting,
-    });
+    importAntigravitySessionState(
+      {
+        stateDir,
+        providerInstanceId,
+        conversationId,
+        sourceFilePath: transcriptPath,
+        destinationCwd,
+        refreshExisting,
+      },
+      nativeCopyLock,
+    );
 
   expect(yield* importState(false)).toBe(true);
   expect(yield* readNativeState(destinationDatabase)).toBe("previous snapshot");
@@ -843,22 +848,17 @@ it.effect("a brain wider than the entry budget refuses before queueing its direc
     const path = yield* Path.Path;
     const fixture = yield* makeFixture();
     const sourceBrain = path.join(fixture.sourceStore, "brain", conversationId);
-    // Report a brain root wider than the whole entry budget without
-    // creating ten thousand directories: the copy must charge the
-    // width up front instead of queueing every subdirectory first and
-    // creating staged directories until the budget runs out.
+    // A brain root wider than the whole entry budget: the copy must
+    // stop streaming names past the budget instead of queueing every
+    // subdirectory and creating staged directories until it runs out.
+    yield* Effect.forEach(
+      Array.from({ length: 10_001 }, (_, index) => index),
+      (index) => fs.makeDirectory(path.join(sourceBrain, `dir-${index}`)),
+      { concurrency: 64, discard: true },
+    );
     let stagedBrainDirectories = 0;
     const wideFs = {
       ...fs,
-      readDirectoryEntries: (directory: string) =>
-        directory === sourceBrain
-          ? Effect.succeed(
-              Array.from({ length: 10_001 }, (_, index) => ({
-                name: `dir-${index}`,
-                type: "Directory" as const,
-              })),
-            )
-          : fs.readDirectoryEntries(directory),
       makeDirectory: (
         directory: string,
         options?: { readonly recursive?: boolean; readonly mode?: number | undefined },
