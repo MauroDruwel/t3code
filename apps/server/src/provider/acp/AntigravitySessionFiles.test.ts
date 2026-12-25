@@ -44,11 +44,8 @@ function writeNativeSessionDb(dbPath: string, blob?: Uint8Array) {
   const database = new NodeSqlite.DatabaseSync(dbPath);
   try {
     database.exec("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)");
-    if (blob !== undefined) {
-      database
-        .prepare("INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)")
-        .run("main", blob);
-    }
+    if (blob !== undefined)
+      database.prepare("INSERT INTO trajectory_metadata_blob VALUES (?, ?)").run("main", blob);
   } finally {
     database.close();
   }
@@ -72,9 +69,8 @@ const makeNativeSessionFixture = Effect.fn("makeNativeSessionFixture")(function*
   const base = path.join(conversations, sessionId);
   const annotationFile = path.join(annotations, `${sessionId}.pbtxt`);
 
-  yield* fs.makeDirectory(conversations, { recursive: true });
-  yield* fs.makeDirectory(annotations, { recursive: true });
-  yield* fs.makeDirectory(brain, { recursive: true });
+  for (const dir of [conversations, annotations, brain])
+    yield* fs.makeDirectory(dir, { recursive: true });
 
   const blob = input.corruptBlob
     ? Uint8Array.from([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
@@ -83,13 +79,41 @@ const makeNativeSessionFixture = Effect.fn("makeNativeSessionFixture")(function*
         workspaceUris: input.workspacePaths.map((entry) => NodeURL.pathToFileURL(entry).href),
       });
   writeNativeSessionDb(`${base}.db`, blob);
-  yield* fs.writeFileString(`${base}.db-wal`, "wal");
-  yield* fs.writeFileString(`${base}.db-shm`, "shm");
-  yield* fs.writeFileString(path.join(brain, "output.txt"), "artifact");
-  yield* fs.writeFileString(annotationFile, "annotation");
+  for (const [file, contents] of [
+    [`${base}.db-wal`, "wal"],
+    [`${base}.db-shm`, "shm"],
+    [path.join(brain, "output.txt"), "artifact"],
+    [annotationFile, "annotation"],
+  ] as const)
+    yield* fs.writeFileString(file, contents);
 
   return { root, profileDirectory, base, brain, annotationFile, sessionId };
 });
+
+type Fixture = Effect.Success<ReturnType<typeof makeNativeSessionFixture>>;
+const sessionFiles = (fixture: Fixture) => [
+  `${fixture.base}.db`,
+  fixture.brain,
+  fixture.annotationFile,
+];
+const expectExists = Effect.fn(function* (entries: ReadonlyArray<readonly [string, boolean]>) {
+  const fs = yield* FileSystem.FileSystem;
+  for (const [entry, exists] of entries) expect(yield* fs.exists(entry)).toBe(exists);
+});
+const expectSessionKept = (fixture: Fixture) =>
+  expectExists(sessionFiles(fixture).map((file) => [file, true] as const));
+const removeSession = (fixture: Fixture, cwd: string) =>
+  removeAntigravitySessionFiles({
+    profileDirectory: fixture.profileDirectory,
+    sessionId: fixture.sessionId,
+    cwd,
+  });
+const belongsElsewhere = (fixture: Fixture, cwd: string, sessionId = fixture.sessionId) =>
+  antigravitySessionBelongsToOtherWorkspace({
+    profileDirectory: fixture.profileDirectory,
+    sessionId,
+    cwd,
+  });
 
 it.layer(NodeServices.layer)("removeAntigravitySessionFiles", (it) => {
   it.effect(
@@ -104,18 +128,16 @@ it.layer(NodeServices.layer)("removeAntigravitySessionFiles", (it) => {
           workspacePaths: [realCwd, cwd],
         });
 
-        yield* removeAntigravitySessionFiles({
-          profileDirectory: fixture.profileDirectory,
-          sessionId: fixture.sessionId,
-          cwd,
-        });
+        yield* removeSession(fixture, cwd);
 
-        expect(yield* fs.exists(`${fixture.base}.db`)).toBe(false);
-        expect(yield* fs.exists(`${fixture.base}.db-wal`)).toBe(false);
-        expect(yield* fs.exists(`${fixture.base}.db-shm`)).toBe(false);
-        expect(yield* fs.exists(fixture.brain)).toBe(false);
-        expect(yield* fs.exists(fixture.annotationFile)).toBe(false);
-        expect(yield* fs.exists(path.dirname(fixture.base))).toBe(true);
+        yield* expectExists([
+          [`${fixture.base}.db`, false],
+          [`${fixture.base}.db-wal`, false],
+          [`${fixture.base}.db-shm`, false],
+          [fixture.brain, false],
+          [fixture.annotationFile, false],
+          [path.dirname(fixture.base), true],
+        ]);
       }),
   );
 
@@ -124,19 +146,10 @@ it.layer(NodeServices.layer)("removeAntigravitySessionFiles", (it) => {
       const fs = yield* FileSystem.FileSystem;
       const projectCwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-project-" });
       const helperCwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-helper-" });
-      const fixture = yield* makeNativeSessionFixture({
-        workspacePaths: [projectCwd],
-      });
+      const fixture = yield* makeNativeSessionFixture({ workspacePaths: [projectCwd] });
 
-      yield* removeAntigravitySessionFiles({
-        profileDirectory: fixture.profileDirectory,
-        sessionId: fixture.sessionId,
-        cwd: helperCwd,
-      });
-
-      expect(yield* fs.exists(`${fixture.base}.db`)).toBe(true);
-      expect(yield* fs.exists(fixture.brain)).toBe(true);
-      expect(yield* fs.exists(fixture.annotationFile)).toBe(true);
+      yield* removeSession(fixture, helperCwd);
+      yield* expectSessionKept(fixture);
     }),
   );
 
@@ -149,15 +162,8 @@ it.layer(NodeServices.layer)("removeAntigravitySessionFiles", (it) => {
         workspacePaths: [helperCwd, attachmentsDir],
       });
 
-      yield* removeAntigravitySessionFiles({
-        profileDirectory: fixture.profileDirectory,
-        sessionId: fixture.sessionId,
-        cwd: helperCwd,
-      });
-
-      expect(yield* fs.exists(`${fixture.base}.db`)).toBe(true);
-      expect(yield* fs.exists(fixture.brain)).toBe(true);
-      expect(yield* fs.exists(fixture.annotationFile)).toBe(true);
+      yield* removeSession(fixture, helperCwd);
+      yield* expectSessionKept(fixture);
     }),
   );
 });
@@ -172,65 +178,47 @@ it.layer(NodeServices.layer)("antigravitySessionBelongsToOtherWorkspace", (it) =
       const fixture = yield* makeNativeSessionFixture({
         workspacePaths: [checkout, attachmentsDir],
       });
-      const belongsElsewhere = (cwd: string) =>
-        antigravitySessionBelongsToOtherWorkspace({
-          profileDirectory: fixture.profileDirectory,
-          sessionId: fixture.sessionId,
-          cwd,
-        });
+      expect(yield* belongsElsewhere(fixture, checkout)).toBe(false);
+      expect(yield* belongsElsewhere(fixture, worktree)).toBe(true);
 
-      expect(yield* belongsElsewhere(checkout)).toBe(false);
-      expect(yield* belongsElsewhere(worktree)).toBe(true);
-
-      // Metadata inside a copied database keeps the source casing
-      // while the installed name and caller use the lowercased id,
-      // and the reverse: either casing must still match.
-      const upperMetadata = yield* makeNativeSessionFixture({
-        workspacePaths: [checkout],
-        metadataSessionId: SESSION_ID.toUpperCase(),
-      });
-      expect(
-        yield* antigravitySessionBelongsToOtherWorkspace({
-          profileDirectory: upperMetadata.profileDirectory,
+      // Either id casing must match (copied metadata vs installed name),
+      // and any UUID version gets the check: a v7 id recorded for
+      // another workspace is not silently treated as ours.
+      const version7Id = "047c62f6-607b-74db-bfbe-f83b67e9e8b1";
+      const cases = [
+        {
+          fixture: yield* makeNativeSessionFixture({
+            workspacePaths: [checkout],
+            metadataSessionId: SESSION_ID.toUpperCase(),
+          }),
           sessionId: SESSION_ID,
           cwd: worktree,
-        }),
-      ).toBe(true);
-      const upperCaller = yield* makeNativeSessionFixture({
-        sessionId: SESSION_ID.toUpperCase(),
-        workspacePaths: [checkout],
-        metadataSessionId: SESSION_ID,
-      });
-      expect(
-        yield* antigravitySessionBelongsToOtherWorkspace({
-          profileDirectory: upperCaller.profileDirectory,
+          expected: true,
+        },
+        {
+          fixture: yield* makeNativeSessionFixture({
+            sessionId: SESSION_ID.toUpperCase(),
+            workspacePaths: [checkout],
+            metadataSessionId: SESSION_ID,
+          }),
           sessionId: SESSION_ID.toUpperCase(),
           cwd: worktree,
-        }),
-      ).toBe(true);
-
-      // Any UUID version gets the workspace check, matching the
-      // import/protocol id checks: a v7 conversation id recorded
-      // for another workspace is not silently treated as ours.
-      const version7Id = "047c62f6-607b-74db-bfbe-f83b67e9e8b1";
-      const version7 = yield* makeNativeSessionFixture({
-        sessionId: version7Id,
-        workspacePaths: [checkout],
-      });
-      expect(
-        yield* antigravitySessionBelongsToOtherWorkspace({
-          profileDirectory: version7.profileDirectory,
+          expected: true,
+        },
+        {
+          fixture: yield* makeNativeSessionFixture({
+            sessionId: version7Id,
+            workspacePaths: [checkout],
+          }),
           sessionId: version7Id,
           cwd: worktree,
-        }),
-      ).toBe(true);
-      expect(
-        yield* antigravitySessionBelongsToOtherWorkspace({
-          profileDirectory: version7.profileDirectory,
-          sessionId: version7Id,
-          cwd: checkout,
-        }),
-      ).toBe(false);
+          expected: true,
+        },
+      ];
+      for (const { fixture: entry, sessionId, cwd, expected } of cases)
+        expect(yield* belongsElsewhere(entry, cwd, sessionId)).toBe(expected);
+      const version7 = cases[2]!.fixture;
+      expect(yield* belongsElsewhere(version7, checkout, version7Id)).toBe(false);
     }),
   );
 });
