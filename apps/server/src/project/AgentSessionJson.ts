@@ -47,24 +47,20 @@ export class TranscriptJsonLimitError extends Schema.TaggedError<TranscriptJsonL
   { message: Schema.String },
 ) {}
 
-// A dropped record is still tokenized so onTopLevelString can report a
-// type field that follows the oversized value, but nothing is assembled
-// and reported values are capped: a longer value is not reported at all.
+// Dropped records stay tokenized so a later type field is still reported; values are capped, longer
+// ones unreported.
 const MAX_DROPPED_VALUE_CHARS = 4096;
 
 export function createTranscriptJsonReader(
-  // Returning false drops the record being assembled: the reader stops
-  // assembling it and finish() is undefined.
+  // Returning false drops the record; finish() is then undefined.
   reserve: (bytes: number) => boolean | void,
   selectPath: (path: JsonPath, kind: JsonValueKind) => boolean,
   options?: {
     readonly maxDepth?: number;
     // Reports each selected top-level string field as soon as it ends, before the record does.
     readonly onTopLevelString?: (key: string, value: string) => void;
-    // Reports a top-level string field whose key (undefined) or value was
-    // cut by the reserve budget, so it will never be reported above. The
-    // caller cannot tell what the field was, unlike a field dropped under
-    // the dropped-record cap, which is provably too long to match.
+    // Reports a top-level string cut by the reserve budget (key undefined if the key was cut),
+    // unlike a cap-dropped field, which is provably too long to match.
     readonly onTopLevelStringDropped?: (key: string | undefined) => void;
   },
 ) {
@@ -78,8 +74,7 @@ export function createTranscriptJsonReader(
   const assembler = new Assembler();
   let key: string | null = null;
   let keySelected = false;
-  // The retained key is only a prefix (or a suffix, if it were reset):
-  // it must never be reported as a field name like "type".
+  // Retained key is only a prefix; never report it as a field name like "type".
   let keyTruncated = false;
   let value = "";
   let valueTruncated = false;
@@ -90,20 +85,18 @@ export function createTranscriptJsonReader(
 
   const assemble = (token: Token) => {
     if (dropped) {
-      // Track only the current string value, capped, for onTopLevelString.
       if (token.name === "startString") {
         value = "";
         valueTruncated = false;
       } else if (token.name === "stringChunk") {
-        // Once truncated the value is never reported, so stop appending:
-        // a later chunk must not rebuild a suffix that looks complete.
-        if (valueTruncated) {
-          // Already past the cap; retain nothing more.
-        } else if (value.length + token.value.length > MAX_DROPPED_VALUE_CHARS) {
-          valueTruncated = true;
-          value = "";
-        } else {
-          value += token.value;
+        // Once truncated, stop appending: a later chunk must not rebuild a complete-looking suffix.
+        if (!valueTruncated) {
+          if (value.length + token.value.length > MAX_DROPPED_VALUE_CHARS) {
+            valueTruncated = true;
+            value = "";
+          } else {
+            value += token.value;
+          }
         }
       }
       return;
@@ -117,20 +110,17 @@ export function createTranscriptJsonReader(
       dropped = true;
       value = "";
       valueTruncated = true;
-      // A budget drop inside a selected top-level string loses that
-      // field, except at endString: selectToken already reported the
-      // complete value, unless it was truncated and never reported.
-      const parent = stack[0];
+      // A budget drop loses a selected top-level string, except at endString where selectToken
+      // already reported it (unless truncated).
+      const topKey = topLevelKey();
       if (
         selectedValue &&
-        stack.length === 1 &&
-        typeof parent?.key === "string" &&
-        !parent.keyTruncated &&
+        topKey !== undefined &&
         (token.name === "startString" ||
           token.name === "stringChunk" ||
           (token.name === "endString" && valueWasTruncated))
       ) {
-        options?.onTopLevelStringDropped?.(parent.key);
+        options?.onTopLevelStringDropped?.(topKey);
       }
       return;
     }
@@ -145,11 +135,11 @@ export function createTranscriptJsonReader(
         value += token.value;
         break;
       case "endString":
-        assembler.consume({ name: "stringValue", value });
-        value = "";
-        break;
       case "endNumber":
-        assembler.consume({ name: "numberValue", value });
+        assembler.consume({
+          name: token.name === "endString" ? "stringValue" : "numberValue",
+          value,
+        });
         value = "";
         break;
       default:
@@ -164,6 +154,12 @@ export function createTranscriptJsonReader(
     selected: boolean;
   }> = [];
   let selectedValue = false;
+  const topLevelKey = (): string | undefined => {
+    const parent = stack[0];
+    return stack.length === 1 && typeof parent?.key === "string" && !parent.keyTruncated
+      ? parent.key
+      : undefined;
+  };
   const startValue = (kind: JsonValueKind) => {
     const parent = stack.at(-1);
     const path = parent?.selected ? [...parent.path, parent.key] : [];
@@ -212,15 +208,9 @@ export function createTranscriptJsonReader(
       case "endString":
       case "endNumber":
         if (selectedValue) {
-          const parent = stack[0];
-          if (
-            token.name === "endString" &&
-            stack.length === 1 &&
-            typeof parent?.key === "string" &&
-            !parent.keyTruncated &&
-            !valueTruncated
-          ) {
-            options?.onTopLevelString?.(parent.key, value);
+          const topKey = topLevelKey();
+          if (token.name === "endString" && topKey !== undefined && !valueTruncated) {
+            options?.onTopLevelString?.(topKey, value);
           }
           assemble(token);
         }
@@ -260,15 +250,12 @@ export function createTranscriptJsonReader(
               if (key.length + token.value.length <= MAX_DROPPED_VALUE_CHARS) {
                 key += token.value;
               } else {
-                // Past the cap the rest of the key is unseen, so the
-                // retained prefix cannot be trusted as a field name.
+                // Past the cap the key remainder is unseen; the prefix is not a trusted field name.
                 keyTruncated = true;
               }
             } else if (reserve(token.value.length * 2) === false) {
-              // Keep scanning for a later type field, but this key is
-              // incomplete: a later chunk must not pose as the whole key,
-              // and the unseen remainder could complete any field name,
-              // so a top-level key cut here is reported as unknown.
+              // Keep scanning for a later type, but report this cut top-level key as unknown: its
+              // remainder could complete any field name.
               dropped = true;
               keyTruncated = true;
               if (stack.length === 1) options?.onTopLevelStringDropped?.(undefined);
