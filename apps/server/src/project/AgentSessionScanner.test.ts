@@ -1524,6 +1524,81 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     }),
   );
 
+  it.effect("does not re-import CLI chats whose title trims after the grapheme cut", () =>
+    Effect.gen(function* () {
+      const { path, nowMs, homeDir, workspace, geminiHome } = yield* makeAntigravityFixture(
+        "t3code-antigravity-cli-title-home-",
+      );
+      const trailingId = "11111111-1111-4111-8111-111111111111";
+      const cutOnSpaceId = "22222222-2222-4222-8222-222222222222";
+      for (const [conversationId, prompt, mtimeMs] of [
+        [trailingId, "Trailing prompt", nowMs - 1_000],
+        [cutOnSpaceId, "Cut prompt", nowMs - 2_000],
+      ] as const) {
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity-cli",
+          conversationId,
+          contents: antigravityTranscript(prompt, `${prompt} reply`),
+          mtimeMs,
+        });
+      }
+      yield* writeTranscript({
+        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+        contents:
+          [
+            // Trailing spaces on the first line survive the whole-display
+            // trim and the grapheme cut; only a trim after the cut removes
+            // them, matching the stored imported title.
+            encodeTranscriptRecord({
+              conversationId: trailingId,
+              workspace,
+              display: "Trailing title   \nmore detail",
+            }),
+            // The 100th grapheme is a space, so the cut title ends in one.
+            encodeTranscriptRecord({
+              conversationId: cutOnSpaceId,
+              workspace,
+              display: `${"x".repeat(99)} and then some`,
+            }),
+          ].join("\n") + "\n",
+        mtimeMs: nowMs,
+      });
+
+      const input = antigravityInput(path, homeDir, geminiHome);
+      const { first, second } = yield* Effect.gen(function* () {
+        const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+        const first = Array.from(yield* scanner.recentThreads(workspace).pipe(Stream.runCollect));
+        const completed = first.flatMap((outcome) =>
+          outcome._tag === "Importable" ? [outcome.source] : [],
+        );
+        const second = Array.from(
+          yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
+        );
+        return { first, second };
+      }).pipe(
+        Effect.provide(layerScannerTest(input)),
+        Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      );
+
+      expect(
+        Object.fromEntries(
+          first.flatMap((outcome) =>
+            outcome._tag === "Importable"
+              ? [[outcome.thread.providerSessionId, outcome.thread.title]]
+              : [],
+          ),
+        ),
+      ).toEqual({
+        [trailingId]: "Trailing title",
+        [cutOnSpaceId]: "x".repeat(99),
+      });
+      // Neither title changed, so the completed copies stay imported
+      // instead of re-importing on every scan.
+      expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported", "AlreadyImported"]);
+    }),
+  );
+
   it.effect("dedupes Antigravity UUID casing and keeps a title from an older copy", () =>
     Effect.gen(function* () {
       const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
@@ -1685,7 +1760,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     }),
   );
 
-  it.effect("caps speculative Antigravity records at the history budget", () =>
+  it.effect("drops an oversized speculative Antigravity record and imports the rest", () =>
     Effect.gen(function* () {
       const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
         yield* makeAntigravityFixture("t3code-antigravity-speculative-home-");
@@ -1694,8 +1769,9 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         [conversationId, "Speculative chat", JSON.stringify([workspaceUri]), null],
       ]);
       // Content before type is assembled before the record can be dropped
-      // as a tool call. 17 MiB of it charges over the 32 MiB budget, so
-      // the copy is a counted limit skip instead of importing.
+      // as a tool call. Over 32 MiB of it cannot fit the history budget,
+      // so that one record is dropped and the visible conversation around
+      // it still imports instead of the whole copy being a limit skip.
       yield* writeAntigravityTranscript({
         geminiHome,
         store: "antigravity",
@@ -1707,7 +1783,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
               created_at: "2026-08-24T11:00:00.000Z",
               content: "<USER_REQUEST>Prompt</USER_REQUEST>",
             }),
-            JSON.stringify({ content: "x".repeat(17 * 1024 * 1024), type: "TOOL_CALL" }),
+            JSON.stringify({ content: "x".repeat(33 * 1024 * 1024), type: "TOOL_CALL" }),
             encodeTranscriptRecord({
               type: "PLANNER_RESPONSE",
               created_at: "2026-08-24T11:01:00.000Z",
@@ -1721,7 +1797,13 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         ...antigravityInput(path, homeDir, geminiHome),
         workspaceRoot: workspace,
       }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
-      expect(outcomes).toEqual([{ _tag: "Skipped", reason: "limit" }]);
+      expect(outcomes).toHaveLength(1);
+      expect(outcomes[0]).toMatchObject({
+        _tag: "Importable",
+        thread: { title: "Speculative chat" },
+      });
+      const thread = outcomes[0]?._tag === "Importable" ? outcomes[0].thread : undefined;
+      expect(thread?.messages.map((message) => message.text)).toEqual(["Prompt", "Reply"]);
     }),
   );
 

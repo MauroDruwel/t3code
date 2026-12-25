@@ -55,6 +55,21 @@ describe("transcript JSON projection", () => {
     );
   });
 
+  it("drops the record when reserve returns false", () => {
+    let used = 0;
+    const reader = createTranscriptJsonReader(
+      (bytes) => {
+        used += bytes;
+        return used <= 100;
+      },
+      () => true,
+    );
+    reader.write(`{"content":"${"x".repeat(200)}`);
+    // The rest of the dropped record is ignored, however it is chunked.
+    reader.write('","type":"TOOL_CALL"}');
+    expect(reader.finish()).toBeUndefined();
+  });
+
   it("does not charge keys in unselected objects", () => {
     const unselected = Object.fromEntries(
       Array.from({ length: 80 }, (_, index) => [`key-${index}-${"x".repeat(80)}`, null]),
