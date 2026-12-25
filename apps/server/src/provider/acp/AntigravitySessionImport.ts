@@ -215,7 +215,7 @@ const copyFileWithSide = Effect.fnUntraced(function* (
 const readMetadataBounded = Effect.fnUntraced(function* (source: string) {
   return yield* Effect.scoped(
     Effect.gen(function* () {
-      const file = yield* openRegularFile(source, false);
+      const file = yield* openRegularFile(source, true);
       const buffer = Buffer.alloc(MAX_METADATA_READ_BYTES + 1);
       let total = 0;
       while (total <= MAX_METADATA_READ_BYTES) {
@@ -257,11 +257,22 @@ const existingPath = Effect.fnUntraced(function* (input: {
   readonly segments: ReadonlyArray<string>;
   readonly kind: "file" | "directory";
   readonly side?: "source" | "destination" | undefined;
+  readonly noFollow?: boolean | undefined;
 }) {
   const path = yield* Path.Path;
   const target = path.join(input.root, ...input.segments);
-  const info = yield* statOptional(target).pipe(tagPlatformError(input.side ?? "source", target));
+  const info = yield* (input.noFollow ? lstatOptional : statOptional)(target).pipe(
+    tagPlatformError(input.side ?? "source", target),
+  );
   if (Option.isNone(info)) return Option.none<string>();
+  if (input.noFollow && info.value.type === "SymbolicLink") {
+    return yield* refuse(
+      "Refusing Antigravity session symbolic link",
+      target,
+      false,
+      input.side ?? "source",
+    );
+  }
   const expectedType = input.kind === "file" ? "File" : "Directory";
   if (info.value.type !== expectedType) {
     return yield* refuse(
@@ -318,6 +329,36 @@ const resolveProfileSegments = Effect.fnUntraced(function* (
     );
   }
   return profileRelative.split(path.sep);
+});
+
+const inspectExistingDirectoryPath = Effect.fnUntraced(function* (input: {
+  readonly root: string;
+  readonly segments: ReadonlyArray<string>;
+}) {
+  const path = yield* Path.Path;
+  let current = input.root;
+  for (const segment of input.segments) {
+    current = path.join(current, segment);
+    const info = yield* lstatOptional(current).pipe(tagPlatformError("destination", current));
+    if (Option.isNone(info)) return Option.none<string>();
+    if (info.value.type === "SymbolicLink") {
+      return yield* refuse(
+        "Refusing Antigravity profile symbolic link",
+        current,
+        false,
+        "destination",
+      );
+    }
+    if (info.value.type !== "Directory") {
+      return yield* refuse(
+        "Antigravity profile path is not a directory",
+        current,
+        false,
+        "destination",
+      );
+    }
+  }
+  return Option.some(current);
 });
 
 const ensureDirectoryPath = Effect.fnUntraced(function* (input: {
@@ -806,6 +847,17 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
   }> = [{ ...input, depth: 0 }];
   while (pending.length > 0) {
     const current = pending.pop()!;
+    if (current.depth === 0) {
+      const rootInfo = yield* fs
+        .lstat(current.source)
+        .pipe(tagPlatformError("source", current.source));
+      if (rootInfo.type === "SymbolicLink") {
+        return yield* refuse("Refusing Antigravity session symbolic link", current.source);
+      }
+      if (rootInfo.type !== "Directory") {
+        return yield* refuse("Expected an Antigravity session directory", current.source);
+      }
+    }
     yield* makePrivateDirectory(current.destination);
     const entryNames = yield* Effect.tryPromise({
       try: async () => {
@@ -963,16 +1015,79 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         databasePath: database.success.value,
       });
     }
+    const settleNoCandidates = () => {
+      const retryableCollection = collectionFailures.find((failure) => failure.retryable);
+      if (retryableCollection !== undefined) return Effect.fail(retryableCollection);
+      if (preferredMissingDatabase) return Effect.succeed(false);
+      return Effect.fail(
+        collectionFailures[0] ??
+          (preferredMissingDatabasePath === undefined
+            ? importError(
+                "Antigravity transcript path does not match its conversation layout",
+                input.sourceFilePath,
+              )
+            : importError(
+                "Antigravity conversation database is missing",
+                preferredMissingDatabasePath,
+              )),
+      );
+    };
     const profileSegments = yield* resolveProfileSegments(input.stateDir, input.providerInstanceId);
-    const stateDirRoot = yield* fs
-      .realPath(input.stateDir)
-      .pipe(tagPlatformError("destination", input.stateDir));
+    const acpSegments = [...profileSegments, "antigravity-acp"];
+    const stateDirRootResult = yield* fs.realPath(input.stateDir).pipe(Effect.result);
+    if (stateDirRootResult._tag === "Failure") {
+      if (candidates.length === 0 && stateDirRootResult.failure.reason._tag === "NotFound") {
+        return yield* settleNoCandidates();
+      }
+      return yield* importError(
+        "Could not copy the Antigravity session state",
+        input.stateDir,
+        true,
+        stateDirRootResult.failure,
+        "destination",
+      );
+    }
+    const stateDirRoot = stateDirRootResult.success;
+    if (candidates.length === 0) {
+      const existingAcp = yield* inspectExistingDirectoryPath({
+        root: stateDirRoot,
+        segments: acpSegments,
+      });
+      if (Option.isNone(existingAcp)) return yield* settleNoCandidates();
+      const stagingPrefix = `.import-${destinationId}-`;
+      const acpEntries = yield* fs
+        .readDirectory(existingAcp.value)
+        .pipe(tagPlatformError("destination", existingAcp.value));
+      const hasStaging = acpEntries.some((name) => name.toLowerCase().startsWith(stagingPrefix));
+      if (!hasStaging) {
+        const profileRoot = path.join(stateDirRoot, ...profileSegments);
+        yield* inspectExistingDirectoryPath({
+          root: existingAcp.value,
+          segments: ["conversations"],
+        });
+        yield* inspectExistingDirectoryPath({
+          root: existingAcp.value,
+          segments: ["brain"],
+        });
+        yield* refuseDestinationSymlinks(profileRoot, destinationId);
+        if (
+          input.refreshExisting !== true &&
+          (yield* hasCompleteDestinationSession({
+            profileRoot,
+            conversationId: destinationId,
+            sourceHasBrain: true,
+          }))
+        ) {
+          return true;
+        }
+        return yield* settleNoCandidates();
+      }
+    }
     const profileRoot = yield* ensureDirectoryPath({
       root: stateDirRoot,
       segments: profileSegments,
       privateFromIndex: 2,
     });
-    const acpSegments = [...profileSegments, "antigravity-acp"];
     const acpDirectory = yield* ensureDirectoryPath({
       root: stateDirRoot,
       segments: acpSegments,
@@ -1007,21 +1122,7 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       return true;
     }
     if (candidates.length === 0) {
-      const retryableCollection = collectionFailures.find((failure) => failure.retryable);
-      if (retryableCollection !== undefined) return yield* retryableCollection;
-      if (preferredMissingDatabase) return false;
-      return yield* (
-        collectionFailures[0] ??
-        (preferredMissingDatabasePath === undefined
-          ? importError(
-              "Antigravity transcript path does not match its conversation layout",
-              input.sourceFilePath,
-            )
-          : importError(
-              "Antigravity conversation database is missing",
-              preferredMissingDatabasePath,
-            ))
-      );
+      return yield* settleNoCandidates();
     }
 
     const attemptCopy = Effect.fnUntraced(function* (candidate: SourceCandidate) {
@@ -1039,6 +1140,7 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         root: candidate.storeDirectory,
         segments: ["brain", candidate.conversationId],
         kind: "directory",
+        noFollow: true,
       });
       if (
         input.refreshExisting !== true &&
@@ -1066,6 +1168,7 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         root: candidate.storeDirectory,
         segments: ["conversations", `${candidate.conversationId}.meta`],
         kind: "file",
+        noFollow: true,
       });
       const budget: NativeCopyBudget = {
         bytesRemaining: ANTIGRAVITY_NATIVE_COPY_MAX_BYTES,
@@ -1093,17 +1196,20 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
           latestDatabaseMtimeMs = Math.max(latestDatabaseMtimeMs, sidecarMtimeMs);
         }
       }
+      const isEmptyDatabaseRetryable = Effect.fnUntraced(function* () {
+        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        return (
+          latestDatabaseMtimeMs > 0 &&
+          nowMs - latestDatabaseMtimeMs <= PREFERRED_MISSING_DATABASE_WAIT_MS
+        );
+      });
       // Never open a 0-byte database: SQLite would delete a WAL beside it unread.
       // Stop retrying once the empty DB and its sidecars have not changed past the wait bound.
       if (databaseFileBytes === 0) {
-        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        const retryable =
-          latestDatabaseMtimeMs > 0 &&
-          nowMs - latestDatabaseMtimeMs <= PREFERRED_MISSING_DATABASE_WAIT_MS;
         return yield* refuse(
           "Antigravity conversation database is empty",
           candidate.databasePath,
-          retryable,
+          yield* isEmptyDatabaseRetryable(),
         );
       }
       yield* chargeNativeCopy(budget, {
@@ -1175,7 +1281,7 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
             return yield* refuse(
               "Antigravity conversation database is empty",
               candidate.databasePath,
-              true,
+              yield* isEmptyDatabaseRetryable(),
             );
           }
           const backupGrowth = stagedDatabaseBytes - databaseBytes;
@@ -1446,31 +1552,54 @@ export const hasAntigravityDestinationSnapshot = Effect.fn("hasAntigravityDestin
       ),
     );
     if (root.state !== "ok") return root.state;
-    const segments = [
-      ...profileSegments,
-      "antigravity-acp",
-      "conversations",
-      `${input.conversationId.toLowerCase()}.db`,
-    ];
-    let current = root.value;
-    for (const [index, segment] of segments.entries()) {
-      current = path.join(current, segment);
-      const info = yield* lstatOptional(current).pipe(
+    const probeLstat = (target: string) =>
+      lstatOptional(target).pipe(
         Effect.map((value) => ({ state: "ok" as const, value })),
         Effect.orElseSucceed(() => ({ state: "unknown" as const })),
       );
+    let acpDirectory = root.value;
+    for (const segment of [...profileSegments, "antigravity-acp"]) {
+      acpDirectory = path.join(acpDirectory, segment);
+      const info = yield* probeLstat(acpDirectory);
       if (info.state !== "ok") return "unknown" as const;
       if (Option.isNone(info.value)) return "absent" as const;
-      if (info.value.value.type === "SymbolicLink") return "unknown" as const;
-      const isLast = index === segments.length - 1;
-      if (!isLast) {
-        if (info.value.value.type !== "Directory") return "unknown" as const;
-        continue;
-      }
-      if (info.value.value.type !== "File") return "unknown" as const;
-      return Number(info.value.value.size) > 0 ? ("present" as const) : ("absent" as const);
+      if (info.value.value.type !== "Directory") return "unknown" as const;
     }
-    return "absent" as const;
+    const conversationId = input.conversationId.toLowerCase();
+    let hasDatabase = false;
+    const conversationsDirectory = path.join(acpDirectory, "conversations");
+    const conversationsInfo = yield* probeLstat(conversationsDirectory);
+    if (conversationsInfo.state !== "ok") return "unknown" as const;
+    if (Option.isSome(conversationsInfo.value)) {
+      if (conversationsInfo.value.value.type !== "Directory") return "unknown" as const;
+      for (const suffix of CONVERSATION_DATABASE_SUFFIXES) {
+        const info = yield* probeLstat(
+          path.join(conversationsDirectory, `${conversationId}${suffix}`),
+        );
+        if (info.state !== "ok") return "unknown" as const;
+        if (Option.isNone(info.value)) continue;
+        if (info.value.value.type === "SymbolicLink") return "unknown" as const;
+        if (suffix === ".db") {
+          if (info.value.value.type !== "File") return "unknown" as const;
+          hasDatabase = Number(info.value.value.size) > 0;
+        }
+      }
+    }
+    const brainDirectory = path.join(acpDirectory, "brain");
+    const brainInfo = yield* probeLstat(brainDirectory);
+    if (brainInfo.state !== "ok") return "unknown" as const;
+    if (Option.isSome(brainInfo.value)) {
+      if (brainInfo.value.value.type !== "Directory") return "unknown" as const;
+      const sessionBrainInfo = yield* probeLstat(path.join(brainDirectory, conversationId));
+      if (sessionBrainInfo.state !== "ok") return "unknown" as const;
+      if (
+        Option.isSome(sessionBrainInfo.value) &&
+        sessionBrainInfo.value.value.type === "SymbolicLink"
+      ) {
+        return "unknown" as const;
+      }
+    }
+    return hasDatabase ? ("present" as const) : ("absent" as const);
   },
 );
 

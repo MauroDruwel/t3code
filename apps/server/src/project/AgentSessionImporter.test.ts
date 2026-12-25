@@ -2233,6 +2233,61 @@ it.effect("a symlinked destination refusal on refresh does not advance the title
         seenTitle: "Refused title",
       }),
     ]);
+
+    // Restore conversations directory and verify non-.db destination symlinks
+    // (.meta, -wal, brain/<id>) also block title/baseline advancement even when .db is absent.
+    yield* fs.remove(conversationsDir, { force: true });
+    yield* fs.makeDirectory(conversationsDir, { recursive: true });
+    const brainDir = path.join(path.dirname(conversationsDir), "brain");
+    const brainEntry = path.join(brainDir, fixture.conversationId);
+    const externalTarget = path.join(fixture.root, "external-leaf");
+    yield* fs.makeDirectory(externalTarget, { recursive: true });
+    yield* fs.writeFileString(path.join(fixture.root, "external-leaf-file"), "external");
+    for (const [offset, linkPath, target] of [
+      [
+        1,
+        `${fixture.destinationDatabase.slice(0, -3)}.meta`,
+        path.join(fixture.root, "external-leaf-file"),
+      ],
+      [2, `${fixture.destinationDatabase}-wal`, path.join(fixture.root, "external-leaf-file")],
+      [3, brainEntry, externalTarget],
+    ] as const) {
+      yield* fs.remove(linkPath, { recursive: true, force: true });
+      yield* fs.makeDirectory(path.dirname(linkPath), { recursive: true });
+      yield* fs.symlink(target, linkPath);
+      const nonDbRefused = {
+        ...continued,
+        source: {
+          ...continued.source,
+          size: 101 + offset,
+          mtimeMs: 3 + offset,
+          title: `Refused leaf ${offset}`,
+        },
+        thread: {
+          ...continued.thread,
+          title: `Refused leaf ${offset}`,
+        },
+      };
+      expect(yield* fixture.runImport(nonDbRefused)).toEqual({ importedCount: 0, skippedCount: 0 });
+      expect((yield* projections.getThreadRecords(fixture.threadId, [])).thread.title).toBe(
+        "Imported thread",
+      );
+      expect(
+        (
+          (yield* runtimeOf(fixture.threadId))?.runtimePayload as {
+            importedTranscripts?: ReadonlyArray<unknown>;
+          }
+        )?.importedTranscripts,
+      ).toEqual([
+        expect.objectContaining({
+          size: 101 + offset,
+          mtimeMs: 3 + offset,
+          title: "Imported thread",
+          seenTitle: `Refused leaf ${offset}`,
+        }),
+      ]);
+      yield* fs.remove(linkPath, { force: true });
+    }
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
@@ -2308,5 +2363,36 @@ it.effect(
         )?.importedTranscripts ?? [];
       expect(afterSecondPass.at(-1)?.title).toBeUndefined();
       expect(afterSecondPass.at(-1)?.seenTitle).toBe("Refused title");
+
+      // Once a later refresh copies successfully, the recorded baseline
+      // restores title instead of staying permanently stripped.
+      yield* fs.remove(fixture.sourceDatabase, { force: true });
+      yield* fixture.writeSourceState("recovered snapshot");
+      const recovered = {
+        ...continued,
+        source: {
+          ...continued.source,
+          size: 102,
+          mtimeMs: 4,
+          title: "Recovered title",
+        },
+        thread: {
+          ...continued.thread,
+          title: "Recovered title",
+          messages: [
+            ...continued.thread.messages,
+            { role: "user" as const, text: "One more", createdAt: timestamp },
+          ],
+        },
+      };
+      expect(yield* fixture.runImport(recovered)).toEqual({ importedCount: 0, skippedCount: 0 });
+      expect(yield* fixture.readDestinationState).toBe("recovered snapshot");
+      const afterRecovery =
+        (
+          (yield* runtimeOf(fixture.threadId))?.runtimePayload as {
+            importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+          }
+        )?.importedTranscripts ?? [];
+      expect(afterRecovery.at(-1)?.title).toBe("Recovered title");
     }).pipe(Effect.scoped, Effect.provide(persistence)),
 );

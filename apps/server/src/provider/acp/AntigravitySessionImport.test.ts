@@ -436,6 +436,104 @@ testCase("symlink refusals cover brain entries, destination leaves, and staging 
     yield* fixture.fs.remove(staleWal, { force: true });
     expect(yield* fixture.importState(true)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
+
+    // Symlinked source .meta (live, broken, and swapped before open) refuses deterministically.
+    const metaTarget = fixture.path.join(fixture.root, "external-meta.json");
+    yield* fixture.fs.writeFileString(
+      metaTarget,
+      JSON.stringify({ cwd: fixture.destinationCwd, title: "external" }),
+    );
+    yield* fixture.fs.remove(fixture.sourceMetadata, { force: true });
+    yield* fixture.fs.symlink(metaTarget, fixture.sourceMetadata);
+    const linkedMeta = yield* failureOf(fixture.importState(true));
+    expect(linkedMeta?.retryable).toBe(false);
+    expect(linkedMeta?.side).toBe("source");
+    expect(linkedMeta?.detail).toContain("symbolic link");
+
+    yield* fixture.fs.remove(fixture.sourceMetadata, { force: true });
+    yield* fixture.fs.symlink(
+      fixture.path.join(fixture.root, "missing-meta.json"),
+      fixture.sourceMetadata,
+    );
+    expect((yield* failureOf(fixture.importState(true)))?.retryable).toBe(false);
+
+    yield* fixture.fs.remove(fixture.sourceMetadata, { force: true });
+    yield* fixture.fs.writeFileString(
+      fixture.sourceMetadata,
+      JSON.stringify({ cwd: fixture.destinationCwd, title: "real" }),
+    );
+    let swappedMeta = false;
+    const swapMetaFs = {
+      ...fixture.fs,
+      chmod: (target: string, mode: number) => {
+        if (
+          !swappedMeta &&
+          target.includes(`${fixture.path.sep}.import-${conversationId}-`) &&
+          target.endsWith(`${conversationId}.db`)
+        ) {
+          swappedMeta = true;
+          return fixture.fs
+            .remove(fixture.sourceMetadata, { force: true })
+            .pipe(
+              Effect.andThen(fixture.fs.symlink(metaTarget, fixture.sourceMetadata)),
+              Effect.andThen(fixture.fs.chmod(target, mode)),
+            );
+        }
+        return fixture.fs.chmod(target, mode);
+      },
+    };
+    const racedMeta = yield* failureOf(
+      fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, swapMetaFs)),
+    );
+    expect(swappedMeta).toBe(true);
+    expect(racedMeta?.retryable).toBe(false);
+    expect(racedMeta?.side).toBe("source");
+    expect(racedMeta?.detail).toContain("symbolic link");
+    yield* fixture.fs.remove(fixture.sourceMetadata, { force: true });
+    yield* fixture.fs.writeFileString(
+      fixture.sourceMetadata,
+      JSON.stringify({ cwd: fixture.destinationCwd, title: "refreshed" }),
+    );
+
+    // Symlinked source brain/<id> root (existing and swapped before copyBrainDirectory) refuses.
+    const sourceBrainRoot = fixture.path.join(fixture.sourceStore, "brain", conversationId);
+    const externalBrainRoot = fixture.path.join(fixture.root, "external-brain");
+    yield* fixture.fs.rename(sourceBrainRoot, externalBrainRoot);
+    yield* fixture.fs.symlink(externalBrainRoot, sourceBrainRoot);
+    const linkedBrainRoot = yield* failureOf(fixture.importState(true));
+    expect(linkedBrainRoot?.retryable).toBe(false);
+    expect(linkedBrainRoot?.side).toBe("source");
+    expect(linkedBrainRoot?.detail).toContain("symbolic link");
+
+    yield* fixture.fs.remove(sourceBrainRoot, { force: true });
+    yield* fixture.fs.rename(externalBrainRoot, sourceBrainRoot);
+    let swappedBrain = false;
+    const swapBrainFs = {
+      ...fixture.fs,
+      makeDirectory: (target: string, options?: Parameters<typeof fixture.fs.makeDirectory>[1]) => {
+        if (
+          !swappedBrain &&
+          target.includes(`${fixture.path.sep}.import-${conversationId}-`) &&
+          target.endsWith(`${fixture.path.sep}brain`)
+        ) {
+          swappedBrain = true;
+          return fixture.fs
+            .rename(sourceBrainRoot, externalBrainRoot)
+            .pipe(
+              Effect.andThen(fixture.fs.symlink(externalBrainRoot, sourceBrainRoot)),
+              Effect.andThen(fixture.fs.makeDirectory(target, options)),
+            );
+        }
+        return fixture.fs.makeDirectory(target, options);
+      },
+    };
+    const racedBrain = yield* failureOf(
+      fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, swapBrainFs)),
+    );
+    expect(swappedBrain).toBe(true);
+    expect(racedBrain?.retryable).toBe(false);
+    expect(racedBrain?.side).toBe("source");
+    expect(racedBrain?.detail).toContain("symbolic link");
   }),
 );
 
@@ -501,6 +599,40 @@ testCase(
           conversationId,
         }),
       ).toBe("absent");
+
+      // Non-.db destination symlinks (.meta, -wal, brain, brain/<id>) return "unknown"
+      // whether the .db is absent or present.
+      const externalFile = fixture.path.join(fixture.root, "external-sidecar");
+      yield* fixture.fs.writeFileString(externalFile, "sidecar");
+      const externalBrainDir = fixture.path.join(fixture.root, "external-brain");
+      yield* fixture.fs.makeDirectory(externalBrainDir, { recursive: true });
+      const brainDir = fixture.path.join(fixture.acpDirectory, "brain");
+      const checkUnknown = () =>
+        hasAntigravityDestinationSnapshot({
+          stateDir: fixture.stateDir,
+          providerInstanceId,
+          conversationId,
+        });
+      for (const withDb of [false, true]) {
+        if (withDb) yield* writeNativeState(fixture.destinationDatabase, "present snapshot");
+        else yield* fixture.fs.remove(fixture.destinationDatabase, { force: true });
+        for (const [linkPath, target] of [
+          [fixture.destinationMetadata, externalFile],
+          [`${fixture.destinationDatabase}-wal`, externalFile],
+          [fixture.destinationBrain, externalBrainDir],
+        ] as const) {
+          yield* fixture.fs.remove(linkPath, { recursive: true, force: true });
+          yield* fixture.fs.symlink(target, linkPath);
+          expect(yield* checkUnknown()).toBe("unknown");
+          yield* fixture.fs.remove(linkPath, { force: true });
+        }
+        const savedBrain = fixture.path.join(fixture.root, "saved-brain-dir");
+        yield* fixture.fs.rename(brainDir, savedBrain);
+        yield* fixture.fs.symlink(externalBrainDir, brainDir);
+        expect(yield* checkUnknown()).toBe("unknown");
+        yield* fixture.fs.remove(brainDir, { force: true });
+        yield* fixture.fs.rename(savedBrain, brainDir);
+      }
     }),
 );
 
@@ -604,19 +736,91 @@ testCase("empty DB retries even with WAL beside it; layout mismatch and corrupt 
 testCase("aged 0-byte DB refuses deterministically after the wait bound", () =>
   Effect.gen(function* () {
     const fixture = yield* makeFixture();
-    yield* fixture.fs.truncate(fixture.sourceDatabase, 0);
     const dbMtimeMs = Option.match((yield* fixture.fs.stat(fixture.sourceDatabase)).mtime, {
       onNone: () => 0,
       onSome: (mtime) => mtime.getTime(),
     });
+    const oldSeconds = (dbMtimeMs - 8 * 24 * 60 * 60 * 1000) / 1000;
     yield* TestClock.setTime(dbMtimeMs);
+
+    // Post-backup 0-byte staged DB uses the same wait bound as source 0-byte DBs.
+    const emptyStagedFs = {
+      ...fixture.fs,
+      stat: (target: string) =>
+        fixture.fs
+          .stat(target)
+          .pipe(
+            Effect.map((info) =>
+              target.includes(`${fixture.path.sep}.import-${conversationId}-`) &&
+              target.endsWith(fixture.path.join("conversations", `${conversationId}.db`))
+                ? { ...info, size: ByteSize.bytes(0) }
+                : info,
+            ),
+          ),
+    };
+    const freshStaged = yield* failureOf(
+      fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, emptyStagedFs)),
+    );
+    expect(freshStaged?.retryable).toBe(true);
+    expect(freshStaged?.detail).toContain("database is empty");
+    yield* expectNoStaging(fixture);
+
+    yield* fixture.fs.utimes(fixture.sourceDatabase, oldSeconds, oldSeconds);
+    const agedStaged = yield* failureOf(
+      fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, emptyStagedFs)),
+    );
+    expect(agedStaged?.retryable).toBe(false);
+    expect(agedStaged?.detail).toContain("database is empty");
+    yield* expectNoStaging(fixture);
+
+    yield* fixture.fs.truncate(fixture.sourceDatabase, 0);
+    yield* fixture.fs.utimes(fixture.sourceDatabase, dbMtimeMs / 1000, dbMtimeMs / 1000);
     expect((yield* failureOf(fixture.importState(true)))?.retryable).toBe(true);
 
-    const oldSeconds = (dbMtimeMs - 8 * 24 * 60 * 60 * 1000) / 1000;
     yield* fixture.fs.utimes(fixture.sourceDatabase, oldSeconds, oldSeconds);
     const aged = yield* failureOf(fixture.importState(true));
     expect(aged?.retryable).toBe(false);
     expect(aged?.detail).toContain("database is empty");
+  }),
+);
+
+testCase("no candidates and no staging skip stateDir creation and chmod", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeFixture();
+    const emptyStateDir = fixture.path.join(fixture.root, "empty-state");
+    const missingStateDir = fixture.path.join(fixture.root, "missing-state");
+    yield* fixture.fs.makeDirectory(emptyStateDir, { recursive: true });
+    yield* fixture.fs.remove(fixture.sourceDatabase, { force: true });
+    let makeDirectoryCalls = 0;
+    let chmodCalls = 0;
+    const spyingFs = {
+      ...fixture.fs,
+      makeDirectory: (target: string, options?: Parameters<typeof fixture.fs.makeDirectory>[1]) => {
+        makeDirectoryCalls += 1;
+        return fixture.fs.makeDirectory(target, options);
+      },
+      chmod: (target: string, mode: number) => {
+        chmodCalls += 1;
+        return fixture.fs.chmod(target, mode);
+      },
+    };
+    const runWith = (stateDir: string) =>
+      importAntigravitySessionState({
+        stateDir,
+        providerInstanceId,
+        conversationId,
+        sourceFilePath: fixture.transcriptPath,
+        destinationCwd: fixture.destinationCwd,
+        refreshExisting: true,
+      }).pipe(Effect.provideService(FileSystem.FileSystem, spyingFs));
+
+    expect(yield* runWith(missingStateDir)).toBe(false);
+    expect(yield* fixture.fs.exists(missingStateDir)).toBe(false);
+    expect(yield* runWith(emptyStateDir)).toBe(false);
+    expect(yield* fixture.fs.exists(fixture.path.join(emptyStateDir, "providers"))).toBe(false);
+    expect(yield* runWith(fixture.stateDir)).toBe(false);
+    expect(makeDirectoryCalls).toBe(0);
+    expect(chmodCalls).toBe(0);
   }),
 );
 

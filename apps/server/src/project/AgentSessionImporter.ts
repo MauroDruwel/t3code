@@ -417,6 +417,7 @@ const make = Effect.gen(function* () {
               threadId,
               Effect.gen(function* () {
                 let sourceToRecord = source;
+                let copiedSourceToRecord = source;
                 let refusedSourceToRecord = source;
                 const writeAllocated = Effect.fnUntraced(function* (
                   events: ReadonlyArray<OrchestrationV2DomainEvent>,
@@ -463,7 +464,10 @@ const make = Effect.gen(function* () {
                     yield* persistRuntime;
                     if (applyTitleAndBaseline) {
                       if (titleEv.length > 0) yield* writeAllocated(titleEv);
-                      yield* recordImportedSource(threadId, sourceToRecord);
+                      yield* recordImportedSource(
+                        threadId,
+                        copyResult === "copied" ? copiedSourceToRecord : sourceToRecord,
+                      );
                     } else if (copyResult === "refused") {
                       yield* recordImportedSource(threadId, refusedSourceToRecord);
                     }
@@ -525,6 +529,7 @@ const make = Effect.gen(function* () {
                       title: titleEvents.length > 0 ? importedTitle : previousTitle,
                       seenTitle: importedTitle,
                     };
+                    copiedSourceToRecord = sourceToRecord;
                     refusedSourceToRecord = {
                       ...source,
                       title: previousTitle,
