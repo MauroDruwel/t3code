@@ -1824,3 +1824,114 @@ it.effect("a missing Antigravity database stays unrecorded until it appears", ()
     Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
   ),
 );
+
+it.effect("a title-only Antigravity re-import does not recopy the native snapshot", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const fixture = yield* makeAntigravityImportFixture({ withDatabase: true });
+    expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+    expect(yield* fixture.readDestinationState).toBe("source snapshot");
+
+    // A /rename changes only the title: messages are unchanged and
+    // the transcript is recorded, so the native state must not be
+    // copied again even though the source database moved on.
+    yield* fixture.writeSourceState("renamed snapshot");
+    const renamed = {
+      ...fixture.antigravityCandidate,
+      source: { ...fixture.antigravityCandidate.source, title: "Renamed thread" },
+      thread: { ...fixture.antigravityCandidate.thread, title: "Renamed thread" },
+    };
+    expect(yield* fixture.runImport(renamed)).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect((yield* projections.getThreadRecords(fixture.threadId, [])).thread.title).toBe(
+      "Renamed thread",
+    );
+    expect(yield* fixture.readDestinationState).toBe("source snapshot");
+
+    // A manual rename in T3 is also a pure title no-op for the
+    // snapshot: the later source rename neither replaces the manual
+    // title nor recopies the native state.
+    const { thread } = yield* projections.getThreadRecords(fixture.threadId, []);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${thread.id}:manual-rename`),
+          type: "thread.metadata-updated",
+          threadId: thread.id,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: { ...thread, title: "Manual title" },
+        },
+      ],
+    });
+    yield* fixture.writeSourceState("manual rename snapshot");
+    const renamedAgain = {
+      ...fixture.antigravityCandidate,
+      source: { ...fixture.antigravityCandidate.source, title: "Renamed again" },
+      thread: { ...fixture.antigravityCandidate.thread, title: "Renamed again" },
+    };
+    expect(yield* fixture.runImport(renamedAgain)).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect((yield* projections.getThreadRecords(fixture.threadId, [])).thread.title).toBe(
+      "Manual title",
+    );
+    expect(yield* fixture.readDestinationState).toBe("source snapshot");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a deterministic Antigravity refusal records history and stops retrying", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const fixture = yield* makeAntigravityImportFixture({ withDatabase: true });
+    yield* fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
+
+    expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+    expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
+    const recorded = yield* runtimeOf(fixture.threadId);
+    expect(
+      (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(1);
+
+    // Repairing the source does not reopen the copy for the same
+    // recorded transcript: the refusal was deterministic.
+    yield* fs.remove(fixture.sourceDatabase, { force: true });
+    yield* fixture.writeSourceState("repaired snapshot");
+    expect(yield* fixture.runImport()).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a retryable Antigravity copy failure stays unrecorded until it succeeds", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const fixture = yield* makeAntigravityImportFixture({ withDatabase: true });
+    // An empty database is still being created: retryable, so the
+    // history imports but the transcript stays unrecorded.
+    yield* fs.truncate(fixture.sourceDatabase, 0);
+    expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+    expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
+    const pending = yield* runtimeOf(fixture.threadId);
+    expect(
+      (pending?.runtimePayload as { importedTranscripts?: unknown } | undefined)
+        ?.importedTranscripts,
+    ).toBeUndefined();
+
+    yield* fixture.writeSourceState("late snapshot");
+    expect(yield* fixture.runImport()).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect(yield* fixture.readDestinationState).toBe("late snapshot");
+    const recorded = yield* runtimeOf(fixture.threadId);
+    expect(
+      (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(1);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);

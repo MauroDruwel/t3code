@@ -418,9 +418,17 @@ const make = Effect.gen(function* () {
                 });
                 if (changed.length === 0 && stored.length === thread.messages.length) {
                   if (titleEvents.length > 0) yield* writeAllocated(titleEvents);
-                  // With runs, the native snapshot has advanced past the
-                  // import and must not be refreshed from the transcript.
-                  return yield* runs.length > 0 ? finishExisting() : finishRefreshed();
+                  // With runs, or a recorded transcript with unchanged
+                  // messages (title-only refresh/manual rename), never
+                  // recopy the snapshot. An unrecorded transcript still
+                  // refreshes so a retryable copy failure keeps retrying.
+                  const recorded = completedSources.some(
+                    (completed) =>
+                      completed.provider === thread.source &&
+                      completed.providerInstanceId === source.providerInstanceId &&
+                      completed.providerSessionId === source.providerSessionId,
+                  );
+                  return yield* runs.length > 0 || recorded ? finishExisting() : finishRefreshed();
                 }
                 if (runs.length > 0) {
                   // Turns run here shift positions against a capped transcript window, so match

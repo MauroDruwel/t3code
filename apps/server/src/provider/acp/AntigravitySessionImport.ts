@@ -310,6 +310,118 @@ const refuseDestinationSymlinks = Effect.fnUntraced(function* (
   }
 });
 
+// Crash recovery for staging left mid-install: restore `previous-*`
+// only when the live database is absent, sweep superseded staging,
+// and keep anything unrecognized or still needed in place with a
+// warning instead of deleting it blindly. Runs under the copy lock.
+const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
+  readonly acpDirectory: string;
+  readonly conversationsDirectory: string;
+  readonly brainDirectory: string;
+  readonly conversationId: string;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const liveDatabase = path.join(input.conversationsDirectory, `${input.conversationId}.db`);
+  const liveBrain = path.join(input.brainDirectory, input.conversationId);
+  const destinationFor = (name: string): string | undefined =>
+    name === input.conversationId
+      ? liveBrain
+      : CONVERSATION_DATABASE_SUFFIXES.some((suffix) => name === `${input.conversationId}${suffix}`)
+        ? path.join(input.conversationsDirectory, name)
+        : undefined;
+  const stagingPrefix = `.import-${input.conversationId}-`;
+  const stale: Array<{ readonly directory: string; readonly mtimeMs: number }> = [];
+  for (const name of yield* fs.readDirectory(input.acpDirectory)) {
+    if (!name.startsWith(stagingPrefix)) continue;
+    const directory = path.join(input.acpDirectory, name);
+    const info = yield* lstatOptional(directory);
+    if (Option.isNone(info)) continue;
+    if (info.value.type !== "Directory") {
+      yield* Effect.logWarning(
+        "Leaving unrecognized Antigravity import staging in place; it is not a directory.",
+        { path: directory },
+      );
+      continue;
+    }
+    stale.push({
+      directory,
+      mtimeMs: Option.match(info.value.mtime, {
+        onNone: () => 0,
+        onSome: (date) => date.getTime(),
+      }),
+    });
+  }
+  // Oldest first: the earliest crash holds the snapshot a later
+  // staging directory's previous copy was moved aside from.
+  stale.sort((left, right) => left.mtimeMs - right.mtimeMs);
+  for (const { directory } of stale) {
+    const previous: Array<{ readonly from: string; readonly to: string }> = [];
+    let preserve = false;
+    const children = yield* fs.readDirectory(directory).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Leaving unreadable Antigravity import staging in place.", {
+          path: directory,
+          cause,
+        }).pipe(Effect.as(undefined)),
+      ),
+    );
+    if (children === undefined) continue;
+    for (const name of children) {
+      if (!name.startsWith("previous-")) continue;
+      const from = path.join(directory, name);
+      const destination = destinationFor(name.replace(/^previous-\d+-/, ""));
+      const info = yield* lstatOptional(from);
+      const expectedType = destination === liveBrain ? "Directory" : "File";
+      if (destination === undefined || Option.isNone(info) || info.value.type !== expectedType) {
+        preserve = true;
+        continue;
+      }
+      previous.push({ from, to: destination });
+    }
+    if (previous.length > 0) {
+      const live = yield* lstatOptional(liveDatabase);
+      if (Option.isNone(live)) {
+        for (const { from, to } of previous) {
+          if (Option.isSome(yield* lstatOptional(to))) {
+            // Never overwrite a live piece with the previous copy.
+            preserve = true;
+            continue;
+          }
+          yield* fs.rename(from, to);
+        }
+      } else {
+        // A live database supersedes the previous copy, unless the
+        // live snapshot is still missing its brain or holds only an
+        // empty database placeholder the previous copy could fill:
+        // keep that staging until a copy completes the live snapshot.
+        const brain = yield* lstatOptional(liveBrain);
+        const missingPiece = previous.some(
+          ({ to }) =>
+            (to === liveBrain && Option.isNone(brain)) ||
+            (to === liveDatabase && Number(live.value.size) === 0),
+        );
+        if (missingPiece) preserve = true;
+      }
+    }
+    if (preserve) {
+      yield* Effect.logWarning(
+        "Leaving Antigravity import staging in place; it may hold the only copy of a previous snapshot.",
+        { path: directory },
+      );
+      continue;
+    }
+    yield* fs.remove(directory, { recursive: true, force: true }).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not remove stale Antigravity import staging.", {
+          path: directory,
+          cause,
+        }),
+      ),
+    );
+  }
+});
+
 // SQLITE_CORRUPT and SQLITE_NOTADB (extended codes: low byte is the
 // primary code) fail the same way on every retry, so a corrupt or
 // non-SQLite source database refuses deterministically and history
@@ -353,6 +465,10 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  // Charge directories when queued, not popped, so the pending queue
+  // never exceeds the entry budget. The brain root is level 1 of 32,
+  // so depth 31 fits and depth 32 refuses before queueing.
+  yield* chargeNativeCopy(input.budget, { bytes: 0, entries: 1, path: input.source });
   const pending: Array<{
     readonly source: string;
     readonly destination: string;
@@ -360,16 +476,16 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
   }> = [{ ...input, depth: 0 }];
   while (pending.length > 0) {
     const current = pending.pop()!;
-    if (current.depth > MAX_NATIVE_COPY_DEPTH) {
+    yield* fs.makeDirectory(current.destination, { mode: 0o700 });
+    yield* chmodPrivate(current.destination, 0o700);
+    const entries = yield* fs.readDirectoryEntries(current.source);
+    if (entries.length > input.budget.entriesRemaining) {
       return yield* refuse(
-        "Antigravity session state exceeds the native copy depth budget",
+        "Antigravity session state exceeds the native copy entry budget",
         current.source,
       );
     }
-    yield* chargeNativeCopy(input.budget, { bytes: 0, entries: 1, path: current.source });
-    yield* fs.makeDirectory(current.destination, { mode: 0o700 });
-    yield* chmodPrivate(current.destination, 0o700);
-    for (const entry of yield* fs.readDirectoryEntries(current.source)) {
+    for (const entry of entries) {
       const from = path.join(current.source, entry.name);
       const to = path.join(current.destination, entry.name);
       const info = yield* fs.lstat(from);
@@ -377,7 +493,15 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
         return yield* refuse("Refusing Antigravity session symbolic link", from);
       }
       if (info.type === "Directory") {
-        pending.push({ source: from, destination: to, depth: current.depth + 1 });
+        const depth = current.depth + 1;
+        if (depth >= MAX_NATIVE_COPY_DEPTH) {
+          return yield* refuse(
+            "Antigravity session state exceeds the native copy depth budget",
+            from,
+          );
+        }
+        yield* chargeNativeCopy(input.budget, { bytes: 0, entries: 1, path: from });
+        pending.push({ source: from, destination: to, depth });
       } else if (info.type === "File") {
         // Charge the source size before copying, so an over-budget tree
         // aborts into the staging cleanup instead of filling the profile.
@@ -514,6 +638,12 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       segments: [...acpSegments, "brain"],
     });
     yield* refuseDestinationSymlinks(profileRoot, input.conversationId);
+    yield* sweepStaleImportStaging({
+      acpDirectory,
+      conversationsDirectory,
+      brainDirectory,
+      conversationId: input.conversationId,
+    });
 
     const attemptCopy = Effect.fnUntraced(function* (candidate: SourceCandidate) {
       // A complete destination wins before the source is validated,
@@ -723,6 +853,11 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
           const movedAside: Array<{ readonly from: string; readonly to: string }> = [];
           const install = Effect.uninterruptible(
             Effect.gen(function* () {
+              // Re-check every destination leaf, including ones that
+              // did not exist when staging started: a link that
+              // appeared while copying must refuse the install before
+              // anything is moved aside, not be replaced through.
+              yield* refuseDestinationSymlinks(profileRoot, input.conversationId);
               // Never move or delete through a symbolic link; check every
               // destination path before touching any of them.
               for (const destinationPath of existingPaths) {
@@ -741,10 +876,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
                 yield* fs.rename(destinationPath, aside);
                 movedAside.push({ from: destinationPath, to: aside });
               }
-              yield* fs.link(stagedDatabase, finalDatabase);
+              yield* fs.rename(stagedDatabase, finalDatabase);
               createdPaths.push(finalDatabase);
               if (stagedMetadata !== undefined && finalMetadata !== undefined) {
-                yield* fs.link(stagedMetadata, finalMetadata);
+                yield* fs.rename(stagedMetadata, finalMetadata);
                 createdPaths.push(finalMetadata);
               }
               if (stagedBrain !== undefined && finalBrain !== undefined) {
