@@ -166,13 +166,15 @@ const copyFileWithSide = Effect.fnUntraced(function* (from: string, to: string, 
           catch: (cause) =>
             isImportError(cause)
               ? cause
-              : importError(
-                  "Could not copy the Antigravity session state",
-                  from,
-                  true,
-                  cause,
-                  "source",
-                ),
+              : cause instanceof Error && "code" in cause && cause.code === "ELOOP"
+                ? importError("Refusing Antigravity session symbolic link", from)
+                : importError(
+                    "Could not copy the Antigravity session state",
+                    from,
+                    true,
+                    cause,
+                    "source",
+                  ),
         }),
         (handle) => Effect.promise(() => handle.close()),
       );
@@ -212,17 +214,58 @@ const copyFileWithSide = Effect.fnUntraced(function* (from: string, to: string, 
 // growing source, so read at most cap+1 bytes (undefined = over) and
 // drop it instead of staging an unbounded copy. Bytes stay exact.
 const readMetadataBounded = Effect.fnUntraced(function* (source: string) {
-  const fs = yield* FileSystem.FileSystem;
   return yield* Effect.scoped(
     Effect.gen(function* () {
-      const file = yield* fs.open(source, { flag: "r" });
+      // O_NONBLOCK + isFile: a FIFO swapped in after stat must not
+      // hang the copy. Source links still follow (own profile).
+      const file = yield* Effect.acquireRelease(
+        Effect.tryPromise({
+          try: async () => {
+            const handle = await NodeFSP.open(
+              source,
+              NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0),
+            );
+            try {
+              if (!(await handle.stat()).isFile()) {
+                throw importError("Refusing unsupported Antigravity session entry", source);
+              }
+            } catch (cause) {
+              await handle.close();
+              throw cause;
+            }
+            return handle;
+          },
+          catch: (cause) =>
+            isImportError(cause)
+              ? cause
+              : importError(
+                  "Could not copy the Antigravity session state",
+                  source,
+                  true,
+                  cause,
+                  "source",
+                ),
+        }),
+        (handle) => Effect.promise(() => handle.close()),
+      );
       const chunks: Array<Uint8Array> = [];
       let total = 0;
       while (total <= MAX_METADATA_READ_BYTES) {
-        const chunk = yield* file.readAlloc(MAX_METADATA_READ_BYTES + 1 - total);
-        if (Option.isNone(chunk) || chunk.value.byteLength === 0) break;
-        chunks.push(chunk.value);
-        total += chunk.value.byteLength;
+        const buffer = Buffer.alloc(MAX_METADATA_READ_BYTES + 1 - total);
+        const { bytesRead } = yield* Effect.tryPromise({
+          try: () => file.read(buffer, 0, buffer.byteLength, null),
+          catch: (cause) =>
+            importError(
+              "Could not copy the Antigravity session state",
+              source,
+              true,
+              cause,
+              "source",
+            ),
+        });
+        if (bytesRead === 0) break;
+        chunks.push(buffer.subarray(0, bytesRead));
+        total += bytesRead;
       }
       if (total > MAX_METADATA_READ_BYTES) return undefined;
       const bytes = new Uint8Array(total);
@@ -233,7 +276,7 @@ const readMetadataBounded = Effect.fnUntraced(function* (source: string) {
       }
       return bytes;
     }),
-  ).pipe(tagPlatformError("source", source));
+  );
 });
 
 const lstatOptional = Effect.fnUntraced(function* (target: string) {
@@ -287,14 +330,19 @@ const existingPath = Effect.fnUntraced(function* (input: {
 });
 
 // POSIX modes only; Windows ACLs are left to the profile defaults.
-const chmodPrivate = Effect.fn("AntigravitySessionImport.chmodPrivate")(function* (
-  target: string,
-  mode: number,
-) {
+const chmodPrivate = Effect.fnUntraced(function* (target: string, mode: number) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   if (path.sep === "\\") return;
   const info = yield* fs.lstat(target);
+  if (info.type === "SymbolicLink") {
+    return yield* refuse(
+      "Refusing Antigravity profile symbolic link",
+      target,
+      false,
+      "destination",
+    );
+  }
   if ((info.mode & 0o777) !== mode) yield* fs.chmod(target, mode);
 });
 
@@ -614,38 +662,44 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
         if (blocked) {
           preserve = true;
         } else {
-          const restored: Array<{ readonly from: string; readonly to: string }> = [];
-          for (const entry of previous) {
-            const renamed = yield* fs.rename(entry.from, entry.to).pipe(
-              Effect.as(true),
-              Effect.catch((cause) =>
-                Effect.logWarning("Could not restore previous Antigravity session state.", {
-                  path: entry.to,
-                  cause,
-                }).pipe(Effect.as(false)),
-              ),
-            );
-            if (!renamed) {
-              // Roll the restored pieces back into staging so the
-              // previous snapshot stays all-or-nothing for a later
-              // sweep, and preserve the staging directory.
-              preserve = true;
-              for (const done of restored.toReversed()) {
-                yield* fs
-                  .rename(done.to, done.from)
-                  .pipe(
-                    Effect.catch((cause) =>
-                      Effect.logWarning(
-                        "Could not roll a restored Antigravity snapshot piece back into staging.",
-                        { path: done.from, cause },
-                      ),
-                    ),
-                  );
+          // Uninterruptible like install: interruption mid-restore
+          // must not strand a mixed live snapshot.
+          yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              const restored: Array<{ readonly from: string; readonly to: string }> = [];
+              for (const entry of previous) {
+                const renamed = yield* fs.rename(entry.from, entry.to).pipe(
+                  Effect.as(true),
+                  Effect.catch((cause) =>
+                    Effect.logWarning("Could not restore previous Antigravity session state.", {
+                      path: entry.to,
+                      cause,
+                    }).pipe(Effect.as(false)),
+                  ),
+                );
+                if (!renamed) {
+                  // Roll the restored pieces back into staging so the
+                  // previous snapshot stays all-or-nothing for a later
+                  // sweep, and preserve the staging directory.
+                  preserve = true;
+                  for (const done of restored.toReversed()) {
+                    yield* fs
+                      .rename(done.to, done.from)
+                      .pipe(
+                        Effect.catch((cause) =>
+                          Effect.logWarning(
+                            "Could not roll a restored Antigravity snapshot piece back into staging.",
+                            { path: done.from, cause },
+                          ),
+                        ),
+                      );
+                  }
+                  break;
+                }
+                restored.push(entry);
               }
-              break;
-            }
-            restored.push(entry);
-          }
+            }),
+          );
         }
       } else {
         // A live database supersedes the previous copy, unless a
@@ -1037,6 +1091,16 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       brainDirectory,
       conversationId: destinationId,
     });
+    if (
+      input.refreshExisting !== true &&
+      (yield* hasCompleteDestinationSession({
+        profileRoot,
+        conversationId: destinationId,
+        sourceHasBrain: true,
+      }))
+    ) {
+      return true;
+    }
     if (candidates.length === 0) {
       if (preferredMissingDatabase || collectionFailures.some((failure) => failure.retryable)) {
         return false;
@@ -1320,6 +1384,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
               }
             }
           }
+          if (stagedMetadata === undefined && metadataBytes <= MAX_METADATA_READ_BYTES) {
+            // Dropped sidecar: refund its charge to the brain budget.
+            budget.bytesRemaining += metadataBytes;
+          }
           let stagedBrain: string | undefined;
           if (Option.isSome(sourceBrain)) {
             yield* fs
@@ -1534,7 +1602,7 @@ export const importAntigravitySessionState = (input: AntigravitySessionImportInp
             "Could not copy the Antigravity session state",
             cause.reason._tag !== "BadArgument" && typeof cause.reason.pathOrDescriptor === "string"
               ? cause.reason.pathOrDescriptor
-              : input.sourceFilePath,
+              : input.stateDir,
             true,
             cause,
             "destination",

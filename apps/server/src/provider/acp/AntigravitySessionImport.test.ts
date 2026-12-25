@@ -1661,22 +1661,9 @@ it.effect("a metadata staging failure reports the side that actually failed", ()
         refreshExisting: true,
       }).pipe(Effect.provideService(FileSystem.FileSystem, failingFs));
 
-    const sourceError = yield* failureOf(
-      importWithoutCwd({
-        ...fs,
-        open: (target: string, options?: Parameters<typeof fs.open>[1]) =>
-          target === fixture.sourceMetadata
-            ? Effect.fail(
-                PlatformError.systemError({
-                  _tag: "PermissionDenied",
-                  module: "FileSystem",
-                  method: "open",
-                  pathOrDescriptor: target,
-                }),
-              )
-            : fs.open(target, options),
-      }),
-    );
+    yield* fs.chmod(fixture.sourceMetadata, 0o000);
+    const sourceError = yield* failureOf(importWithoutCwd(fs));
+    yield* fs.chmod(fixture.sourceMetadata, 0o644);
     expect(sourceError?.retryable).toBe(true);
     expect(sourceError?.side).toBe("source");
     expect(sourceError?.path).toBe(fixture.sourceMetadata);

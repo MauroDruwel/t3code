@@ -357,23 +357,42 @@ const make = Effect.gen(function* () {
               threadId,
               Effect.gen(function* () {
                 let sourceToRecord = source;
-                const finishExisting = Effect.fn("AgentSessionImporter.finishExisting")(
-                  function* () {
-                    // Already recorded, or runs advanced the native state:
-                    // no copy is pending, so duplicates may record too.
-                    copied = true;
-                    yield* persistRuntime;
-                    yield* runtimes.recordImportedTranscript({ threadId, source: sourceToRecord });
-                    return "existing" as const;
-                  },
-                );
+                const writeAllocated = Effect.fnUntraced(function* (
+                  events: ReadonlyArray<OrchestrationV2DomainEvent>,
+                ) {
+                  yield* eventSink.write({
+                    events: yield* Effect.forEach(events, (event) =>
+                      Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({
+                        ...event,
+                        id,
+                      })),
+                    ),
+                  });
+                });
+                const finishExisting = Effect.fn("AgentSessionImporter.finishExisting")(function* (
+                  events: ReadonlyArray<OrchestrationV2DomainEvent> = [],
+                ) {
+                  // Already recorded, or runs advanced the native state:
+                  // no copy is pending, so duplicates may record too.
+                  copied = true;
+                  if (events.length > 0) yield* writeAllocated(events);
+                  yield* persistRuntime;
+                  yield* runtimes.recordImportedTranscript({
+                    threadId,
+                    source: sourceToRecord,
+                  });
+                  return "existing" as const;
+                });
                 const finishRefreshed = Effect.fn("AgentSessionImporter.finishRefreshed")(
-                  function* () {
-                    // No runs: refresh the snapshot with the history, and
-                    // record only once the snapshot matches it.
+                  function* (events: ReadonlyArray<OrchestrationV2DomainEvent> = []) {
+                    // No runs: refresh the snapshot with the history.
+                    // Events and the recorded baseline only land once
+                    // the copy does, so a retryable copy failure cannot
+                    // desync the title baseline from the thread title.
                     copied = yield* copyAntigravityState(true);
                     yield* persistRuntime;
                     if (copied) {
+                      if (events.length > 0) yield* writeAllocated(events);
                       yield* runtimes.recordImportedTranscript({
                         threadId,
                         source: sourceToRecord,
@@ -423,27 +442,18 @@ const make = Effect.gen(function* () {
                 // A manual rename must not advance the recorded baseline:
                 // recording the new source title would let the next source
                 // rename overwrite the manual title as if it were imported.
-                if (
-                  thread.source === "antigravity" &&
-                  previousTitle !== undefined &&
-                  lockedThread.title !== previousTitle
-                ) {
-                  sourceToRecord = { ...source, title: previousTitle };
+                if (thread.source === "antigravity" && previousTitle !== undefined) {
+                  sourceToRecord = {
+                    ...source,
+                    // Baseline only advances when the refresh was
+                    // actually applied; an ignored rename (manual
+                    // rename, or runs already exist) is remembered
+                    // as seen so it is not re-read every import.
+                    title: titleEvents.length > 0 ? importedTitle : previousTitle,
+                    seenTitle: importedTitle,
+                  };
                 }
-                const writeAllocated = Effect.fnUntraced(function* (
-                  events: ReadonlyArray<OrchestrationV2DomainEvent>,
-                ) {
-                  yield* eventSink.write({
-                    events: yield* Effect.forEach(events, (event) =>
-                      Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({
-                        ...event,
-                        id,
-                      })),
-                    ),
-                  });
-                });
                 if (changed.length === 0 && stored.length === thread.messages.length) {
-                  if (titleEvents.length > 0) yield* writeAllocated(titleEvents);
                   // Exact transcript identity, not just the session:
                   // a refreshed copy that failed retryably is
                   // unrecorded and must retry; a title-only change
@@ -455,7 +465,9 @@ const make = Effect.gen(function* () {
                       completed.providerSessionId === source.providerSessionId &&
                       AgentSessionScanner.sameTranscriptIdentity(completed, source),
                   );
-                  return yield* runs.length > 0 || recorded ? finishExisting() : finishRefreshed();
+                  return yield* runs.length > 0 || recorded
+                    ? finishExisting(titleEvents)
+                    : finishRefreshed(titleEvents);
                 }
                 if (runs.length > 0) {
                   // Turns run here shift positions against a capped transcript window, so match
@@ -488,8 +500,7 @@ const make = Effect.gen(function* () {
                   ...changed,
                 ];
                 // Import event ids name a message slot, and a slot's later revisions need their own.
-                yield* writeAllocated(events);
-                return yield* finishRefreshed();
+                return yield* finishRefreshed(events);
               }),
             );
             if (current === "existing" && copied) {
@@ -555,6 +566,8 @@ const make = Effect.gen(function* () {
               strength: "strong",
             },
             nativeConversationHeadRef: null,
+            // Antigravity ACP sessions are not loaded in the provider
+            // until resumed; other sources resume by id as idle.
             status: thread.source === "antigravity" ? "not_loaded" : "idle",
             firstRunOrdinal: null,
             lastRunOrdinal: null,
