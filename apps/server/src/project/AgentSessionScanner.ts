@@ -2135,7 +2135,7 @@ export const make = Effect.gen(function* () {
       try: () => {
         const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
         try {
-          database.exec("PRAGMA busy_timeout = 100");
+          database.exec("PRAGMA busy_timeout = 0");
           return database.prepare(query).all(limit);
         } finally {
           database.close();
@@ -2574,6 +2574,7 @@ export const make = Effect.gen(function* () {
     // history queue does not. Unprocessed summary entries mean titles
     // this scan never saw.
     const queueIsSummary: Array<boolean> = [];
+    let summaryBytesRemaining = 8 * 1024 * 1024;
 
     // Every store is checked for conversation_summaries.db: its title
     // reflects /rename, while the CLI history.jsonl below only knows the
@@ -2607,7 +2608,7 @@ export const make = Effect.gen(function* () {
           try {
             database.exec("PRAGMA busy_timeout = 100");
             const rows: Array<unknown> = [];
-            let bytesRemaining = 8 * 1024 * 1024;
+            let bytesRemaining = summaryBytesRemaining;
             let overflow = false;
             const statement = database.prepare(
               "SELECT substr(conversation_id, 1, 64) AS conversation_id, " +
@@ -2637,7 +2638,7 @@ export const make = Effect.gen(function* () {
               }
               rows.push(row);
             }
-            return { rows, overflow };
+            return { rows, overflow, bytesRemaining };
           } finally {
             database.close();
           }
@@ -2650,9 +2651,16 @@ export const make = Effect.gen(function* () {
           return Effect.logWarning("Could not read Antigravity conversation summaries", {
             databasePath: dbPath,
             cause,
-          }).pipe(Effect.as({ rows: [] as Array<unknown>, overflow: false }));
+          }).pipe(
+            Effect.as({
+              rows: [] as Array<unknown>,
+              overflow: false,
+              bytesRemaining: summaryBytesRemaining,
+            }),
+          );
         }),
       );
+      summaryBytesRemaining = summaryRead.bytesRemaining;
       if (summaryRead.overflow) {
         truncated = true;
         summaryScanIncomplete = true;
@@ -2898,32 +2906,22 @@ export const make = Effect.gen(function* () {
       // Between stores the newest wins, scored by max(transcript,
       // summary database) mtime: a /rename touches only the database.
       // Tradeoff: database mtime is store-wide, not per-row.
-      let summaryTitle: string | undefined;
-      let summaryTitleMtimeMs = Number.NEGATIVE_INFINITY;
       const summaryTitleCandidates =
         winner.sessionId === undefined
           ? []
           : (summaryTitlesByConversationId.get(winner.sessionId.toLowerCase()) ?? []);
-      const scoredCandidates = summaryTitleCandidates.map((candidate) => ({
-        candidate,
-        storeCopyMtimeMs: ordered
-          .filter((copy) => copy.filePath.startsWith(candidate.storeDir + path.sep))
-          .reduce((newest, copy) => Math.max(newest, copy.mtimeMs), Number.NEGATIVE_INFINITY),
-      }));
-      // A store without a transcript copy must not outscore the owning
-      // store through unrelated activity bumping its database mtime.
-      const owningCandidates = scoredCandidates.filter(
-        ({ storeCopyMtimeMs }) => storeCopyMtimeMs !== Number.NEGATIVE_INFINITY,
-      );
-      for (const { candidate, storeCopyMtimeMs } of owningCandidates.length > 0
-        ? owningCandidates
-        : scoredCandidates) {
-        const candidateMtimeMs = Math.max(storeCopyMtimeMs, candidate.databaseMtimeMs);
-        if (candidateMtimeMs > summaryTitleMtimeMs) {
-          summaryTitle = candidate.title;
-          summaryTitleMtimeMs = candidateMtimeMs;
-        }
-      }
+      // Deterministic: the summary title from the store holding the
+      // newest transcript copy wins. Store-wide database mtimes do not
+      // establish per-row rename order, so they are not scored.
+      const summaryTitle = summaryTitleCandidates
+        .map((candidate) => ({
+          candidate,
+          storeCopyMtimeMs: ordered
+            .filter((copy) => copy.filePath.startsWith(candidate.storeDir + path.sep))
+            .reduce((newest, copy) => Math.max(newest, copy.mtimeMs), Number.NEGATIVE_INFINITY),
+        }))
+        .toSorted((left, right) => right.storeCopyMtimeMs - left.storeCopyMtimeMs)[0]
+        ?.candidate.title;
       const title =
         summaryTitle ?? winner.title ?? ordered.find((copy) => copy.title !== undefined)?.title;
       // An incomplete summary scan may hide a /rename in any store, so
@@ -3115,7 +3113,10 @@ export const make = Effect.gen(function* () {
           const configured = instance.environment?.findLast(
             (variable) => (isWindows ? variable.name.toUpperCase() : variable.name) === name,
           )?.value;
-          return typeof configured === "string" ? configured : hostEnvironment[name];
+          if (typeof configured === "string") return configured;
+          if (!isWindows) return hostEnvironment[name];
+          const hostKey = Object.keys(hostEnvironment).find((key) => key.toUpperCase() === name);
+          return hostKey === undefined ? undefined : hostEnvironment[hostKey];
         };
 
         let homePath: string;
@@ -3618,11 +3619,46 @@ export const make = Effect.gen(function* () {
             ...(transcript.fallbackTranscripts ?? []),
           ];
           let skipped: AgentSessionRecentThread | undefined;
-          // The first two copies charge the import budget once, at the
-          // largest copy tried. Further attempts charge in full, so many
-          // large copies cannot amplify reads past the budget.
+          // A recorded fallback copy settles the conversation before
+          // any budget is spent re-reading a corrupt newer copy.
+          if (attempts.length > 1) {
+            for (const attempt of attempts) {
+              const completed = completedByFile.get(
+                `${candidate.providerInstanceId}\0${attempt.filePath}`,
+              );
+              if (completed === undefined) continue;
+              const stats = yield* statOption(attempt.filePath);
+              if (Option.isNone(stats) || stats.value.type !== "File") continue;
+              const identity = transcriptIdentity(attempt.filePath, stats.value);
+              const completedSource = completed.find(
+                (source) =>
+                  source.provider === candidate.source && sameTranscriptIdentity(source, identity),
+              );
+              const titleChanged =
+                candidate.source === "antigravity" &&
+                transcript.title !== undefined &&
+                transcript.titleMayBeStale !== true &&
+                completedSource?.title !== undefined &&
+                completedSource.title !== transcript.title &&
+                completedSource.seenTitle !== transcript.title;
+              if (completedSource !== undefined && !titleChanged) {
+                const sessionKey = `${completedSource.providerInstanceId}\0${
+                  completedSource.provider === "antigravity"
+                    ? completedSource.providerSessionId.toLowerCase()
+                    : completedSource.providerSessionId
+                }`;
+                if (importedSessions.has(sessionKey)) {
+                  return Option.none<AgentSessionRecentThread>();
+                }
+                importedSessions.add(sessionKey);
+                return Option.some<AgentSessionRecentThread>({
+                  _tag: "AlreadyImported",
+                  source: completedSource,
+                });
+              }
+            }
+          }
           let chargedBytes = 0;
-          let attemptsRead = 0;
           for (const attempt of attempts) {
             const completed = completedByFile.get(
               `${candidate.providerInstanceId}\0${attempt.filePath}`,
@@ -3672,8 +3708,7 @@ export const make = Effect.gen(function* () {
             if (identity.size > MAX_IMPORTED_TRANSCRIPT_BYTES) {
               return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
             }
-            const charge =
-              attemptsRead < 2 ? Math.max(0, identity.size - chargedBytes) : identity.size;
+            const charge = identity.size;
             if (
               transcriptsRemaining === 0 ||
               charge > bytesRemaining ||
@@ -3686,11 +3721,7 @@ export const make = Effect.gen(function* () {
               return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
             }
             bytesRemaining -= charge;
-            chargedBytes =
-              attemptsRead < 2
-                ? Math.max(chargedBytes, identity.size)
-                : chargedBytes + identity.size;
-            attemptsRead += 1;
+            chargedBytes += identity.size;
             const snapshot = yield* readTranscript(
               attempt.filePath,
               identity,
