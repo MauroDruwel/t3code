@@ -1775,6 +1775,10 @@ export const make = Effect.gen(function* () {
             let cwd = Option.none<string>();
             let claudeFields = emptyClaudeFields;
             let antigravityRecordType: string | undefined;
+            // A budget drop cut a top-level key or the type value, so
+            // the type is unknown and may be a dropped real message.
+            // A later duplicate type reported in full clears this.
+            let antigravityTypeUnknown = false;
             // Whether the last top-level content string was skipped
             // because an earlier duplicate type field named a non-message
             // record. JSON.parse keeps the last duplicate key, so if the
@@ -1823,8 +1827,11 @@ export const make = Effect.gen(function* () {
                       (antigravityRecordType === undefined ||
                         antigravityRecordType === "USER_INPUT" ||
                         antigravityRecordType === "PLANNER_RESPONSE"));
-                  if (jsonPath.length === 1 && jsonPath[0] === "content" && kind === "string") {
-                    antigravityLastContentSkipped = !selected;
+                  if (jsonPath.length === 1 && jsonPath[0] === "content") {
+                    // A later duplicate content wins (JSON.parse keeps the
+                    // last key): a non-string content replaces any skipped
+                    // string, so nothing was lost.
+                    antigravityLastContentSkipped = kind === "string" && !selected;
                   }
                   return selected;
                 },
@@ -1832,6 +1839,16 @@ export const make = Effect.gen(function* () {
                   onTopLevelString: (key, value) => {
                     if (source === "antigravity" && key === "type") {
                       antigravityRecordType = value;
+                      antigravityTypeUnknown = false;
+                    }
+                  },
+                  onTopLevelStringDropped: (key) => {
+                    if (source === "antigravity" && (key === undefined || key === "type")) {
+                      // The drop also counts as a dropped record: even if
+                      // the budget failure was in the type field itself,
+                      // earlier speculative content may already be gone.
+                      recordDropped = true;
+                      antigravityTypeUnknown = true;
                     }
                   },
                 },
@@ -1845,7 +1862,8 @@ export const make = Effect.gen(function* () {
               const value = reader.finish();
               if (
                 recordDropped &&
-                (antigravityRecordType === "USER_INPUT" ||
+                (antigravityTypeUnknown ||
+                  antigravityRecordType === "USER_INPUT" ||
                   antigravityRecordType === "PLANNER_RESPONSE")
               ) {
                 throw new TranscriptJsonLimitError({
@@ -1899,6 +1917,7 @@ export const make = Effect.gen(function* () {
               recordBytes = 0;
               recordDropped = false;
               antigravityRecordType = undefined;
+              antigravityTypeUnknown = false;
               antigravityLastContentSkipped = false;
               reader = createReader();
               decoder = new TextDecoder();
@@ -2424,6 +2443,14 @@ export const make = Effect.gen(function* () {
     // A summary database that could not be read in full may hold /rename
     // titles this scan never saw; CLI fallback titles are then stale.
     let summaryScanIncomplete = false;
+    // The CLI history was read from a tail window, so its earliest entry
+    // for a conversation may be missing and a history title may not be
+    // the first prompt.
+    let historyTailTruncated = false;
+    // Every summary title seen, by conversation, even when its row has no
+    // usable workspace or transcript in that store: another store may hold
+    // the transcript, and the /rename title still belongs to it.
+    const summaryTitlesByConversationId = new Map<string, string>();
     const transcripts: Array<TranscriptCandidate> = [];
     const seenPaths = new Map<string, number>();
     // Transcripts whose title came from a summary database. A summary title
@@ -2641,11 +2668,17 @@ export const make = Effect.gen(function* () {
             );
           }
         }
-        if (cwdCandidates.length === 0) continue;
         const title =
           typeof row.title === "string" && row.title.trim().length > 0
             ? graphemePrefix(row.title.trim().split("\n", 1)[0] ?? "", 100).trim() || undefined
             : undefined;
+        if (
+          title !== undefined &&
+          !summaryTitlesByConversationId.has(conversationId.toLowerCase())
+        ) {
+          summaryTitlesByConversationId.set(conversationId.toLowerCase(), title);
+        }
+        if (cwdCandidates.length === 0) continue;
         queue.push({ storeDir, conversationId, cwdCandidates, title, titleFromSummary: true });
       }
       if (queue.length > 0) {
@@ -2668,7 +2701,10 @@ export const make = Effect.gen(function* () {
           const file = yield* fileSystem.open(historyPath, { flag: "r" });
           const size = Number((yield* file.stat).size);
           const start = Math.max(0, size - MAX_CODEX_SESSION_INDEX_BYTES - 1);
-          if (start > 0) truncated = true;
+          if (start > 0) {
+            truncated = true;
+            historyTailTruncated = true;
+          }
           yield* file.seek(BigInt(start), "start");
           const bytes = yield* file.readAlloc(size - start);
           const text = Option.match(bytes, {
@@ -2722,7 +2758,10 @@ export const make = Effect.gen(function* () {
             else truncated = true;
           }
           cliConversations.set(key, {
-            conversationId,
+            // Keep the earliest casing: it names the transcript directory
+            // as created, and a later differently-cased entry must not
+            // point the lookup at a directory that does not exist.
+            conversationId: existing.conversationId,
             cwdCandidates: existing.cwdCandidates,
             title: existing.title ?? title,
           });
@@ -2792,16 +2831,20 @@ export const make = Effect.gen(function* () {
       const winner = ordered[0]!;
       // A summary title reflects /rename, so it beats the CLI history's
       // first-prompt title even when the CLI copy is the newest transcript.
-      const summaryTitle = ordered.find(
-        (copy) => copy.title !== undefined && summaryTitlePaths.has(copy.filePath),
-      )?.title;
+      const summaryTitle =
+        ordered.find((copy) => copy.title !== undefined && summaryTitlePaths.has(copy.filePath))
+          ?.title ??
+        (winner.sessionId === undefined
+          ? undefined
+          : summaryTitlesByConversationId.get(winner.sessionId.toLowerCase()));
       const title =
         summaryTitle ?? winner.title ?? ordered.find((copy) => copy.title !== undefined)?.title;
-      // An incomplete summary scan may hide a /rename, and which store
-      // was incomplete cannot be told apart here. Conservative even for
-      // the winning copy's summary title: it only delays a rename
-      // refresh until a complete scan, never downgrades the title.
-      const titleMayBeStale = summaryScanIncomplete && title !== undefined;
+      // An incomplete summary scan may hide a /rename in any store, so
+      // stay conservative even with no visible title (the derived
+      // first-prompt title is just as stale). A tail-truncated history
+      // may likewise title from a later prompt, absent a summary title.
+      const titleMayBeStale =
+        summaryScanIncomplete || (historyTailTruncated && summaryTitle === undefined);
       // Copies in different stores can name different workspaces. Keep the
       // newest transcript, but select the workspace independently.
       let cwd = winner.cwd;
