@@ -2447,10 +2447,17 @@ export const make = Effect.gen(function* () {
     // for a conversation may be missing and a history title may not be
     // the first prompt.
     let historyTailTruncated = false;
-    // Every summary title seen, by conversation, even when its row has no
-    // usable workspace or transcript in that store: another store may hold
-    // the transcript, and the /rename title still belongs to it.
-    const summaryTitlesByConversationId = new Map<string, string>();
+    // Every summary title seen, by conversation and store, even without
+    // a usable workspace or transcript there. Candidates compete on
+    // recency at dedupe time, never on fixed store scan order.
+    const summaryTitlesByConversationId = new Map<
+      string,
+      Array<{
+        readonly title: string;
+        readonly storeDir: string;
+        readonly databaseMtimeMs: number;
+      }>
+    >();
     const transcripts: Array<TranscriptCandidate> = [];
     const seenPaths = new Map<string, number>();
     // Transcripts whose title came from a summary database. A summary title
@@ -2633,6 +2640,10 @@ export const make = Effect.gen(function* () {
         truncated = true;
         summaryScanIncomplete = true;
       }
+      const databaseMtimeMs = Option.match(dbStats.value.mtime, {
+        onNone: () => 0,
+        onSome: (mtime) => mtime.getTime(),
+      });
       const queue: Array<AntigravityEntry> = [];
       for (const rawRow of summaryRead.rows) {
         const decodedRow = decodeAntigravitySummaryRow(rawRow);
@@ -2672,11 +2683,15 @@ export const make = Effect.gen(function* () {
           typeof row.title === "string" && row.title.trim().length > 0
             ? graphemePrefix(row.title.trim().split("\n", 1)[0] ?? "", 100).trim() || undefined
             : undefined;
-        if (
-          title !== undefined &&
-          !summaryTitlesByConversationId.has(conversationId.toLowerCase())
-        ) {
-          summaryTitlesByConversationId.set(conversationId.toLowerCase(), title);
+        if (title !== undefined) {
+          const key = conversationId.toLowerCase();
+          const candidates = summaryTitlesByConversationId.get(key) ?? [];
+          // Rows arrive newest-first within one database, so its first
+          // title for a conversation is that store's only candidate.
+          if (!candidates.some((candidate) => candidate.storeDir === storeDir)) {
+            candidates.push({ title, storeDir, databaseMtimeMs });
+            summaryTitlesByConversationId.set(key, candidates);
+          }
         }
         if (cwdCandidates.length === 0) continue;
         queue.push({ storeDir, conversationId, cwdCandidates, title, titleFromSummary: true });
@@ -2829,14 +2844,32 @@ export const make = Effect.gen(function* () {
             Number(path.basename(left.filePath) === "transcript_full.jsonl"),
       );
       const winner = ordered[0]!;
-      // A summary title reflects /rename, so it beats the CLI history's
-      // first-prompt title even when the CLI copy is the newest transcript.
-      const summaryTitle =
-        ordered.find((copy) => copy.title !== undefined && summaryTitlePaths.has(copy.filePath))
-          ?.title ??
-        (winner.sessionId === undefined
-          ? undefined
-          : summaryTitlesByConversationId.get(winner.sessionId.toLowerCase()));
+      // A summary (/rename) title beats the CLI first-prompt title.
+      // Between stores the newest wins: transcript mtime in the
+      // candidate's store, else its summary database mtime; scan
+      // order only breaks exact ties.
+      let summaryTitle: string | undefined;
+      let summaryTitleMtimeMs = Number.NEGATIVE_INFINITY;
+      const summaryTitleCandidates =
+        winner.sessionId === undefined
+          ? []
+          : (summaryTitlesByConversationId.get(winner.sessionId.toLowerCase()) ?? []);
+      for (const candidate of summaryTitleCandidates) {
+        const storeCopyMtimeMs = ordered
+          .filter((copy) => copy.filePath.startsWith(candidate.storeDir + path.sep))
+          .reduce((newest, copy) => Math.max(newest, copy.mtimeMs), Number.NEGATIVE_INFINITY);
+        const candidateMtimeMs =
+          storeCopyMtimeMs === Number.NEGATIVE_INFINITY
+            ? candidate.databaseMtimeMs
+            : storeCopyMtimeMs;
+        if (candidateMtimeMs > summaryTitleMtimeMs) {
+          summaryTitle = candidate.title;
+          summaryTitleMtimeMs = candidateMtimeMs;
+        }
+      }
+      summaryTitle ??= ordered.find(
+        (copy) => copy.title !== undefined && summaryTitlePaths.has(copy.filePath),
+      )?.title;
       const title =
         summaryTitle ?? winner.title ?? ordered.find((copy) => copy.title !== undefined)?.title;
       // An incomplete summary scan may hide a /rename in any store, so

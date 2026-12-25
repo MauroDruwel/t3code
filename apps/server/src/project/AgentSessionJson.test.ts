@@ -152,6 +152,13 @@ describe("transcript JSON projection", () => {
       reported: [["type", "TOOL_CALL"]],
       dropped: ["content"],
     });
+    // The budget runs out exactly at endString: the complete type value
+    // was already reported, so it must not also be reported as dropped
+    // (which would mark a known type as unknown).
+    expect(run(300, ['{"type":"USER_INPUT"}'])).toEqual({
+      reported: [["type", "USER_INPUT"]],
+      dropped: [],
+    });
   });
 
   it("does not charge keys in unselected objects", () => {
