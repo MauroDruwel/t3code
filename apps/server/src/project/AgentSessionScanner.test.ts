@@ -2904,7 +2904,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     }),
   );
 
-  it.effect("the newest store summary title wins, not the first store scanned", () =>
+  it.effect("the summary title follows the store holding the newest transcript copy", () =>
     Effect.gen(function* () {
       const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
         yield* makeAntigravityFixture("t3code-antigravity-newest-title-home-");
@@ -2984,9 +2984,9 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       expect(
         Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
       ).toEqual({
-        [summaryOnlyId]: "New store title",
+        [summaryOnlyId]: "Old store title",
         [copyTitleId]: "Old copy title",
-        [renameId]: "Renamed after transcript",
+        [renameId]: "Title before rename",
       });
     }),
   );

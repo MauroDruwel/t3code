@@ -270,7 +270,22 @@ const make = Effect.gen(function* () {
         }
         if (outcome._tag === "Duplicate") {
           if (importedThreadIds.has(threadId)) {
-            yield* runtimes.recordImportedTranscript({ threadId, source }).pipe(Effect.ignore);
+            // A duplicate copy must not overwrite the title baseline
+            // manual-rename protection relies on.
+            const key = `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`;
+            const previousTitle = previousTitles.get(key);
+            const previousSource = previousSources.get(key);
+            const recorded =
+              source.provider === "antigravity" && previousTitle !== undefined
+                ? {
+                    ...source,
+                    title: previousTitle,
+                    seenTitle: previousSource?.seenTitle ?? previousTitle,
+                  }
+                : source;
+            yield* runtimes
+              .recordImportedTranscript({ threadId, source: recorded })
+              .pipe(Effect.ignore);
           }
           return;
         }
@@ -462,7 +477,8 @@ const make = Effect.gen(function* () {
                 const seenOnlySource =
                   thread.source === "antigravity" &&
                   previousTitle !== undefined &&
-                  previousSource !== undefined
+                  previousSource !== undefined &&
+                  previousSource.seenTitle !== importedTitle
                     ? { ...previousSource, title: previousTitle, seenTitle: importedTitle }
                     : undefined;
                 if (thread.source === "antigravity" && previousTitle !== undefined) {
