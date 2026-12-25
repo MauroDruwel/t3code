@@ -69,11 +69,6 @@ import * as T3ProjectFileLoader from "./T3ProjectFileLoader.ts";
 const projectId = ProjectId.make("agent-session-import-project");
 const timestamp = "2026-09-01T10:00:00.000Z";
 const now = DateTime.makeUnsafe(timestamp);
-const message = (role: "user" | "assistant", text: string) => ({
-  role,
-  text,
-  createdAt: timestamp,
-});
 const stores = Layer.mergeAll(
   EventStore.layer,
   ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
@@ -119,7 +114,10 @@ function candidate(
       createdAt: timestamp,
       updatedAt: timestamp,
       omittedMessageCount: 0,
-      messages: [message("user", "Fix it"), message("assistant", "Fixed")],
+      messages: [
+        { role: "user" as const, text: "Fix it", createdAt: timestamp },
+        { role: "assistant" as const, text: "Fixed", createdAt: timestamp },
+      ],
     },
     worktree: null as { path: string; branch: string | null } | null,
   } satisfies AgentSessionScanner.AgentSessionRecentThread;
@@ -208,7 +206,6 @@ const seedOwner = Effect.fn(function* (
   return threadId;
 });
 
-const unused = () => Effect.die("unused in AgentSessionImporter tests");
 const makeSnapshotRuntime = (
   input: ProviderAdapter.ProviderAdapterOpenSessionInput,
   readThreadSnapshot: ProviderAdapter.ProviderAdapterSessionRuntime["readThreadSnapshot"],
@@ -229,15 +226,15 @@ const makeSnapshotRuntime = (
     lastError: null,
   },
   events: Stream.empty,
-  ensureThread: unused,
+  ensureThread: () => Effect.die("unused in AgentSessionImporter tests"),
   resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
-  startTurn: unused,
-  steerTurn: unused,
-  interruptTurn: unused,
-  respondToRuntimeRequest: unused,
+  startTurn: () => Effect.die("unused in AgentSessionImporter tests"),
+  steerTurn: () => Effect.die("unused in AgentSessionImporter tests"),
+  interruptTurn: () => Effect.die("unused in AgentSessionImporter tests"),
+  respondToRuntimeRequest: () => Effect.die("unused in AgentSessionImporter tests"),
   readThreadSnapshot,
-  rollbackThread: unused,
-  forkThread: unused,
+  rollbackThread: () => Effect.die("unused in AgentSessionImporter tests"),
+  forkThread: () => Effect.die("unused in AgentSessionImporter tests"),
 });
 
 const makeSnapshotAdapter = (
@@ -464,141 +461,6 @@ const runtimeOf = Effect.fn(function* (threadId: ThreadId) {
   return (yield* runtimes.list()).find((runtime) => runtime.threadId === threadId);
 });
 
-const threadOf = Effect.fn(function* (threadId: ThreadId) {
-  const projections = yield* ProjectionStore.ProjectionStoreV2;
-  return (yield* projections.getThreadRecords(threadId, [])).thread;
-});
-const messageTexts = Effect.fn(function* (threadId: ThreadId) {
-  const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const records = yield* projections.getThreadRecords(threadId, ["messages"]);
-  return records.messages.map((entry) => entry.text);
-});
-const importedTranscripts = Effect.fn(function* (threadId: ThreadId) {
-  const runtime = yield* runtimeOf(threadId);
-  const payload = runtime?.runtimePayload as
-    | { importedTranscripts?: ReadonlyArray<unknown> }
-    | undefined;
-  return payload?.importedTranscripts;
-});
-
-/** A later copy of `first`'s transcript, optionally renamed and continued. */
-const continuedCandidate = (
-  selection: Parameters<typeof candidate>[0],
-  first: ReturnType<typeof candidate>,
-  extra: ReadonlyArray<ReturnType<typeof message>> = [],
-  overrides: {
-    readonly size?: number;
-    readonly mtimeMs?: number;
-    readonly title?: string;
-    readonly filePath?: string;
-  } = {},
-) => {
-  const next = candidate(selection, first.source.providerSessionId, first.source.provider);
-  next.source.size = overrides.size ?? 200;
-  next.source.mtimeMs = overrides.mtimeMs ?? 3;
-  if (overrides.filePath !== undefined) next.source.filePath = overrides.filePath;
-  if (overrides.title !== undefined) next.source.title = next.thread.title = overrides.title;
-  next.thread.messages.push(...extra);
-  return next;
-};
-
-const renameThread = Effect.fn(function* (
-  thread: OrchestrationV2AppThread,
-  title: string,
-  suffix = "manual-rename",
-  occurredAt = now,
-) {
-  const sink = yield* EventSink.EventSinkV2;
-  yield* sink.write({
-    events: [
-      {
-        id: EventId.make(`${thread.id}:${suffix}`),
-        type: "thread.metadata-updated",
-        threadId: thread.id,
-        providerInstanceId: thread.providerInstanceId,
-        occurredAt,
-        payload: { ...thread, title },
-      },
-    ],
-  });
-});
-const writeDeletedThread = Effect.fn(function* (
-  thread: OrchestrationV2AppThread,
-  payload: OrchestrationV2AppThread,
-) {
-  const sink = yield* EventSink.EventSinkV2;
-  yield* sink.write({
-    events: [
-      {
-        id: EventId.make(`${thread.id}:deleted`),
-        type: "thread.deleted",
-        threadId: thread.id,
-        providerInstanceId: thread.providerInstanceId,
-        occurredAt: now,
-        payload,
-      },
-    ],
-  });
-});
-const runEvent = (thread: OrchestrationV2AppThread) => ({
-  id: EventId.make(`${thread.id}:run`),
-  type: "run.updated" as const,
-  threadId: thread.id,
-  occurredAt: now,
-  payload: {
-    id: RunId.make(`${thread.id}:run`),
-    threadId: thread.id,
-    ordinal: 1,
-    providerInstanceId: thread.providerInstanceId,
-    modelSelection: thread.modelSelection,
-    providerThreadId: null,
-    userMessageId: MessageId.make(`${thread.id}:prompt`),
-    rootNodeId: null,
-    activeAttemptId: null,
-    status: "queued" as const,
-    requestedAt: now,
-    startedAt: null,
-    completedAt: null,
-    checkpointId: null,
-    contextHandoffId: null,
-  },
-});
-const writeRun = Effect.fn(function* (thread: OrchestrationV2AppThread) {
-  const sink = yield* EventSink.EventSinkV2;
-  yield* sink.write({ events: [runEvent(thread)] });
-});
-const replayedMessage = (
-  threadId: ThreadId,
-  role: "user" | "assistant",
-  text: string,
-  id = `replayed:${text}`,
-) => ({
-  createdBy: role === "user" ? ("user" as const) : ("agent" as const),
-  creationSource: "provider" as const,
-  id: MessageId.make(id),
-  threadId,
-  runId: null,
-  nodeId: null,
-  role,
-  text,
-  attachments: [],
-  streaming: false,
-  createdAt: now,
-  updatedAt: now,
-});
-const withDb = <T>(
-  databasePath: string,
-  run: (database: NodeSqlite.DatabaseSync) => T,
-  readOnly = false,
-): T => {
-  const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly });
-  try {
-    return run(database);
-  } finally {
-    database.close();
-  }
-};
-
 it.effect(
   "ignores owned sessions, including archived and deleted threads, but imports other instances and unowned sessions",
   () =>
@@ -732,7 +594,11 @@ it.effect(
       expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
       expect(yield* events.read({ threadId }).pipe(Stream.runCollect)).toEqual(committed);
       expect(importer.published).toHaveLength(6);
-      expect(yield* messageTexts(threadId)).toEqual(["Fix it", "Fixed"]);
+      expect(
+        (yield* projections.getThreadRecords(threadId, ["messages"])).messages.map(
+          (message) => message.text,
+        ),
+      ).toEqual(["Fix it", "Fixed"]);
       expect(yield* runtimeOf(threadId)).toMatchObject({
         providerInstanceId: source.source.providerInstanceId,
         resumeCursor: { threadId: source.source.providerSessionId },
@@ -793,38 +659,63 @@ it.effect("re-import brings a continued transcript into an import thread with no
     yield* (yield* makeImporter([first])).run;
     expect((yield* projections.getThreadRecords(threadId, ["runs"])).runs).toEqual([]);
 
-    const continued = continuedCandidate(CLAUDE_MODEL_SELECTION, first, [
-      message("user", "Continue in the terminal"),
-      message("assistant", "Continued in the terminal"),
-    ]);
+    const continued = candidate(
+      CLAUDE_MODEL_SELECTION,
+      first.source.providerSessionId,
+      "claudeAgent",
+    );
+    continued.source.size = 200;
+    continued.source.mtimeMs = 3;
+    continued.thread.messages.push(
+      { role: "user", text: "Continue in the terminal", createdAt: timestamp },
+      { role: "assistant", text: "Continued in the terminal", createdAt: timestamp },
+    );
 
     expect(yield* (yield* makeImporter([continued])).run).toMatchObject({ skippedCount: 0 });
-    expect(yield* messageTexts(threadId)).toEqual([
-      "Fix it",
-      "Fixed",
-      "Continue in the terminal",
-      "Continued in the terminal",
-    ]);
+    expect(
+      (yield* projections.getThreadRecords(threadId, ["messages"])).messages.map(
+        (message) => message.text,
+      ),
+    ).toEqual(["Fix it", "Fixed", "Continue in the terminal", "Continued in the terminal"]);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("re-import refreshes a source rename but keeps a manual rename", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
     const sourceRenamed = candidate(CODEX_MODEL_SELECTION, "source-renamed");
     const manualRenamed = candidate(CODEX_MODEL_SELECTION, "manual-renamed");
     yield* (yield* makeImporter([sourceRenamed, manualRenamed])).run;
 
-    yield* renameThread(yield* threadOf(importId(manualRenamed)), "Manual title");
+    const manualThreadId = importId(manualRenamed);
+    const { thread: manualThread } = yield* projections.getThreadRecords(manualThreadId, []);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${manualThreadId}:manual-rename`),
+          type: "thread.metadata-updated",
+          threadId: manualThreadId,
+          providerInstanceId: manualThread.providerInstanceId,
+          occurredAt: now,
+          payload: { ...manualThread, title: "Manual title" },
+        },
+      ],
+    });
 
-    const continued = [sourceRenamed, manualRenamed].map((first) =>
-      continuedCandidate(
-        CODEX_MODEL_SELECTION,
-        first,
-        [message("user", "Continue in the terminal")],
-        { title: "Renamed in source" },
-      ),
-    );
+    const continued = [sourceRenamed, manualRenamed].map((first) => {
+      const next = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId);
+      next.source.size = 200;
+      next.source.mtimeMs = 3;
+      next.source.title = "Renamed in source";
+      next.thread.title = "Renamed in source";
+      next.thread.messages.push({
+        role: "user" as const,
+        text: "Continue in the terminal",
+        createdAt: timestamp,
+      });
+      return next;
+    });
     expect(yield* (yield* makeImporter(continued)).run).toMatchObject({ skippedCount: 0 });
 
     const titles = yield* Effect.forEach([sourceRenamed, manualRenamed], (first) =>
@@ -843,34 +734,53 @@ it.effect("re-import refreshes a source rename but keeps a manual rename", () =>
 it.effect("re-import keeps a manual rename back to an older imported title", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
     const first = candidate(CODEX_MODEL_SELECTION, "renamed-back");
     const threadId = importId(first);
     yield* (yield* makeImporter([first])).run;
 
     // A second copy of the same session carries the source rename, so both
     // titles stay recorded as previously imported.
-    const renamed = continuedCandidate(
-      CODEX_MODEL_SELECTION,
-      first,
-      [message("user", "Continue in the terminal")],
-      { title: "Renamed in source", filePath: "/tmp/codex/renamed-back-copy.jsonl" },
-    );
+    const renamed = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId);
+    renamed.source.filePath = "/tmp/codex/renamed-back-copy.jsonl";
+    renamed.source.size = 200;
+    renamed.source.mtimeMs = 3;
+    renamed.source.title = "Renamed in source";
+    renamed.thread.title = "Renamed in source";
+    renamed.thread.messages.push({
+      role: "user" as const,
+      text: "Continue in the terminal",
+      createdAt: timestamp,
+    });
     yield* (yield* makeImporter([renamed])).run;
-    expect((yield* threadOf(threadId)).title).toBe("Renamed in source");
+    expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe(
+      "Renamed in source",
+    );
 
     // The user renames the thread back to the older imported title by hand.
-    yield* renameThread(yield* threadOf(threadId), "Imported thread", "manual-rename-back");
+    const { thread } = yield* projections.getThreadRecords(threadId, []);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${threadId}:manual-rename-back`),
+          type: "thread.metadata-updated",
+          threadId,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: { ...thread, title: "Imported thread" },
+        },
+      ],
+    });
 
-    const renamedAgain = continuedCandidate(
-      CODEX_MODEL_SELECTION,
-      first,
-      [message("user", "Continue in the terminal"), message("assistant", "Continued again")],
-      {
-        size: 300,
-        mtimeMs: 4,
-        title: "Renamed again in source",
-        filePath: renamed.source.filePath,
-      },
+    const renamedAgain = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId);
+    renamedAgain.source.filePath = renamed.source.filePath;
+    renamedAgain.source.size = 300;
+    renamedAgain.source.mtimeMs = 4;
+    renamedAgain.source.title = "Renamed again in source";
+    renamedAgain.thread.title = "Renamed again in source";
+    renamedAgain.thread.messages.push(
+      { role: "user" as const, text: "Continue in the terminal", createdAt: timestamp },
+      { role: "assistant" as const, text: "Continued again", createdAt: timestamp },
     );
     yield* (yield* makeImporter([renamedAgain])).run;
 
@@ -885,6 +795,7 @@ it.effect("re-import keeps a manual rename back to an older imported title", () 
 it.effect("re-import brings back a deleted import thread with its continued transcript", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
     const first = candidate(
       CLAUDE_MODEL_SELECTION,
       "8b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e",
@@ -892,12 +803,30 @@ it.effect("re-import brings back a deleted import thread with its continued tran
     );
     const threadId = importId(first);
     yield* (yield* makeImporter([first])).run;
-    const thread = yield* threadOf(threadId);
-    yield* writeDeletedThread(thread, { ...thread, deletedAt: now, updatedAt: now });
-    const continued = continuedCandidate(CLAUDE_MODEL_SELECTION, first, [
-      message("user", "Continue in the terminal"),
-      message("assistant", "Continued in the terminal"),
-    ]);
+    const { thread } = yield* projections.getThreadRecords(threadId, []);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${threadId}:deleted`),
+          type: "thread.deleted",
+          threadId,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: { ...thread, deletedAt: now, updatedAt: now },
+        },
+      ],
+    });
+    const continued = candidate(
+      CLAUDE_MODEL_SELECTION,
+      first.source.providerSessionId,
+      "claudeAgent",
+    );
+    continued.source.size = 200;
+    continued.source.mtimeMs = 3;
+    continued.thread.messages.push(
+      { role: "user", text: "Continue in the terminal", createdAt: timestamp },
+      { role: "assistant", text: "Continued in the terminal", createdAt: timestamp },
+    );
 
     yield* (yield* makeImporter([continued])).run;
     const reimported = yield* projections.getThreadRecords(threadId, ["messages"]);
@@ -914,6 +843,7 @@ it.effect("re-import brings back a deleted import thread with its continued tran
 it.effect("re-import brings back an import thread deleted with its previous project", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
     const source = candidate(
       CLAUDE_MODEL_SELECTION,
       "9c4d5e6f-7a8b-4c9d-8e1f-2a3b4c5d6e7f",
@@ -921,12 +851,23 @@ it.effect("re-import brings back an import thread deleted with its previous proj
     );
     const threadId = importId(source);
     yield* (yield* makeImporter([source])).run;
-    const thread = yield* threadOf(threadId);
-    yield* writeDeletedThread(thread, {
-      ...thread,
-      projectId: ProjectId.make("deleted-project"),
-      deletedAt: now,
-      updatedAt: now,
+    const { thread } = yield* projections.getThreadRecords(threadId, []);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${threadId}:deleted`),
+          type: "thread.deleted",
+          threadId,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            ...thread,
+            projectId: ProjectId.make("deleted-project"),
+            deletedAt: now,
+            updatedAt: now,
+          },
+        },
+      ],
     });
 
     const result = yield* (yield* makeImporter([source])).run;
@@ -947,21 +888,59 @@ it.effect("re-import brings back an import thread deleted with its previous proj
 
 it.effect("re-import leaves an import thread that has runs at its stored messages", () =>
   Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sink = yield* EventSink.EventSinkV2;
     const first = candidate(CODEX_MODEL_SELECTION, "continued-in-t3");
     const threadId = importId(first);
     yield* (yield* makeImporter([first])).run;
-    yield* writeRun(yield* threadOf(threadId));
-    const continued = continuedCandidate(CODEX_MODEL_SELECTION, first, [
-      message("user", "Continue outside T3"),
-      message("assistant", "Native continuation"),
-    ]);
+    const { thread } = yield* projections.getThreadRecords(threadId, []);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${threadId}:run`),
+          type: "run.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: RunId.make(`${threadId}:run`),
+            threadId,
+            ordinal: 1,
+            providerInstanceId: thread.providerInstanceId,
+            modelSelection: thread.modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`${threadId}:prompt`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "queued",
+            requestedAt: now,
+            startedAt: null,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        },
+      ],
+    });
+    const continued = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId);
+    continued.source.size = 200;
+    continued.source.mtimeMs = 3;
+    continued.thread.messages.push(
+      { role: "user", text: "Continue outside T3", createdAt: timestamp },
+      { role: "assistant", text: "Native continuation", createdAt: timestamp },
+    );
 
     expect(yield* (yield* makeImporter([continued])).run).toMatchObject({ skippedCount: 1 });
-    expect(yield* messageTexts(threadId)).toEqual(["Fix it", "Fixed"]);
+    expect(
+      (yield* projections.getThreadRecords(threadId, ["messages"])).messages.map(
+        (message) => message.text,
+      ),
+    ).toEqual(["Fix it", "Fixed"]);
 
     // A turn run here, then a transcript window that no longer reaches back to "Fixed".
-    const turn = [message("user", "Continue here"), message("assistant", "Continued here")];
+    const turn = [
+      { role: "user" as const, text: "Continue here", createdAt: timestamp },
+      { role: "assistant" as const, text: "Continued here", createdAt: timestamp },
+    ];
     yield* sink.write({
       events: turn.flatMap((message, index) =>
         ImportedHistory.importedMessageEvents({
@@ -972,22 +951,20 @@ it.effect("re-import leaves an import thread that has runs at its stored message
         }),
       ),
     });
-    const windowed = continuedCandidate(CODEX_MODEL_SELECTION, first, [], {
-      size: 300,
-      mtimeMs: 4,
-    });
+    const windowed = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId);
+    windowed.source.size = 300;
+    windowed.source.mtimeMs = 4;
     windowed.thread.messages.splice(1, 1, ...turn);
 
     expect(yield* (yield* makeImporter([windowed])).run).toEqual({
       importedCount: 0,
       skippedCount: 0,
     });
-    expect(yield* messageTexts(threadId)).toEqual([
-      "Fix it",
-      "Fixed",
-      "Continue here",
-      "Continued here",
-    ]);
+    expect(
+      (yield* projections.getThreadRecords(threadId, ["messages"])).messages.map(
+        (message) => message.text,
+      ),
+    ).toEqual(["Fix it", "Fixed", "Continue here", "Continued here"]);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
@@ -1002,8 +979,20 @@ it.effect(
       const opened: Array<ProviderAdapter.ProviderAdapterOpenSessionInput> = [];
       let closed = false;
       let failRead = true;
-      const replayed = (role: "user" | "assistant", text: string) =>
-        replayedMessage(threadId, role, text);
+      const replayed = (role: "user" | "assistant", text: string) => ({
+        createdBy: role === "user" ? ("user" as const) : ("agent" as const),
+        creationSource: "provider" as const,
+        id: MessageId.make(`replayed:${text}`),
+        threadId,
+        runId: null,
+        nodeId: null,
+        role,
+        text,
+        attachments: [],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      });
       const adapter = makeSnapshotAdapter((input) =>
         Effect.acquireRelease(
           Effect.sync(() => {
@@ -1052,7 +1041,9 @@ it.effect(
         "ProviderAdapterReadThreadSnapshotError",
       );
       expect(closed).toBe(true);
-      expect((yield* threadOf(threadId)).historyOrigin).toBeUndefined();
+      expect(
+        (yield* projections.getThreadRecords(threadId, [])).thread.historyOrigin,
+      ).toBeUndefined();
 
       failRead = false;
       expect(yield* importHistory).toBe(3);
@@ -1066,7 +1057,9 @@ it.effect(
         runtimePolicy: { cwd: "/workspace/project" },
       });
       // Forks keep run-less history only for this origin.
-      expect((yield* threadOf(threadId)).historyOrigin).toBe("v1_import");
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.historyOrigin).toBe(
+        "v1_import",
+      );
       expect(yield* importHistory).toBe(0);
       expect(opened).toHaveLength(2);
       const page = yield* projections.getTimelinePage(threadId, { view: "activity", limit: 10 });
@@ -1086,6 +1079,7 @@ it.effect(
 
 it.effect("releases the ACP import lock when a native session never answers", () =>
   Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
     const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
     const threadId = yield* seedOwner(candidate(CODEX_MODEL_SELECTION, "native-history-hang"));
     const opened = yield* Deferred.make<void>();
@@ -1106,7 +1100,22 @@ it.effect("releases the ACP import lock when a native session never answers", ()
               providerThread,
               providerTurns: [],
               runtimeRequests: [],
-              messages: [replayedMessage(threadId, "user", "Fix the build", "replayed:hang")],
+              messages: [
+                {
+                  createdBy: "user",
+                  creationSource: "provider",
+                  id: MessageId.make("replayed:hang"),
+                  threadId,
+                  runId: null,
+                  nodeId: null,
+                  role: "user",
+                  text: "Fix the build",
+                  attachments: [],
+                  streaming: false,
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              ],
             }),
           ),
         );
@@ -1128,17 +1137,23 @@ it.effect("releases the ACP import lock when a native session never answers", ()
     expect((yield* Fiber.join(importing))._tag).toBe("TimeoutError");
     expect(closed).toBe(true);
     expect(yield* Fiber.join(next)).toBe("next");
-    expect((yield* threadOf(threadId)).historyOrigin).toBeUndefined();
+    expect(
+      (yield* projections.getThreadRecords(threadId, [])).thread.historyOrigin,
+    ).toBeUndefined();
     expect(yield* importHistory).toBe(1);
-    expect((yield* threadOf(threadId)).historyOrigin).toBe("v1_import");
+    expect((yield* projections.getThreadRecords(threadId, [])).thread.historyOrigin).toBe(
+      "v1_import",
+    );
   }).pipe(
     Effect.scoped,
     Effect.provide(Layer.merge(persistence, AcpRegistryRuntimeCoordinator.layer)),
   ),
 );
 
-// A command that read the thread before the history load ended and writes
-// once the importer is about to commit, as an unserialized write would.
+/**
+ * Runs a thread command that read the thread before the history load ended and
+ * writes once the importer is about to commit, as an unserialized write would.
+ */
 const importDuringCommand = Effect.fn(function* (
   name: string,
   command: (thread: OrchestrationV2AppThread) => ReadonlyArray<OrchestrationV2DomainEvent>,
@@ -1159,7 +1174,22 @@ const importDuringCommand = Effect.fn(function* (
             providerThread,
             providerTurns: [],
             runtimeRequests: [],
-            messages: [replayedMessage(threadId, "user", "Fix the build", `replayed:${name}`)],
+            messages: [
+              {
+                createdBy: "user" as const,
+                creationSource: "provider" as const,
+                id: MessageId.make(`replayed:${name}`),
+                threadId,
+                runId: null,
+                nodeId: null,
+                role: "user" as const,
+                text: "Fix the build",
+                attachments: [],
+                streaming: false,
+                createdAt: now,
+                updatedAt: now,
+              },
+            ],
           }),
         ),
       ),
@@ -1178,7 +1208,7 @@ const importDuringCommand = Effect.fn(function* (
     lock.withLock(
       threadId,
       Effect.gen(function* () {
-        const thread = yield* threadOf(threadId);
+        const { thread } = yield* projections.getThreadRecords(threadId, []);
         yield* Deferred.succeed(loaded, undefined);
         yield* Deferred.await(importerCommitting);
         yield* sink.write({ events: command(thread) });
@@ -1198,7 +1228,31 @@ const importDuringCommand = Effect.fn(function* (
 
 it.effect("skips the native history when a run starts while it loads", () =>
   Effect.gen(function* () {
-    const result = yield* importDuringCommand("run-during-load", (thread) => [runEvent(thread)]);
+    const result = yield* importDuringCommand("run-during-load", (thread) => [
+      {
+        id: EventId.make(`${thread.id}:run`),
+        type: "run.updated",
+        threadId: thread.id,
+        occurredAt: now,
+        payload: {
+          id: RunId.make(`${thread.id}:run`),
+          threadId: thread.id,
+          ordinal: 1,
+          providerInstanceId: thread.providerInstanceId,
+          modelSelection: thread.modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make(`${thread.id}:prompt`),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "queued",
+          requestedAt: now,
+          startedAt: null,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      },
+    ]);
     expect(result.imported).toBe(0);
     expect(result.runs).toHaveLength(1);
     expect(result.thread.historyOrigin).toBeUndefined();
@@ -1226,6 +1280,7 @@ it.effect("skips the native history when the thread is deleted while it loads", 
 
 it.effect("imports under a policy ceiling in the project's default, kept under the ceiling", () =>
   Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
     const source = candidate(CODEX_MODEL_SELECTION, "ceiling");
     const threadId = importId(source);
     const importer = yield* makeImporter(
@@ -1243,7 +1298,7 @@ it.effect("imports under a policy ceiling in the project's default, kept under t
       ),
     );
     expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
-    expect((yield* threadOf(threadId)).runtimeMode).toBe("auto-accept-edits");
+    expect((yield* projections.getThread(threadId)).runtimeMode).toBe("auto-accept-edits");
     expect((yield* runtimeOf(threadId))?.runtimeMode).toBe("auto-accept-edits");
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
@@ -1304,28 +1359,29 @@ it.effect("imports an Antigravity session end to end and dedupes a second import
         yield* fs.utimes(filePath, mtimeMs / 1000, mtimeMs / 1000);
       });
     const nativeState = (databasePath: string) =>
-      Effect.sync(() =>
-        withDb(
-          databasePath,
-          (db) => (db.prepare("SELECT value FROM native_state").get() as { value: string }).value,
-          true,
-        ),
-      );
+      Effect.sync(() => {
+        const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+        try {
+          return (database.prepare("SELECT value FROM native_state").get() as { value: string })
+            .value;
+        } finally {
+          database.close();
+        }
+      });
     const updateNativeState = (databasePath: string, value: string) =>
-      Effect.sync(() =>
-        withDb(databasePath, (db) => db.prepare("UPDATE native_state SET value = ?").run(value)),
-      );
-    const summariesDb = path.join(storeDir, "conversation_summaries.db");
-    const renameSummary = (title: string) =>
-      Effect.sync(() =>
-        withDb(summariesDb, (db) =>
-          db.prepare("UPDATE conversation_summaries SET title = ?").run(title),
-        ),
-      );
+      Effect.sync(() => {
+        const database = new NodeSqlite.DatabaseSync(databasePath);
+        try {
+          database.prepare("UPDATE native_state SET value = ?").run(value);
+        } finally {
+          database.close();
+        }
+      });
 
     yield* fs.makeDirectory(storeDir, { recursive: true });
-    yield* Effect.sync(() =>
-      withDb(summariesDb, (db) => {
+    yield* Effect.sync(() => {
+      const db = new NodeSqlite.DatabaseSync(path.join(storeDir, "conversation_summaries.db"));
+      try {
         db.exec(
           "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT)",
         );
@@ -1334,8 +1390,10 @@ it.effect("imports an Antigravity session end to end and dedupes a second import
           "App chat",
           JSON.stringify([NodeURL.pathToFileURL(workspace).href]),
         );
-      }),
-    );
+      } finally {
+        db.close();
+      }
+    });
     // An empty transcript_full.jsonl must not shadow the compact transcript.
     yield* writeTranscript("", nowMs - 2_900, "transcript_full.jsonl");
     yield* writeTranscript(transcript("App prompt", "App reply"), nowMs - 3_000);
@@ -1439,7 +1497,10 @@ it.effect("imports an Antigravity session end to end and dedupes a second import
       resumeCursor: { threadId: importedId },
       runtimePayload: { cwd: workspace },
     });
-    expect(yield* importedTranscripts(threadId)).toHaveLength(1);
+    expect(
+      (runtime?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(1);
     expect(yield* runtimes.list()).toHaveLength(1);
     const eventCount = (yield* events.read({ threadId }).pipe(Stream.runCollect)).length;
 
@@ -1479,30 +1540,55 @@ it.effect("imports an Antigravity session end to end and dedupes a second import
     );
     expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
     expect(yield* nativeState(nativeDatabase)).toBe("refreshed native state");
-    expect(yield* messageTexts(threadId)).toEqual([
-      "App prompt",
-      "App reply",
-      "App follow-up",
-      "App follow-up reply",
-    ]);
+    expect(
+      (yield* projections.getThreadRecords(threadId, ["messages"])).messages.map(
+        (message) => message.text,
+      ),
+    ).toEqual(["App prompt", "App reply", "App follow-up", "App follow-up reply"]);
     // A /rename in Antigravity changes only the summary index: the next
     // scan + import refreshes the thread title without touching messages.
-    yield* renameSummary("Renamed app chat");
+    yield* Effect.sync(() => {
+      const db = new NodeSqlite.DatabaseSync(path.join(storeDir, "conversation_summaries.db"));
+      try {
+        db.prepare("UPDATE conversation_summaries SET title = ?").run("Renamed app chat");
+      } finally {
+        db.close();
+      }
+    });
     yield* importer.scan;
     expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
-    const renamed = yield* threadOf(threadId);
-    expect(renamed.title).toBe("Renamed app chat");
-    expect(yield* messageTexts(threadId)).toEqual([
+    const renamed = yield* projections.getThreadRecords(threadId, ["messages"]);
+    expect(renamed.thread.title).toBe("Renamed app chat");
+    expect(renamed.messages.map((message) => message.text)).toEqual([
       "App prompt",
       "App reply",
       "App follow-up",
       "App follow-up reply",
     ]);
     // A manual rename in T3 before any run survives a later source rename.
-    yield* renameThread(renamed, "Manual title", "manual-rename", DateTime.makeUnsafe(nowMs));
-    yield* renameSummary("Renamed again in source");
+    const sink = yield* EventSink.EventSinkV2;
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${threadId}:manual-rename`),
+          type: "thread.metadata-updated",
+          threadId,
+          providerInstanceId: renamed.thread.providerInstanceId,
+          occurredAt: DateTime.makeUnsafe(nowMs),
+          payload: { ...renamed.thread, title: "Manual title" },
+        },
+      ],
+    });
+    yield* Effect.sync(() => {
+      const db = new NodeSqlite.DatabaseSync(path.join(storeDir, "conversation_summaries.db"));
+      try {
+        db.prepare("UPDATE conversation_summaries SET title = ?").run("Renamed again in source");
+      } finally {
+        db.close();
+      }
+    });
     expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
-    expect((yield* threadOf(threadId)).title).toBe("Manual title");
+    expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Manual title");
     // Settled: a further import is a no-op again.
     const renamedEventCount = (yield* events.read({ threadId }).pipe(Stream.runCollect)).length;
     expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
@@ -1529,7 +1615,8 @@ const ANTIGRAVITY_MODEL_SELECTION = {
   model: "antigravity-default",
 };
 
-// One Antigravity conversation on disk plus the candidate the scanner emits.
+// One Antigravity conversation on disk plus the candidate the scanner would
+// emit for it, importing into a fresh server base directory.
 const makeAntigravityImportFixture = Effect.fn(function* (input: {
   readonly withDatabase: boolean;
   readonly nativeSessionId?: string;
@@ -1556,14 +1643,17 @@ const makeAntigravityImportFixture = Effect.fn(function* (input: {
   const writeSourceState = (value: string) =>
     Effect.gen(function* () {
       yield* fs.makeDirectory(path.dirname(sourceDatabase), { recursive: true });
-      yield* Effect.sync(() =>
-        withDb(sourceDatabase, (db) => {
-          db.exec(
+      yield* Effect.sync(() => {
+        const database = new NodeSqlite.DatabaseSync(sourceDatabase);
+        try {
+          database.exec(
             "CREATE TABLE IF NOT EXISTS native_state (value TEXT NOT NULL); DELETE FROM native_state;",
           );
-          db.prepare("INSERT INTO native_state VALUES (?)").run(value);
-        }),
-      );
+          database.prepare("INSERT INTO native_state VALUES (?)").run(value);
+        } finally {
+          database.close();
+        }
+      });
     });
   if (input.withDatabase) yield* writeSourceState("source snapshot");
   const directories = yield* resolveAntigravityInstanceDirectories(
@@ -1576,15 +1666,17 @@ const makeAntigravityImportFixture = Effect.fn(function* (input: {
     "conversations",
     `${conversationId}.db`,
   );
-  const readDestinationState = Effect.sync(() =>
-    withDb(
-      destinationDatabase,
-      (db) =>
-        (db.prepare("SELECT value FROM native_state").get() as { value: string } | undefined)
-          ?.value,
-      true,
-    ),
-  );
+  const readDestinationState = Effect.sync(() => {
+    const database = new NodeSqlite.DatabaseSync(destinationDatabase, { readOnly: true });
+    try {
+      const row = database.prepare("SELECT value FROM native_state").get() as
+        | { value: string }
+        | undefined;
+      return row?.value;
+    } finally {
+      database.close();
+    }
+  });
   const base = candidate(ANTIGRAVITY_MODEL_SELECTION, conversationId, "antigravity");
   const antigravityCandidate = {
     ...base,
@@ -1626,6 +1718,8 @@ const makeAntigravityImportFixture = Effect.fn(function* (input: {
 
 it.effect("re-import with runs leaves the Antigravity snapshot untouched", () =>
   Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
     const fixture = yield* makeAntigravityImportFixture({ withDatabase: true });
     expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
     expect(yield* fixture.readDestinationState).toBe("source snapshot");
@@ -1633,13 +1727,43 @@ it.effect("re-import with runs leaves the Antigravity snapshot untouched", () =>
     // A turn runs in T3 and advances the native snapshot; the source
     // conversation also moves on. The unchanged transcript re-imports
     // through the with-runs path, which must not refresh the snapshot.
-    yield* Effect.sync(() =>
-      withDb(fixture.destinationDatabase, (db) =>
-        db.prepare("UPDATE native_state SET value = ?").run("advanced in T3"),
-      ),
-    );
+    yield* Effect.sync(() => {
+      const database = new NodeSqlite.DatabaseSync(fixture.destinationDatabase);
+      try {
+        database.prepare("UPDATE native_state SET value = ?").run("advanced in T3");
+      } finally {
+        database.close();
+      }
+    });
     yield* fixture.writeSourceState("continued outside T3");
-    yield* writeRun(yield* threadOf(fixture.threadId));
+    const { thread } = yield* projections.getThreadRecords(fixture.threadId, []);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${thread.id}:run`),
+          type: "run.updated",
+          threadId: thread.id,
+          occurredAt: now,
+          payload: {
+            id: RunId.make(`${thread.id}:run`),
+            threadId: thread.id,
+            ordinal: 1,
+            providerInstanceId: thread.providerInstanceId,
+            modelSelection: thread.modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`${thread.id}:prompt`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "queued",
+            requestedAt: now,
+            startedAt: null,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        },
+      ],
+    });
 
     expect(yield* fixture.runImport()).toEqual({ importedCount: 0, skippedCount: 0 });
     expect(yield* fixture.readDestinationState).toBe("advanced in T3");
@@ -1652,24 +1776,29 @@ it.effect("a missing Antigravity database stays unrecorded until it appears", ()
     const fixture = yield* makeAntigravityImportFixture({ withDatabase: false });
     expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
     expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
-    expect(yield* importedTranscripts(fixture.threadId)).toBeUndefined();
+    const pending = yield* runtimeOf(fixture.threadId);
+    expect(
+      (pending?.runtimePayload as { importedTranscripts?: unknown } | undefined)
+        ?.importedTranscripts,
+    ).toBeUndefined();
 
     // The database appears later: the retry copies it and records.
     yield* fixture.writeSourceState("late snapshot");
     expect(yield* fixture.runImport()).toEqual({ importedCount: 0, skippedCount: 0 });
     expect(yield* fixture.readDestinationState).toBe("late snapshot");
-    expect(yield* importedTranscripts(fixture.threadId)).toHaveLength(1);
+    const recorded = yield* runtimeOf(fixture.threadId);
+    expect(
+      (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(1);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("a title-only Antigravity re-import does not recopy the native snapshot", () =>
   Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
     const fixture = yield* makeAntigravityImportFixture({ withDatabase: true });
-    const renamedCandidate = (title: string) => ({
-      ...fixture.antigravityCandidate,
-      source: { ...fixture.antigravityCandidate.source, title },
-      thread: { ...fixture.antigravityCandidate.thread, title },
-    });
     expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
     expect(yield* fixture.readDestinationState).toBe("source snapshot");
 
@@ -1677,23 +1806,43 @@ it.effect("a title-only Antigravity re-import does not recopy the native snapsho
     // the transcript is recorded, so the native state must not be
     // copied again even though the source database moved on.
     yield* fixture.writeSourceState("renamed snapshot");
-    expect(yield* fixture.runImport(renamedCandidate("Renamed thread"))).toEqual({
-      importedCount: 0,
-      skippedCount: 0,
-    });
-    expect((yield* threadOf(fixture.threadId)).title).toBe("Renamed thread");
+    const renamed = {
+      ...fixture.antigravityCandidate,
+      source: { ...fixture.antigravityCandidate.source, title: "Renamed thread" },
+      thread: { ...fixture.antigravityCandidate.thread, title: "Renamed thread" },
+    };
+    expect(yield* fixture.runImport(renamed)).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect((yield* projections.getThreadRecords(fixture.threadId, [])).thread.title).toBe(
+      "Renamed thread",
+    );
     expect(yield* fixture.readDestinationState).toBe("source snapshot");
 
     // A manual rename in T3 is also a pure title no-op for the
     // snapshot: the later source rename neither replaces the manual
     // title nor recopies the native state.
-    yield* renameThread(yield* threadOf(fixture.threadId), "Manual title");
-    yield* fixture.writeSourceState("manual rename snapshot");
-    expect(yield* fixture.runImport(renamedCandidate("Renamed again"))).toEqual({
-      importedCount: 0,
-      skippedCount: 0,
+    const { thread } = yield* projections.getThreadRecords(fixture.threadId, []);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${thread.id}:manual-rename`),
+          type: "thread.metadata-updated",
+          threadId: thread.id,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: { ...thread, title: "Manual title" },
+        },
+      ],
     });
-    expect((yield* threadOf(fixture.threadId)).title).toBe("Manual title");
+    yield* fixture.writeSourceState("manual rename snapshot");
+    const renamedAgain = {
+      ...fixture.antigravityCandidate,
+      source: { ...fixture.antigravityCandidate.source, title: "Renamed again" },
+      thread: { ...fixture.antigravityCandidate.thread, title: "Renamed again" },
+    };
+    expect(yield* fixture.runImport(renamedAgain)).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect((yield* projections.getThreadRecords(fixture.threadId, [])).thread.title).toBe(
+      "Manual title",
+    );
     expect(yield* fixture.readDestinationState).toBe("source snapshot");
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
@@ -1706,7 +1855,11 @@ it.effect("a deterministic Antigravity refusal records history and stops retryin
 
     expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
     expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
-    expect(yield* importedTranscripts(fixture.threadId)).toHaveLength(1);
+    const recorded = yield* runtimeOf(fixture.threadId);
+    expect(
+      (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(1);
 
     // Repairing the source does not reopen the copy for the same
     // recorded transcript: the refusal was deterministic.
@@ -1726,12 +1879,20 @@ it.effect("a retryable Antigravity copy failure stays unrecorded until it succee
     yield* fs.truncate(fixture.sourceDatabase, 0);
     expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
     expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
-    expect(yield* importedTranscripts(fixture.threadId)).toBeUndefined();
+    const pending = yield* runtimeOf(fixture.threadId);
+    expect(
+      (pending?.runtimePayload as { importedTranscripts?: unknown } | undefined)
+        ?.importedTranscripts,
+    ).toBeUndefined();
 
     yield* fixture.writeSourceState("late snapshot");
     expect(yield* fixture.runImport()).toEqual({ importedCount: 0, skippedCount: 0 });
     expect(yield* fixture.readDestinationState).toBe("late snapshot");
-    expect(yield* importedTranscripts(fixture.threadId)).toHaveLength(1);
+    const recorded = yield* runtimeOf(fixture.threadId);
+    expect(
+      (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(1);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
@@ -1750,13 +1911,20 @@ it.effect("a refreshed transcript whose copy failed retryably retries the native
       source: { ...fixture.antigravityCandidate.source, size: 101, mtimeMs: 3 },
       thread: {
         ...fixture.antigravityCandidate.thread,
-        messages: [message("user", "Fix it"), message("assistant", "Fixed, continued")],
+        messages: [
+          { role: "user" as const, text: "Fix it", createdAt: timestamp },
+          { role: "assistant" as const, text: "Fixed, continued", createdAt: timestamp },
+        ],
       },
     };
     yield* fs.truncate(fixture.sourceDatabase, 0);
     expect(yield* fixture.runImport(continued)).toEqual({ importedCount: 0, skippedCount: 0 });
     expect(yield* fixture.readDestinationState).toBe("source snapshot");
-    expect(yield* importedTranscripts(fixture.threadId)).toHaveLength(1);
+    const pending = yield* runtimeOf(fixture.threadId);
+    expect(
+      (pending?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(1);
 
     // Messages now match the stored thread, so only the recorded
     // check decides: v1 is recorded, v2 is not, and the copy must
@@ -1764,9 +1932,11 @@ it.effect("a refreshed transcript whose copy failed retryably retries the native
     yield* fixture.writeSourceState("continued snapshot");
     expect(yield* fixture.runImport(continued)).toEqual({ importedCount: 0, skippedCount: 0 });
     expect(yield* fixture.readDestinationState).toBe("continued snapshot");
-    expect(yield* importedTranscripts(fixture.threadId)).toEqual([
-      expect.objectContaining({ size: 101, mtimeMs: 3 }),
-    ]);
+    const recorded = yield* runtimeOf(fixture.threadId);
+    expect(
+      (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toEqual([expect.objectContaining({ size: 101, mtimeMs: 3 })]);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
@@ -1805,13 +1975,21 @@ it.effect("a duplicate copy is not recorded while the native copy is still pendi
       importedCount: 1,
       skippedCount: 0,
     });
-    expect(yield* importedTranscripts(fixture.threadId)).toBeUndefined();
+    const pending = yield* runtimeOf(fixture.threadId);
+    expect(
+      (pending?.runtimePayload as { importedTranscripts?: unknown } | undefined)
+        ?.importedTranscripts,
+    ).toBeUndefined();
     // Same on the refresh path while the copy still cannot happen.
     expect(yield* fixture.runImport([fixture.antigravityCandidate, duplicate])).toEqual({
       importedCount: 0,
       skippedCount: 0,
     });
-    expect(yield* importedTranscripts(fixture.threadId)).toBeUndefined();
+    const stillPending = yield* runtimeOf(fixture.threadId);
+    expect(
+      (stillPending?.runtimePayload as { importedTranscripts?: unknown } | undefined)
+        ?.importedTranscripts,
+    ).toBeUndefined();
     // Once the database appears and the copy lands, the duplicate
     // copy records alongside the primary.
     yield* fixture.writeSourceState("late snapshot");
@@ -1820,6 +1998,10 @@ it.effect("a duplicate copy is not recorded while the native copy is still pendi
       skippedCount: 0,
     });
     expect(yield* fixture.readDestinationState).toBe("late snapshot");
-    expect(yield* importedTranscripts(fixture.threadId)).toHaveLength(2);
+    const recorded = yield* runtimeOf(fixture.threadId);
+    expect(
+      (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(2);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
