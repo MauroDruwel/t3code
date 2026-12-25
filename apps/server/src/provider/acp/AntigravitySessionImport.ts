@@ -119,6 +119,57 @@ const tagPlatformError =
       ),
     );
 
+// copyFile can fail on either side; the platform error names the path
+// it failed on, so a source failure stays a source failure (the next
+// candidate may copy fine) and anything else is the destination.
+const copyFileWithSide = Effect.fnUntraced(function* (from: string, to: string) {
+  const fs = yield* FileSystem.FileSystem;
+  yield* fs.copyFile(from, to).pipe(
+    Effect.catchIf(PlatformError.isPlatformError, (cause) => {
+      const sourceFailed =
+        cause.reason._tag !== "BadArgument" && cause.reason.pathOrDescriptor === from;
+      return Effect.fail(
+        importError(
+          "Could not copy the Antigravity session state",
+          sourceFailed ? from : to,
+          true,
+          cause,
+          sourceFailed ? "source" : "destination",
+        ),
+      );
+    }),
+  );
+});
+
+// Bounded .meta read: the stat that charged the sidecar can race a
+// growing source file, so read at most the cap plus one byte and drop
+// the sidecar instead of allocating an unbounded string. Undefined
+// means over the cap.
+const readMetadataBounded = Effect.fnUntraced(function* (source: string) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      const file = yield* fs.open(source, { flag: "r" });
+      const chunks: Array<Uint8Array> = [];
+      let total = 0;
+      while (total <= MAX_METADATA_READ_BYTES) {
+        const chunk = yield* file.readAlloc(MAX_METADATA_READ_BYTES + 1 - total);
+        if (Option.isNone(chunk) || chunk.value.byteLength === 0) break;
+        chunks.push(chunk.value);
+        total += chunk.value.byteLength;
+      }
+      if (total > MAX_METADATA_READ_BYTES) return undefined;
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return new TextDecoder().decode(bytes);
+    }),
+  ).pipe(tagPlatformError("source", source));
+});
+
 const lstatOptional = Effect.fnUntraced(function* (target: string) {
   const fs = yield* FileSystem.FileSystem;
   return yield* fs.lstat(target).pipe(
@@ -337,7 +388,10 @@ const hasCompleteDestinationSession = Effect.fn(
     side: "destination",
   });
   if (Option.isNone(database)) return false;
-  if (Number((yield* fs.stat(database.value)).size) === 0) return false;
+  const databaseBytes = Number(
+    (yield* fs.stat(database.value).pipe(tagPlatformError("destination", database.value))).size,
+  );
+  if (databaseBytes === 0) return false;
   if (!input.sourceHasBrain) return true;
   const brain = yield* existingPath({
     root: input.profileRoot,
@@ -415,7 +469,7 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
   for (const name of stagingNames) {
     if (!name.toLowerCase().startsWith(stagingPrefix)) continue;
     const directory = path.join(input.acpDirectory, name);
-    const info = yield* lstatOptional(directory);
+    const info = yield* lstatOptional(directory).pipe(tagPlatformError("destination", directory));
     if (Option.isNone(info)) continue;
     if (info.value.type !== "Directory") {
       yield* Effect.logWarning(
@@ -451,7 +505,7 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
       if (!name.startsWith("previous-")) continue;
       const from = path.join(directory, name);
       const destination = destinationFor(name.replace(/^previous-\d+-/, ""));
-      const info = yield* lstatOptional(from);
+      const info = yield* lstatOptional(from).pipe(tagPlatformError("destination", from));
       const expectedType = destination === liveBrain ? "Directory" : "File";
       if (destination === undefined || Option.isNone(info) || info.value.type !== expectedType) {
         preserve = true;
@@ -460,7 +514,9 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
       previous.push({ from, to: destination });
     }
     if (previous.length > 0) {
-      const live = yield* lstatOptional(liveDatabase);
+      const live = yield* lstatOptional(liveDatabase).pipe(
+        tagPlatformError("destination", liveDatabase),
+      );
       if (Option.isNone(live)) {
         // All-or-nothing: restoring beside a live brain, WAL, or
         // metadata sidecar would mix two snapshots, and a partial
@@ -473,7 +529,10 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
         // A live brain blocks too, even when the previous snapshot has
         // no brain piece: restoring beside it would mix snapshots.
         for (const target of new Set([...targets, ...sidecars, liveBrain])) {
-          if (Option.isSome(yield* lstatOptional(target))) blocked = true;
+          const targetInfo = yield* lstatOptional(target).pipe(
+            tagPlatformError("destination", target),
+          );
+          if (Option.isSome(targetInfo)) blocked = true;
         }
         if (blocked) {
           preserve = true;
@@ -515,7 +574,9 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
         // A live database supersedes the previous copy, unless a
         // piece is missing, empty, or the wrong type: the previous
         // copy may be the only usable one, so keep that staging.
-        const brain = yield* lstatOptional(liveBrain);
+        const brain = yield* lstatOptional(liveBrain).pipe(
+          tagPlatformError("destination", liveBrain),
+        );
         let missingPiece =
           live.value.type !== "File" ||
           previous.some(
@@ -524,7 +585,7 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
               (to === liveDatabase && Number(live.value.size) === 0),
           );
         for (const { to } of previous) {
-          const livePiece = yield* lstatOptional(to);
+          const livePiece = yield* lstatOptional(to).pipe(tagPlatformError("destination", to));
           const expectedType = to === liveBrain ? "Directory" : "File";
           if (Option.isSome(livePiece) && livePiece.value.type !== expectedType) {
             missingPiece = true;
@@ -611,7 +672,9 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
     yield* chmodPrivate(current.destination, 0o700).pipe(
       tagPlatformError("destination", current.destination),
     );
-    const entries = yield* fs.readDirectoryEntries(current.source);
+    const entries = yield* fs
+      .readDirectoryEntries(current.source)
+      .pipe(tagPlatformError("source", current.source));
     if (entries.length > input.budget.entriesRemaining) {
       return yield* refuse(
         "Antigravity session state exceeds the native copy entry budget",
@@ -621,7 +684,7 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
     for (const entry of entries) {
       const from = path.join(current.source, entry.name);
       const to = path.join(current.destination, entry.name);
-      const info = yield* fs.lstat(from);
+      const info = yield* fs.lstat(from).pipe(tagPlatformError("source", from));
       if (info.type === "SymbolicLink") {
         return yield* refuse("Refusing Antigravity session symbolic link", from);
       }
@@ -644,25 +707,7 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
           entries: 1,
           path: from,
         });
-        yield* fs
-          .copyFile(from, to)
-          .pipe(
-            Effect.catchIf(PlatformError.isPlatformError, (cause) =>
-              Effect.fail(
-                importError(
-                  "Could not copy the Antigravity session state",
-                  cause.reason._tag !== "BadArgument" && cause.reason.pathOrDescriptor === from
-                    ? from
-                    : to,
-                  true,
-                  cause,
-                  cause.reason._tag !== "BadArgument" && cause.reason.pathOrDescriptor === from
-                    ? "source"
-                    : "destination",
-                ),
-              ),
-            ),
-          );
+        yield* copyFileWithSide(from, to);
         // The source can grow while copying; charge the staged growth
         // (and enforce the per-file cap on the staged size) so the
         // installed snapshot stays within budget.
@@ -763,7 +808,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       input.stateDir,
       input.providerInstanceId,
     );
-    const stateDirRoot = yield* fs.realPath(input.stateDir);
+    const stateDirRoot = yield* fs
+      .realPath(input.stateDir)
+      .pipe(tagPlatformError("destination", input.stateDir));
     const profileRelative = path.relative(
       path.resolve(input.stateDir),
       path.resolve(directories.profile),
@@ -859,7 +906,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       // database validates and charges those, not ones beside the link.
       // Validation only here: a non-file sidecar refuses permanently, and
       // -shm is checked but not charged (the backup does not fold it in).
-      const databasePath = yield* fs.realPath(candidate.databasePath);
+      const databasePath = yield* fs
+        .realPath(candidate.databasePath)
+        .pipe(tagPlatformError("source", candidate.databasePath));
       for (const suffix of ["-wal", "-shm", "-journal"] as const) {
         yield* existingPath({
           root: path.dirname(databasePath),
@@ -881,7 +930,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       };
       // stat, not lstat: a symlinked database/metadata charges the file
       // the backup/copy will actually read.
-      const databaseFileBytes = Number((yield* fs.stat(databasePath)).size);
+      const databaseFileBytes = Number(
+        (yield* fs.stat(databasePath).pipe(tagPlatformError("source", databasePath))).size,
+      );
       if (databaseFileBytes === 0) {
         // An empty database is still being created; retry like a missing one.
         return yield* refuse(
@@ -892,7 +943,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       }
       let databaseBytes = databaseFileBytes;
       for (const suffix of ["-wal", "-journal"] as const) {
-        const sidecar = yield* statOptional(`${databasePath}${suffix}`);
+        const sidecar = yield* statOptional(`${databasePath}${suffix}`).pipe(
+          tagPlatformError("source", `${databasePath}${suffix}`),
+        );
         if (Option.isSome(sidecar)) databaseBytes += Number(sidecar.value.size);
       }
       yield* chargeNativeCopy(budget, {
@@ -906,7 +959,11 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       // per-file cap and kill the whole copy.
       let metadataBytes = 0;
       if (Option.isSome(sourceMetadata)) {
-        metadataBytes = Number((yield* fs.stat(sourceMetadata.value)).size);
+        metadataBytes = Number(
+          (yield* fs
+            .stat(sourceMetadata.value)
+            .pipe(tagPlatformError("source", sourceMetadata.value))).size,
+        );
         if (metadataBytes <= MAX_METADATA_READ_BYTES) {
           yield* chargeNativeCopy(budget, {
             bytes: metadataBytes,
@@ -1004,16 +1061,15 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
               // like an unparsable sidecar and let the database URIs
               // decide.
             } else if (input.destinationCwd === undefined) {
-              yield* fs
-                .copyFile(sourceMetadata.value, target)
-                .pipe(tagPlatformError("destination", target));
+              yield* copyFileWithSide(sourceMetadata.value, target);
               stagedMetadata = target;
             } else {
-              // Rewrite the recorded cwd to the destination workspace,
-              // keeping any other fields. A sidecar that is not a JSON
-              // object cannot be matched on resume anyway, so drop it and
-              // let the database workspace URIs decide instead.
-              const parsed = decodeSessionMetadata(yield* fs.readFileString(sourceMetadata.value));
+              // Rewrite the recorded cwd, keeping other fields. A
+              // sidecar that is not a JSON object, or grew past the cap
+              // after its stat, is dropped; database URIs decide instead.
+              const contents = yield* readMetadataBounded(sourceMetadata.value);
+              const parsed =
+                contents === undefined ? Option.none() : decodeSessionMetadata(contents);
               if (Option.isSome(parsed)) {
                 yield* fs
                   .writeFileString(
@@ -1025,19 +1081,15 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
               }
             }
             if (stagedMetadata !== undefined) {
-              // The source can grow between its stat and the copy/read;
-              // recheck the staged size. A copied sidecar past the read
-              // cap is dropped like an oversized one; growth within the
-              // cap (or from the cwd rewrite) charges the budget.
+              // Recheck the staged size: past the read cap it is
+              // dropped, copied or cwd-rewritten alike; growth within
+              // the cap charges the budget.
               const stagedMetadataBytes = Number(
                 (yield* fs
                   .stat(stagedMetadata)
                   .pipe(tagPlatformError("destination", stagedMetadata))).size,
               );
-              if (
-                input.destinationCwd === undefined &&
-                stagedMetadataBytes > MAX_METADATA_READ_BYTES
-              ) {
+              if (stagedMetadataBytes > MAX_METADATA_READ_BYTES) {
                 yield* fs
                   .remove(stagedMetadata, { force: true })
                   .pipe(tagPlatformError("destination", stagedMetadata));
@@ -1196,8 +1248,22 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
                 }
               }),
             ),
-            // Install renames touch only destination/staging paths.
-            tagPlatformError("destination", finalDatabase),
+            // Install renames touch only destination/staging paths;
+            // keep the path the failing rename actually named.
+            Effect.catchIf(PlatformError.isPlatformError, (cause) =>
+              Effect.fail(
+                importError(
+                  "Could not copy the Antigravity session state",
+                  cause.reason._tag !== "BadArgument" &&
+                    typeof cause.reason.pathOrDescriptor === "string"
+                    ? cause.reason.pathOrDescriptor
+                    : finalDatabase,
+                  true,
+                  cause,
+                  "destination",
+                ),
+              ),
+            ),
           );
           return true;
         }),

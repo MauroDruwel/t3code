@@ -191,6 +191,9 @@ it.effect("a failed install restores the previous snapshot and a retry copies ag
     if (isImportError(error)) {
       expect(error.retryable).toBe(true);
       expect(error.side).toBe("destination");
+      // The failing rename named the staged brain, not the database.
+      expect(error.path).toContain(`.import-${conversationId}-`);
+      expect(error.path.endsWith(path.join("brain", conversationId))).toBe(true);
     }
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
     expect(JSON.parse(yield* fs.readFileString(fixture.destinationMetadata))).toEqual({
@@ -1504,6 +1507,147 @@ it.effect("a destination staging failure stops the candidate loop", () =>
     expect(error?.side).toBe("destination");
     expect(stagingAttempts).toBe(1);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a metadata copy failure reports the side that actually failed", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* makeFixture();
+    // No destinationCwd, so the sidecar is copied verbatim. The copy
+    // can fail reading the source or writing the staging target; the
+    // platform error names which, and the side must follow it: a
+    // source failure must not stop the candidate loop as destination.
+    const copyFailure = (failedPath: "source" | "destination") => ({
+      ...fs,
+      copyFile: (from: string, to: string) =>
+        from === fixture.sourceMetadata && to.includes(`${path.sep}.import-${conversationId}-`)
+          ? Effect.fail(
+              PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "FileSystem",
+                method: "copyFile",
+                pathOrDescriptor: failedPath === "source" ? from : to,
+              }),
+            )
+          : fs.copyFile(from, to),
+    });
+    const importWithoutCwd = (failingFs: typeof fs) =>
+      importAntigravitySessionState({
+        stateDir: fixture.stateDir,
+        providerInstanceId,
+        conversationId,
+        sourceFilePath: fixture.transcriptPath,
+        refreshExisting: true,
+      }).pipe(Effect.provideService(FileSystem.FileSystem, failingFs));
+
+    const sourceError = yield* failureOf(importWithoutCwd(copyFailure("source")));
+    expect(sourceError?.retryable).toBe(true);
+    expect(sourceError?.side).toBe("source");
+    expect(sourceError?.path).toBe(fixture.sourceMetadata);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+
+    const destinationError = yield* failureOf(importWithoutCwd(copyFailure("destination")));
+    expect(destinationError?.retryable).toBe(true);
+    expect(destinationError?.side).toBe("destination");
+    expect(destinationError?.path).toContain(`.import-${conversationId}-`);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a complete-session database stat failure is a destination failure", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const fixture = yield* makeFixture();
+    // The destination already holds a complete snapshot, so the copy
+    // short-circuits on its database size. Fail that stat (the second
+    // stat of the destination database; the first only checks it
+    // exists) and the failure must be destination-side, not source.
+    let destinationStats = 0;
+    const failingFs = {
+      ...fs,
+      stat: (target: string) => {
+        if (target === fixture.destinationDatabase) {
+          destinationStats += 1;
+          if (destinationStats === 2) {
+            return Effect.fail(
+              PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "FileSystem",
+                method: "stat",
+                pathOrDescriptor: target,
+              }),
+            );
+          }
+        }
+        return fs.stat(target);
+      },
+    };
+    const error = yield* failureOf(
+      fixture.importState(false).pipe(Effect.provideService(FileSystem.FileSystem, failingFs)),
+    );
+    expect(error?.retryable).toBe(true);
+    expect(error?.side).toBe("destination");
+    expect(error?.path).toBe(fixture.destinationDatabase);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a metadata sidecar that grows past the cap before its read is dropped", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const fixture = yield* makeFixture();
+    // Valid JSON over the 1 MiB read cap, but its stat reports a small
+    // size, as if it grew after being charged. The bounded read must
+    // drop it instead of reading it unbounded and installing it.
+    yield* fs.writeFileString(
+      fixture.sourceMetadata,
+      JSON.stringify({ cwd: fixture.destinationCwd, pad: "x".repeat(2 * 1024 * 1024) }),
+    );
+    const grownFs = {
+      ...fs,
+      stat: (target: string) =>
+        fs
+          .stat(target)
+          .pipe(
+            Effect.map((info) =>
+              target === fixture.sourceMetadata ? { ...info, size: ByteSize.bytes(100) } : info,
+            ),
+          ),
+    };
+    expect(
+      yield* fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, grownFs)),
+    ).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
+    expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
+
+    // A cwd rewrite that pushes the staged sidecar past the cap drops
+    // it too, exactly like a copied sidecar that grew.
+    yield* fs.writeFileString(
+      fixture.sourceMetadata,
+      JSON.stringify({ cwd: fixture.destinationCwd, pad: "x".repeat(900 * 1024) }),
+    );
+    expect(
+      yield* importAntigravitySessionState({
+        stateDir: fixture.stateDir,
+        providerInstanceId,
+        conversationId,
+        sourceFilePath: fixture.transcriptPath,
+        destinationCwd: `/${"x".repeat(200 * 1024)}`,
+        refreshExisting: true,
+      }),
+    ).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
+    expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
   }).pipe(
     Effect.scoped,
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
