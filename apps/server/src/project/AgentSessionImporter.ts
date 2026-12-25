@@ -360,10 +360,16 @@ const make = Effect.gen(function* () {
                 // recording the new source title would let the next source
                 // rename overwrite the manual title as if it were imported.
                 const recordedSource =
-                  thread.source === "antigravity" &&
-                  previousTitle !== undefined &&
-                  lockedThread.title !== previousTitle
-                    ? { ...source, title: previousTitle }
+                  thread.source === "antigravity" && previousTitle !== undefined
+                    ? {
+                        ...source,
+                        // Baseline only advances when the refresh was
+                        // actually applied; an ignored rename (manual
+                        // rename, or runs already exist) is remembered
+                        // as seen so it is not re-read every import.
+                        title: titleEvents.length > 0 ? importedTitle : previousTitle,
+                        seenTitle: importedTitle,
+                      }
                     : source;
                 const writeAllocated = Effect.fnUntraced(function* (
                   events: ReadonlyArray<OrchestrationV2DomainEvent>,
@@ -482,6 +488,8 @@ const make = Effect.gen(function* () {
               strength: "strong",
             },
             nativeConversationHeadRef: null,
+            // Antigravity ACP sessions are not loaded in the provider
+            // until resumed; other sources resume by id as idle.
             status: thread.source === "antigravity" ? "not_loaded" : "idle",
             firstRunOrdinal: null,
             lastRunOrdinal: null,

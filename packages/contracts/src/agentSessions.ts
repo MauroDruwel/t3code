@@ -22,6 +22,10 @@ export const AgentSessionImportSource = Schema.Struct({
   // the thread still carries this title: a manual rename in T3 must
   // survive. Older records may not carry one; those never refresh.
   title: Schema.optional(Schema.String),
+  // Antigravity only: last source title observed, even when a manual
+  // rename or existing runs meant it was not applied. Without it, an
+  // ignored rename would re-read the transcript on every import.
+  seenTitle: Schema.optional(Schema.String),
 });
 export type AgentSessionImportSource = typeof AgentSessionImportSource.Type;
 

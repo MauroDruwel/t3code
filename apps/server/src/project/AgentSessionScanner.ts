@@ -2442,6 +2442,9 @@ export const make = Effect.gen(function* () {
     // A summary database that could not be read in full may hold /rename
     // titles this scan never saw; CLI fallback titles are then stale.
     let summaryScanIncomplete = false;
+    // Conversations whose own summary row was cut by a SQL cap: only
+    // their titles may be stale, not every conversation's.
+    const staleTitleConversationIds = new Set<string>();
     // The CLI history was read from a tail window, so its earliest entry
     // for a conversation may be missing and a history title may not be
     // the first prompt.
@@ -2475,7 +2478,12 @@ export const make = Effect.gen(function* () {
         return;
       }
       const cwdCandidates = entry.cwdCandidates.filter(
-        (cwd) => !isUncPath(cwd) && cwd.length <= 8192,
+        // Relative paths would probe against the server's cwd and can
+        // shadow a later absolute workspace; ~/ expands downstream.
+        (cwd) =>
+          !isUncPath(cwd) &&
+          cwd.length <= 8192 &&
+          (isAbsolutePath(cwd) || cwd === "~" || cwd.startsWith("~/")),
       );
       if (cwdCandidates.length === 0) return;
       // Reserve for both transcript stats.
@@ -2633,8 +2641,12 @@ export const make = Effect.gen(function* () {
       // the store's recency is the newer of the two mtimes. It stays a
       // store-wide heuristic, not per-row proof of rename order.
       const walStat = yield* statChecked(`${dbPath}-wal`);
+      if (walStat.failed) {
+        truncated = true;
+        summaryScanIncomplete = true;
+      }
       const walMtimeMs =
-        !walStat.failed && Option.isSome(walStat.info)
+        !walStat.failed && Option.isSome(walStat.info) && walStat.info.value.type === "File"
           ? Option.match(walStat.info.value.mtime, {
               onNone: () => 0,
               onSome: (mtime) => mtime.getTime(),
@@ -2663,19 +2675,20 @@ export const make = Effect.gen(function* () {
         // treat CLI fallback titles as possibly stale.
         if ((row.workspace_uris_length ?? 0) > 8192) {
           truncated = true;
-          summaryScanIncomplete = true;
+          staleTitleConversationIds.add(conversationId.toLowerCase());
         }
         // Same for the title substr cap: the visible title may be a
         // truncated prefix (or blank, when the real title starts past
         // the cap), so this scan cannot prove a rename either way.
         if ((row.title_length ?? 0) > 1024) {
           truncated = true;
-          summaryScanIncomplete = true;
+          staleTitleConversationIds.add(conversationId.toLowerCase());
         }
         let cwdCandidates: Array<string> = [];
         if (row.workspace_uris?.trim()) {
           const uris = decodeAntigravityWorkspaceUrisJson(row.workspace_uris);
           if (Option.isSome(uris)) {
+            if (Array.isArray(uris.value) && uris.value.length > 16) truncated = true;
             const values = Array.isArray(uris.value) ? uris.value.slice(0, 16) : [uris.value];
             cwdCandidates = [
               ...new Set(
@@ -2887,7 +2900,10 @@ export const make = Effect.gen(function* () {
       // first-prompt title is just as stale). A tail-truncated history
       // may likewise title from a later prompt, absent a summary title.
       const titleMayBeStale =
-        summaryScanIncomplete || (historyTailTruncated && summaryTitle === undefined);
+        summaryScanIncomplete ||
+        (winner.sessionId !== undefined &&
+          staleTitleConversationIds.has(winner.sessionId.toLowerCase())) ||
+        (historyTailTruncated && summaryTitle === undefined);
       // Copies in different stores can name different workspaces. Keep the
       // newest transcript, but select the workspace independently.
       let cwd = winner.cwd;
@@ -3603,7 +3619,9 @@ export const make = Effect.gen(function* () {
               candidate.source === "antigravity" &&
               transcript.title !== undefined &&
               transcript.titleMayBeStale !== true &&
-              completedSource?.title !== transcript.title;
+              completedSource?.title !== undefined &&
+              completedSource.title !== transcript.title &&
+              completedSource.seenTitle !== transcript.title;
             if (completedSource !== undefined && !titleChanged) {
               const sessionKey = `${completedSource.providerInstanceId}\0${completedSource.providerSessionId}`;
               if (importedSessions.has(sessionKey)) return Option.none<AgentSessionRecentThread>();
