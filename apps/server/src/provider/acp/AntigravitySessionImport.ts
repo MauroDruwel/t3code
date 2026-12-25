@@ -1409,6 +1409,7 @@ export const hasAntigravityDestinationSnapshot = Effect.fn("hasAntigravityDestin
     readonly providerInstanceId: ProviderInstanceId;
     readonly conversationId: string;
   }) {
+    if (!ANTIGRAVITY_SESSION_ID_PATTERN.test(input.conversationId)) return false;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const profileSegments = yield* resolveProfileSegments(

@@ -1888,6 +1888,69 @@ it.effect("a deterministic Antigravity refusal records history and stops retryin
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
+it.effect(
+  "a deterministic Antigravity refusal on refresh with an existing snapshot records without retrying",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const fixture = yield* makeAntigravityImportFixture({ withDatabase: true });
+      expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+      expect(yield* fixture.readDestinationState).toBe("source snapshot");
+
+      // Refresh with a corrupt source DB over an existing destination snapshot:
+      // messages update, title and snapshot stay at v1, and the v2 identity is
+      // recorded with seenTitle so the refusal does not retry forever.
+      const continued = {
+        ...fixture.antigravityCandidate,
+        source: {
+          ...fixture.antigravityCandidate.source,
+          size: 101,
+          mtimeMs: 3,
+          title: "Continued title",
+        },
+        thread: {
+          ...fixture.antigravityCandidate.thread,
+          title: "Continued title",
+          messages: [
+            { role: "user" as const, text: "Fix it", createdAt: timestamp },
+            { role: "assistant" as const, text: "Fixed, continued", createdAt: timestamp },
+          ],
+        },
+      };
+      yield* fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
+      expect(yield* fixture.runImport(continued)).toEqual({ importedCount: 0, skippedCount: 0 });
+      expect(yield* fixture.readDestinationState).toBe("source snapshot");
+      const refreshed = yield* projections.getThreadRecords(fixture.threadId, ["messages"]);
+      expect(refreshed.thread.title).toBe("Imported thread");
+      expect(refreshed.messages.map((message) => message.text)).toEqual([
+        "Fix it",
+        "Fixed, continued",
+      ]);
+      const recordedAfterRefusal = yield* runtimeOf(fixture.threadId);
+      expect(
+        (recordedAfterRefusal?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> })
+          ?.importedTranscripts,
+      ).toEqual([
+        expect.objectContaining({
+          size: 101,
+          mtimeMs: 3,
+          title: "Imported thread",
+          seenTitle: "Continued title",
+        }),
+      ]);
+
+      // Repairing the source DB must not retry or overwrite the snapshot/title.
+      yield* fs.remove(fixture.sourceDatabase, { force: true });
+      yield* fixture.writeSourceState("repaired snapshot");
+      expect(yield* fixture.runImport(continued)).toEqual({ importedCount: 0, skippedCount: 0 });
+      expect(yield* fixture.readDestinationState).toBe("source snapshot");
+      expect((yield* projections.getThreadRecords(fixture.threadId, [])).thread.title).toBe(
+        "Imported thread",
+      );
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
 it.effect("a retryable Antigravity copy failure stays unrecorded until it succeeds", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -1977,6 +2040,7 @@ it.effect("Antigravity resume ids use the lowercased installed conversation id",
     expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
     expect(yield* fixture.readDestinationState).toBe("source snapshot");
     const records = yield* projections.getThreadRecords(fixture.threadId, ["providerThreads"]);
+    expect(fixture.threadId).toBe(fixture.threadId.toLowerCase());
     expect(records.providerThreads[0]?.nativeThreadRef?.nativeId).toBe(fixture.conversationId);
     expect(yield* runtimeOf(fixture.threadId)).toMatchObject({
       resumeCursor: { threadId: fixture.conversationId },

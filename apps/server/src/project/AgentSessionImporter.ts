@@ -272,7 +272,11 @@ const make = Effect.gen(function* () {
         }
         const source = outcome.source;
         const threadId = ThreadId.make(
-          `import:${source.providerInstanceId}:${source.providerSessionId}`,
+          `import:${source.providerInstanceId}:${
+            source.provider === "antigravity"
+              ? source.providerSessionId.toLowerCase()
+              : source.providerSessionId
+          }`,
         );
         if (outcome._tag === "AlreadyImported") {
           importedThreadIds.add(threadId);
@@ -341,8 +345,7 @@ const make = Effect.gen(function* () {
             runtimePayload: { cwd: outcome.worktree?.path ?? project.workspaceRoot },
           });
           // "retry" = copy may succeed later; leave unrecorded.
-          // "refused" = deterministic; history only, and a refresh
-          // must not advance title/baseline over a stale snapshot.
+          // "refused" = deterministic; record terminal state so it stops retrying.
           const copyAntigravityState = (refreshExisting: boolean) =>
             thread.source !== "antigravity"
               ? Effect.succeed("copied" as const)
@@ -401,6 +404,7 @@ const make = Effect.gen(function* () {
               threadId,
               Effect.gen(function* () {
                 let sourceToRecord = source;
+                let refusedSourceToRecord = source;
                 const writeAllocated = Effect.fnUntraced(function* (
                   events: ReadonlyArray<OrchestrationV2DomainEvent>,
                 ) {
@@ -429,11 +433,11 @@ const make = Effect.gen(function* () {
                     messageEvents: ReadonlyArray<OrchestrationV2DomainEvent> = [],
                     titleEv: ReadonlyArray<OrchestrationV2DomainEvent> = [],
                   ) {
-                    // History lands even if the copy fails retryably;
-                    // only the title and recorded baseline wait for the
-                    // copy, so they cannot desync from the snapshot.
+                    // History lands even if the copy fails; title and baseline
+                    // advance only when the snapshot matches (or none exists).
+                    // Deterministic refusals still record so they stop retrying.
                     const copyResult = yield* copyAntigravityState(true);
-                    copied =
+                    const applyTitleAndBaseline =
                       copyResult === "copied" ||
                       (copyResult === "refused" &&
                         !(yield* hasAntigravityDestinationSnapshot({
@@ -441,11 +445,14 @@ const make = Effect.gen(function* () {
                           providerInstanceId: thread.providerInstanceId,
                           conversationId: thread.nativeSessionId ?? thread.providerSessionId,
                         })));
+                    copied = copyResult !== "retry";
                     if (messageEvents.length > 0) yield* writeAllocated(messageEvents);
                     yield* persistRuntime;
-                    if (copied) {
+                    if (applyTitleAndBaseline) {
                       if (titleEv.length > 0) yield* writeAllocated(titleEv);
                       yield* recordImportedSource(threadId, sourceToRecord);
+                    } else if (copyResult === "refused") {
+                      yield* recordImportedSource(threadId, refusedSourceToRecord);
                     }
                     return "existing" as const;
                   },
@@ -469,11 +476,13 @@ const make = Effect.gen(function* () {
                 // A manual rename before any run survives.
                 const importedTitle = thread.title.trim() === "" ? "Untitled thread" : thread.title;
                 const previousTitle = previousTitles.get(antigravityKey(source));
+                const previousSource = previousSources.get(antigravityKey(source));
                 const titleEvents: ReadonlyArray<OrchestrationV2DomainEvent> =
                   thread.source === "antigravity" &&
                   runs.length === 0 &&
                   lockedThread.title !== importedTitle &&
-                  previousTitle === lockedThread.title
+                  previousTitle === lockedThread.title &&
+                  previousSource?.seenTitle !== importedTitle
                     ? [
                         {
                           // writeAllocated replaces this with an allocated id.
@@ -486,13 +495,9 @@ const make = Effect.gen(function* () {
                         },
                       ]
                     : [];
-                // A manual rename must not advance the recorded baseline:
-                // recording the new source title would let the next source
-                // rename overwrite the manual title as if it were imported.
-                const previousSource = previousSources.get(antigravityKey(source));
-                // Diverged transcripts keep their old recorded identity:
-                // only the seen title advances, so divergence stays
-                // visible without re-reading for an ignored rename.
+                // Keep manual renames from advancing the title baseline. Diverged
+                // transcripts keep their old recorded identity and only advance
+                // seenTitle so an ignored rename does not re-read every import.
                 const seenOnlySource =
                   thread.source === "antigravity" &&
                   previousTitle !== undefined &&
@@ -500,12 +505,25 @@ const make = Effect.gen(function* () {
                   previousSource.seenTitle !== importedTitle
                     ? { ...previousSource, title: previousTitle, seenTitle: importedTitle }
                     : undefined;
-                if (thread.source === "antigravity" && previousTitle !== undefined) {
-                  sourceToRecord = {
-                    ...source,
-                    title: titleEvents.length > 0 ? importedTitle : previousTitle,
-                    seenTitle: importedTitle,
-                  };
+                if (thread.source === "antigravity") {
+                  if (previousTitle !== undefined) {
+                    sourceToRecord = {
+                      ...source,
+                      title: titleEvents.length > 0 ? importedTitle : previousTitle,
+                      seenTitle: importedTitle,
+                    };
+                    refusedSourceToRecord = {
+                      ...source,
+                      title: previousTitle,
+                      seenTitle: importedTitle,
+                    };
+                  } else {
+                    const { title: _ignoredTitle, ...sourceWithoutTitle } = source;
+                    refusedSourceToRecord = {
+                      ...sourceWithoutTitle,
+                      seenTitle: importedTitle,
+                    };
+                  }
                 }
                 if (changed.length === 0 && stored.length === thread.messages.length) {
                   // Exact transcript identity, not just the session:

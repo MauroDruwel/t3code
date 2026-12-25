@@ -17,11 +17,9 @@ export const AgentSessionImportSource = Schema.Struct({
   // records stored a number.
   inode: Schema.NullOr(Schema.Union([Schema.String, Schema.Number])),
   birthtimeMs: Schema.NullOr(Schema.Number),
-  // Antigravity only: title the thread was imported with. A later source
-  // title that differs re-imports so a rename refreshes, but only while
-  // the thread still carries this title: a manual rename in T3 must
-  // survive. Older records without one do not trigger a rename refresh;
-  // re-importing a changed transcript records the current title first.
+  // Antigravity only: title at import. A different later source title
+  // re-imports and refreshes only while the thread still matches this title,
+  // preserving manual renames. Older records lack it until re-imported.
   title: Schema.optional(Schema.String),
   // Antigravity only: last source title observed, even when a manual
   // rename or existing runs meant it was not applied. Without it, an

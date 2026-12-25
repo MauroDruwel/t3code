@@ -459,6 +459,13 @@ testCase("hasAntigravityDestinationSnapshot refuses symlinked parent directories
         conversationId,
       }),
     ).toBe(false);
+    expect(
+      yield* hasAntigravityDestinationSnapshot({
+        stateDir: fixture.stateDir,
+        providerInstanceId,
+        conversationId: "../escape",
+      }),
+    ).toBe(false);
   }),
 );
 
