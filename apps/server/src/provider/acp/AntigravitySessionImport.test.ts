@@ -592,6 +592,15 @@ testCase(
 
       yield* fixture.fs.remove(conversationsDir, { force: true });
       yield* fixture.fs.makeDirectory(conversationsDir, { recursive: true });
+      // brain/<id> still exists with no .db, so the snapshot is partial/unknown.
+      expect(
+        yield* hasAntigravityDestinationSnapshot({
+          stateDir: fixture.stateDir,
+          providerInstanceId,
+          conversationId,
+        }),
+      ).toBe("unknown");
+      yield* fixture.fs.remove(fixture.destinationBrain, { recursive: true, force: true });
       expect(
         yield* hasAntigravityDestinationSnapshot({
           stateDir: fixture.stateDir,
@@ -600,19 +609,74 @@ testCase(
         }),
       ).toBe("absent");
 
+      // Partial state (wal/shm/journal/meta/brain/staging) returns "unknown"
+      // when .db is missing or 0-byte; a lone 0-byte .db stays "absent".
+      const checkSnapshot = () =>
+        hasAntigravityDestinationSnapshot({
+          stateDir: fixture.stateDir,
+          providerInstanceId,
+          conversationId,
+        });
+      const brainDir = fixture.path.join(fixture.acpDirectory, "brain");
+      yield* fixture.fs.writeFileString(fixture.destinationDatabase, "");
+      expect(yield* checkSnapshot()).toBe("absent");
+      yield* fixture.fs.remove(fixture.destinationDatabase, { force: true });
+
+      for (const withEmptyDb of [false, true]) {
+        if (withEmptyDb) yield* fixture.fs.writeFileString(fixture.destinationDatabase, "");
+        else yield* fixture.fs.remove(fixture.destinationDatabase, { force: true });
+
+        for (const sidecarPath of [
+          `${fixture.destinationDatabase}-wal`,
+          `${fixture.destinationDatabase}-shm`,
+          `${fixture.destinationDatabase}-journal`,
+          fixture.destinationMetadata,
+        ] as const) {
+          yield* fixture.fs.writeFileString(sidecarPath, "partial");
+          expect(yield* checkSnapshot()).toBe("unknown");
+          yield* fixture.fs.remove(sidecarPath, { force: true });
+        }
+
+        yield* fixture.fs.makeDirectory(fixture.destinationBrain, { recursive: true });
+        expect(yield* checkSnapshot()).toBe("unknown");
+        yield* fixture.fs.remove(fixture.destinationBrain, { recursive: true, force: true });
+
+        const stagingDir = fixture.path.join(
+          fixture.acpDirectory,
+          `.import-${conversationId.toUpperCase()}-stale`,
+        );
+        yield* fixture.fs.makeDirectory(stagingDir, { recursive: true });
+        expect(yield* checkSnapshot()).toBe("unknown");
+        yield* fixture.fs.remove(stagingDir, { recursive: true, force: true });
+      }
+      yield* fixture.fs.remove(fixture.destinationDatabase, { force: true });
+
+      // Stale staging also returns "unknown" when a non-empty .db exists.
+      yield* writeNativeState(fixture.destinationDatabase, "present snapshot");
+      const stagingFile = fixture.path.join(fixture.acpDirectory, `.import-${conversationId}-file`);
+      yield* fixture.fs.writeFileString(stagingFile, "stale");
+      expect(yield* checkSnapshot()).toBe("unknown");
+      yield* fixture.fs.remove(stagingFile, { force: true });
+      expect(yield* checkSnapshot()).toBe("present");
+
+      const unreadableDirFs = {
+        ...fixture.fs,
+        readDirectory: (target: string) =>
+          target === fixture.acpDirectory
+            ? Effect.fail(denied("readDirectory", target, "PermissionDenied"))
+            : fixture.fs.readDirectory(target),
+      };
+      expect(
+        yield* checkSnapshot().pipe(Effect.provideService(FileSystem.FileSystem, unreadableDirFs)),
+      ).toBe("unknown");
+
       // Non-.db destination symlinks (.meta, -wal, brain, brain/<id>) return "unknown"
       // whether the .db is absent or present.
       const externalFile = fixture.path.join(fixture.root, "external-sidecar");
       yield* fixture.fs.writeFileString(externalFile, "sidecar");
       const externalBrainDir = fixture.path.join(fixture.root, "external-brain");
       yield* fixture.fs.makeDirectory(externalBrainDir, { recursive: true });
-      const brainDir = fixture.path.join(fixture.acpDirectory, "brain");
-      const checkUnknown = () =>
-        hasAntigravityDestinationSnapshot({
-          stateDir: fixture.stateDir,
-          providerInstanceId,
-          conversationId,
-        });
+      const checkUnknown = checkSnapshot;
       for (const withDb of [false, true]) {
         if (withDb) yield* writeNativeState(fixture.destinationDatabase, "present snapshot");
         else yield* fixture.fs.remove(fixture.destinationDatabase, { force: true });

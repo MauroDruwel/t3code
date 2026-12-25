@@ -1566,7 +1566,17 @@ export const hasAntigravityDestinationSnapshot = Effect.fn("hasAntigravityDestin
       if (info.value.value.type !== "Directory") return "unknown" as const;
     }
     const conversationId = input.conversationId.toLowerCase();
+    const stagingPrefix = `.import-${conversationId}-`;
+    const acpEntries = yield* fs.readDirectory(acpDirectory).pipe(
+      Effect.map((value) => ({ state: "ok" as const, value })),
+      Effect.orElseSucceed(() => ({ state: "unknown" as const })),
+    );
+    if (acpEntries.state !== "ok") return "unknown" as const;
+    if (acpEntries.value.some((name) => name.toLowerCase().startsWith(stagingPrefix))) {
+      return "unknown" as const;
+    }
     let hasDatabase = false;
+    let hasPartialState = false;
     const conversationsDirectory = path.join(acpDirectory, "conversations");
     const conversationsInfo = yield* probeLstat(conversationsDirectory);
     if (conversationsInfo.state !== "ok") return "unknown" as const;
@@ -1581,6 +1591,8 @@ export const hasAntigravityDestinationSnapshot = Effect.fn("hasAntigravityDestin
         if (info.value.value.type !== "File") return "unknown" as const;
         if (suffix === ".db") {
           hasDatabase = Number(info.value.value.size) > 0;
+        } else {
+          hasPartialState = true;
         }
       }
     }
@@ -1591,14 +1603,13 @@ export const hasAntigravityDestinationSnapshot = Effect.fn("hasAntigravityDestin
       if (brainInfo.value.value.type !== "Directory") return "unknown" as const;
       const sessionBrainInfo = yield* probeLstat(path.join(brainDirectory, conversationId));
       if (sessionBrainInfo.state !== "ok") return "unknown" as const;
-      if (
-        Option.isSome(sessionBrainInfo.value) &&
-        sessionBrainInfo.value.value.type !== "Directory"
-      ) {
-        return "unknown" as const;
+      if (Option.isSome(sessionBrainInfo.value)) {
+        if (sessionBrainInfo.value.value.type !== "Directory") return "unknown" as const;
+        hasPartialState = true;
       }
     }
-    return hasDatabase ? ("present" as const) : ("absent" as const);
+    if (hasDatabase) return "present" as const;
+    return hasPartialState ? ("unknown" as const) : ("absent" as const);
   },
 );
 

@@ -265,6 +265,7 @@ const layerAgentSessionImporterProvided = AgentSessionImporter.layer.pipe(
       layerProjectService,
       layerOrchestratorProvided,
       layerEventSink,
+      layerEventStoreProvided,
       IdAllocator.layer,
       ProviderSessionRuntime.layer,
       ThreadCommandExecutor.layer,

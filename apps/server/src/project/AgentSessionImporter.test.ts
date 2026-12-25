@@ -427,6 +427,7 @@ const makeImporter = Effect.fn(function* (
           Layer.succeed(ProjectService.ProjectService, projects),
           layerAdapterRegistry,
           sinkLayer,
+          Layer.succeed(EventStore.EventStoreV2, events),
           settings,
           Layer.succeed(IdAllocator.IdAllocatorV2, yield* IdAllocator.IdAllocatorV2),
           Layer.succeed(
@@ -2506,4 +2507,277 @@ it.effect(
         seenTitle: "Absent refused title",
       });
     }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+const renameThreadTo = (threadId: ThreadId, title: string, suffix: string, titleRenamed = false) =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const { thread } = yield* projections.getThreadRecords(threadId, []);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${threadId}:${suffix}`),
+          type: "thread.metadata-updated",
+          threadId,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: { ...thread, title, ...(titleRenamed ? { titleRenamed: true } : {}) },
+        },
+      ],
+    });
+  });
+
+const lastImportedTranscript = (threadId: ThreadId) =>
+  runtimeOf(threadId).pipe(
+    Effect.map((runtime) =>
+      (
+        (
+          runtime?.runtimePayload as {
+            importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+          }
+        )?.importedTranscripts ?? []
+      ).at(-1),
+    ),
+  );
+
+it.effect(
+  "manual rename to Custom survives legacy no-baseline copied, matching, and refused refreshes",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sql = yield* SqlClient.SqlClient;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      const legacy = yield* makeAntigravityImportFixture({ withDatabase: true });
+      expect(yield* legacy.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+      const { title: _dropped, ...legacySource } = legacy.antigravityCandidate.source;
+      yield* sql`
+        UPDATE provider_session_runtime
+        SET runtime_payload_json = ${JSON.stringify({
+          cwd: legacy.root,
+          importedTranscripts: [legacySource],
+        })}
+        WHERE thread_id = ${legacy.threadId}
+      `;
+      yield* renameThreadTo(legacy.threadId, "Custom", "manual-legacy");
+
+      // Copied refresh with a new source title preserves "Custom" and keeps title omitted.
+      yield* legacy.writeSourceState("legacy refreshed");
+      const legacyCopied = {
+        ...legacy.antigravityCandidate,
+        source: {
+          ...legacy.antigravityCandidate.source,
+          size: 101,
+          mtimeMs: 3,
+          title: "Source V2",
+        },
+        thread: {
+          ...legacy.antigravityCandidate.thread,
+          title: "Source V2",
+          messages: [
+            { role: "user" as const, text: "Fix it", createdAt: timestamp },
+            { role: "assistant" as const, text: "Fixed V2", createdAt: timestamp },
+          ],
+        },
+      };
+      expect(yield* legacy.runImport(legacyCopied)).toEqual({ importedCount: 0, skippedCount: 0 });
+      expect((yield* projections.getThreadRecords(legacy.threadId, [])).thread.title).toBe(
+        "Custom",
+      );
+      expect((yield* lastImportedTranscript(legacy.threadId))?.title).toBeUndefined();
+      expect((yield* lastImportedTranscript(legacy.threadId))?.seenTitle).toBe("Source V2");
+
+      // Source title matching "Custom" must NOT adopt "Custom" as baseline.
+      yield* legacy.writeSourceState("legacy matches custom");
+      const legacyMatchesCustom = {
+        ...legacyCopied,
+        source: { ...legacyCopied.source, size: 102, mtimeMs: 4, title: "Custom" },
+        thread: {
+          ...legacyCopied.thread,
+          title: "Custom",
+          messages: [
+            ...legacyCopied.thread.messages,
+            { role: "user" as const, text: "Matching title", createdAt: timestamp },
+          ],
+        },
+      };
+      expect(yield* legacy.runImport(legacyMatchesCustom)).toEqual({
+        importedCount: 0,
+        skippedCount: 0,
+      });
+      expect((yield* lastImportedTranscript(legacy.threadId))?.title).toBeUndefined();
+      expect((yield* lastImportedTranscript(legacy.threadId))?.seenTitle).toBe("Custom");
+
+      // Subsequent refusal (present snapshot) preserves "Custom" and keeps title omitted.
+      yield* fs.writeFileString(legacy.sourceDatabase, "not a sqlite database");
+      const legacyRefused = {
+        ...legacyMatchesCustom,
+        source: { ...legacyMatchesCustom.source, size: 103, mtimeMs: 5, title: "Source V3" },
+        thread: {
+          ...legacyMatchesCustom.thread,
+          title: "Source V3",
+          messages: [
+            ...legacyMatchesCustom.thread.messages,
+            { role: "user" as const, text: "Refused turn", createdAt: timestamp },
+          ],
+        },
+      };
+      expect(yield* legacy.runImport(legacyRefused)).toEqual({ importedCount: 0, skippedCount: 0 });
+      expect((yield* projections.getThreadRecords(legacy.threadId, [])).thread.title).toBe(
+        "Custom",
+      );
+      expect((yield* lastImportedTranscript(legacy.threadId))?.title).toBeUndefined();
+      expect((yield* lastImportedTranscript(legacy.threadId))?.seenTitle).toBe("Source V3");
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("manual rename to Custom survives an unrecorded copied creation retry", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+    const retryCopied = yield* makeAntigravityImportFixture({ withDatabase: false });
+    expect(yield* retryCopied.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+    yield* renameThreadTo(retryCopied.threadId, "Custom", "manual-retry-copied");
+    yield* retryCopied.writeSourceState("late snapshot");
+    const retryCopiedCandidate = {
+      ...retryCopied.antigravityCandidate,
+      source: { ...retryCopied.antigravityCandidate.source, title: "Retried title" },
+      thread: { ...retryCopied.antigravityCandidate.thread, title: "Retried title" },
+    };
+    expect(yield* retryCopied.runImport(retryCopiedCandidate)).toEqual({
+      importedCount: 0,
+      skippedCount: 0,
+    });
+    expect(yield* retryCopied.readDestinationState).toBe("late snapshot");
+    expect((yield* projections.getThreadRecords(retryCopied.threadId, [])).thread.title).toBe(
+      "Custom",
+    );
+    expect((yield* lastImportedTranscript(retryCopied.threadId))?.title).toBeUndefined();
+    expect((yield* lastImportedTranscript(retryCopied.threadId))?.seenTitle).toBe("Retried title");
+
+    // Later source rename after unrecorded copied retry still preserves "Custom".
+    const retryCopiedLater = {
+      ...retryCopiedCandidate,
+      source: { ...retryCopiedCandidate.source, size: 101, mtimeMs: 3, title: "Later title" },
+      thread: {
+        ...retryCopiedCandidate.thread,
+        title: "Later title",
+        messages: [
+          ...retryCopiedCandidate.thread.messages,
+          { role: "user" as const, text: "Later", createdAt: timestamp },
+        ],
+      },
+    };
+    expect(yield* retryCopied.runImport(retryCopiedLater)).toEqual({
+      importedCount: 0,
+      skippedCount: 0,
+    });
+    expect((yield* projections.getThreadRecords(retryCopied.threadId, [])).thread.title).toBe(
+      "Custom",
+    );
+    expect((yield* lastImportedTranscript(retryCopied.threadId))?.title).toBeUndefined();
+    expect((yield* lastImportedTranscript(retryCopied.threadId))?.seenTitle).toBe("Later title");
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "manual rename to Custom survives an unrecorded refused creation retry with absent snapshot",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      const retryRefused = yield* makeAntigravityImportFixture({ withDatabase: false });
+      expect(yield* retryRefused.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+      yield* renameThreadTo(retryRefused.threadId, "Custom", "manual-retry-refused", true);
+      yield* fs.makeDirectory(path.dirname(retryRefused.sourceDatabase), { recursive: true });
+      yield* fs.writeFileString(retryRefused.sourceDatabase, "not a sqlite database");
+      const retryRefusedCandidate = {
+        ...retryRefused.antigravityCandidate,
+        source: { ...retryRefused.antigravityCandidate.source, title: "Absent refused title" },
+        thread: { ...retryRefused.antigravityCandidate.thread, title: "Absent refused title" },
+      };
+      expect(yield* retryRefused.runImport(retryRefusedCandidate)).toEqual({
+        importedCount: 0,
+        skippedCount: 0,
+      });
+      expect((yield* projections.getThreadRecords(retryRefused.threadId, [])).thread.title).toBe(
+        "Custom",
+      );
+      expect((yield* lastImportedTranscript(retryRefused.threadId))?.title).toBeUndefined();
+      expect((yield* lastImportedTranscript(retryRefused.threadId))?.seenTitle).toBe(
+        "Absent refused title",
+      );
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("manual rename to Custom survives recovery after a refused no-baseline refresh", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const sql = yield* SqlClient.SqlClient;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+    const recoveryManual = yield* makeAntigravityImportFixture({ withDatabase: true });
+    expect(yield* recoveryManual.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+    const { title: _dropped, ...legacyRecoverySource } = recoveryManual.antigravityCandidate.source;
+    yield* sql`
+      UPDATE provider_session_runtime
+      SET runtime_payload_json = ${JSON.stringify({
+        cwd: recoveryManual.root,
+        importedTranscripts: [legacyRecoverySource],
+      })}
+      WHERE thread_id = ${recoveryManual.threadId}
+    `;
+    yield* fs.writeFileString(recoveryManual.sourceDatabase, "not a sqlite database");
+    const refusedFirst = {
+      ...recoveryManual.antigravityCandidate,
+      source: {
+        ...recoveryManual.antigravityCandidate.source,
+        size: 101,
+        mtimeMs: 3,
+        title: "Refused title",
+      },
+      thread: {
+        ...recoveryManual.antigravityCandidate.thread,
+        title: "Refused title",
+        messages: [
+          { role: "user" as const, text: "Fix it", createdAt: timestamp },
+          { role: "assistant" as const, text: "Refused reply", createdAt: timestamp },
+        ],
+      },
+    };
+    expect(yield* recoveryManual.runImport(refusedFirst)).toEqual({
+      importedCount: 0,
+      skippedCount: 0,
+    });
+    yield* renameThreadTo(recoveryManual.threadId, "Custom", "manual-before-recovery");
+    yield* fs.remove(recoveryManual.sourceDatabase, { force: true });
+    yield* recoveryManual.writeSourceState("recovered after custom");
+    const recoveredAfterCustom = {
+      ...refusedFirst,
+      source: { ...refusedFirst.source, size: 102, mtimeMs: 4, title: "Recovered title" },
+      thread: {
+        ...refusedFirst.thread,
+        title: "Recovered title",
+        messages: [
+          ...refusedFirst.thread.messages,
+          { role: "user" as const, text: "After recovery", createdAt: timestamp },
+        ],
+      },
+    };
+    expect(yield* recoveryManual.runImport(recoveredAfterCustom)).toEqual({
+      importedCount: 0,
+      skippedCount: 0,
+    });
+    expect(yield* recoveryManual.readDestinationState).toBe("recovered after custom");
+    expect((yield* projections.getThreadRecords(recoveryManual.threadId, [])).thread.title).toBe(
+      "Custom",
+    );
+    expect((yield* lastImportedTranscript(recoveryManual.threadId))?.title).toBeUndefined();
+    expect((yield* lastImportedTranscript(recoveryManual.threadId))?.seenTitle).toBe(
+      "Recovered title",
+    );
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );

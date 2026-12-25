@@ -32,6 +32,7 @@ import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as ImportedHistory from "../orchestration-v2/importedHistory.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -157,6 +158,7 @@ const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projects = yield* ProjectService.ProjectService;
   const eventSink = yield* EventSink.EventSinkV2;
+  const eventStore = yield* EventStore.EventStoreV2;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
   const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
@@ -165,6 +167,39 @@ const make = Effect.gen(function* () {
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;
   const nativeCopyLock = yield* KeyedLock.make<string>();
+  const readUnchangedCreatedTitle = Effect.fn("AgentSessionImporter.readUnchangedCreatedTitle")(
+    function* (threadId: ThreadId) {
+      const createdEvents = yield* eventStore
+        .read({ threadId, eventType: "thread.created" })
+        .pipe(Stream.runCollect);
+      const created = createdEvents.at(-1);
+      if (
+        created === undefined ||
+        !("event" in created) ||
+        created.event.type !== "thread.created"
+      ) {
+        return undefined;
+      }
+      const createdTitle = created.event.payload.title;
+      const metadataEvents = yield* eventStore
+        .read({
+          threadId,
+          eventType: "thread.metadata-updated",
+          afterSequence: created.sequence,
+        })
+        .pipe(Stream.runCollect);
+      for (const stored of metadataEvents) {
+        if (!("event" in stored) || stored.event.type !== "thread.metadata-updated") continue;
+        if (
+          stored.event.payload.titleRenamed === true ||
+          stored.event.payload.title !== createdTitle
+        ) {
+          return undefined;
+        }
+      }
+      return createdTitle;
+    },
+  );
   const importRecentAgentThreads = Effect.fn("importRecentAgentThreadsV2")(function* (
     input: AgentSessionImportInput,
   ) {
@@ -490,11 +525,25 @@ const make = Effect.gen(function* () {
                 const importedTitle = thread.title.trim() === "" ? "Untitled thread" : thread.title;
                 const previousTitle = previousTitles.get(antigravityKey(source));
                 const previousSource = previousSources.get(antigravityKey(source));
+                // When no baseline title is recorded (legacy record or unrecorded
+                // retry after a retryable creation copy), only allow a title update
+                // if the thread still holds its initial thread.created title with no
+                // intervening rename event.
+                const baselineTitle =
+                  thread.source === "antigravity"
+                    ? previousTitle !== undefined
+                      ? previousTitle
+                      : runs.length === 0 && lockedThread.titleRenamed !== true
+                        ? yield* readUnchangedCreatedTitle(threadId)
+                        : undefined
+                    : undefined;
+                const titleMatchesBaseline =
+                  baselineTitle !== undefined && baselineTitle === lockedThread.title;
                 const titleEvents: ReadonlyArray<OrchestrationV2DomainEvent> =
                   thread.source === "antigravity" &&
                   runs.length === 0 &&
                   lockedThread.title !== importedTitle &&
-                  (previousTitle === undefined || previousTitle === lockedThread.title) &&
+                  titleMatchesBaseline &&
                   previousSource?.seenTitle !== importedTitle
                     ? [
                         {
@@ -538,7 +587,9 @@ const make = Effect.gen(function* () {
                     };
                     sourceToRecord =
                       titleEvents.length > 0 ||
-                      (runs.length === 0 && lockedThread.title === importedTitle)
+                      (runs.length === 0 &&
+                        titleMatchesBaseline &&
+                        lockedThread.title === importedTitle)
                         ? {
                             ...source,
                             title: importedTitle,
