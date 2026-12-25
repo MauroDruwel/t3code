@@ -61,6 +61,12 @@ export class AntigravitySessionImportError extends Schema.TaggedError<Antigravit
     path: Schema.String,
     /** True: leave unrecorded and retry later. False: deterministic refusal. */
     retryable: Schema.Boolean,
+    /**
+     * Which side refused. A destination refusal (profile symlink,
+     * non-file destination leaf) is the same for every source copy, so
+     * the candidate loop stops instead of staging each copy into it.
+     */
+    side: Schema.Literals(["source", "destination"]),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
@@ -69,17 +75,28 @@ export class AntigravitySessionImportError extends Schema.TaggedError<Antigravit
   }
 }
 
-const importError = (detail: string, path: string, retryable = false, cause?: unknown) =>
+const importError = (
+  detail: string,
+  path: string,
+  retryable = false,
+  cause?: unknown,
+  side: "source" | "destination" = "source",
+) =>
   new AntigravitySessionImportError({
     detail,
     path,
     retryable,
+    side,
     ...(cause === undefined ? {} : { cause }),
   });
 
 /** Deterministic refusal unless `retryable`: history imports, copy does not retry. */
-const refuse = (detail: string, path: string, retryable = false) =>
-  Effect.fail(importError(detail, path, retryable));
+const refuse = (
+  detail: string,
+  path: string,
+  retryable = false,
+  side: "source" | "destination" = "source",
+) => Effect.fail(importError(detail, path, retryable, undefined, side));
 
 const isImportError = Schema.is(AntigravitySessionImportError);
 
@@ -119,6 +136,7 @@ const existingPath = Effect.fnUntraced(function* (input: {
   readonly root: string;
   readonly segments: ReadonlyArray<string>;
   readonly kind: "file" | "directory";
+  readonly side?: "source" | "destination" | undefined;
 }) {
   const path = yield* Path.Path;
   const target = path.join(input.root, ...input.segments);
@@ -126,7 +144,12 @@ const existingPath = Effect.fnUntraced(function* (input: {
   if (Option.isNone(info)) return Option.none<string>();
   const expectedType = input.kind === "file" ? "File" : "Directory";
   if (info.value.type !== expectedType) {
-    return yield* refuse(`Expected an Antigravity session ${expectedType.toLowerCase()}`, target);
+    return yield* refuse(
+      `Expected an Antigravity session ${expectedType.toLowerCase()}`,
+      target,
+      false,
+      input.side ?? "source",
+    );
   }
   return Option.some(target);
 });
@@ -162,16 +185,31 @@ const ensureDirectoryPath = Effect.fnUntraced(function* (input: {
       );
       const created = yield* fs.lstat(current);
       if (created.type !== "Directory") {
-        return yield* refuse("Antigravity profile path is not a directory", current);
+        return yield* refuse(
+          "Antigravity profile path is not a directory",
+          current,
+          false,
+          "destination",
+        );
       }
       yield* chmodPrivate(current, 0o700);
       continue;
     }
     if (info.value.type === "SymbolicLink") {
-      return yield* refuse("Refusing Antigravity profile symbolic link", current);
+      return yield* refuse(
+        "Refusing Antigravity profile symbolic link",
+        current,
+        false,
+        "destination",
+      );
     }
     if (info.value.type !== "Directory") {
-      return yield* refuse("Antigravity profile path is not a directory", current);
+      return yield* refuse(
+        "Antigravity profile path is not a directory",
+        current,
+        false,
+        "destination",
+      );
     }
     // mkdir mode leaves existing directories unchanged; tighten them too.
     yield* chmodPrivate(current, 0o700);
@@ -247,6 +285,7 @@ const destinationSessionPaths = Effect.fnUntraced(function* (
       root: profileRoot,
       segments: ["antigravity-acp", "conversations", `${conversationId}${suffix}`],
       kind: "file",
+      side: "destination",
     });
     if (Option.isSome(conversationFile)) paths.push(conversationFile.value);
   }
@@ -254,6 +293,7 @@ const destinationSessionPaths = Effect.fnUntraced(function* (
     root: profileRoot,
     segments: ["antigravity-acp", "brain", conversationId],
     kind: "directory",
+    side: "destination",
   });
   if (Option.isSome(brainDirectory)) paths.push(brainDirectory.value);
   return paths;
@@ -275,6 +315,7 @@ const hasCompleteDestinationSession = Effect.fn(
     root: input.profileRoot,
     segments: ["antigravity-acp", "conversations", `${input.conversationId}.db`],
     kind: "file",
+    side: "destination",
   });
   if (Option.isNone(database)) return false;
   if (Number((yield* fs.stat(database.value)).size) === 0) return false;
@@ -283,6 +324,7 @@ const hasCompleteDestinationSession = Effect.fn(
     root: input.profileRoot,
     segments: ["antigravity-acp", "brain", input.conversationId],
     kind: "directory",
+    side: "destination",
   });
   return Option.isSome(brain);
 });
@@ -305,15 +347,19 @@ const refuseDestinationSymlinks = Effect.fnUntraced(function* (
   for (const leaf of leaves) {
     const info = yield* lstatOptional(leaf);
     if (Option.isSome(info) && info.value.type === "SymbolicLink") {
-      return yield* refuse("Refusing Antigravity profile symbolic link", leaf);
+      return yield* refuse(
+        "Refusing Antigravity profile symbolic link",
+        leaf,
+        false,
+        "destination",
+      );
     }
   }
 });
 
 // Crash recovery for staging left mid-install: restore `previous-*`
-// only when the live database is absent, sweep superseded staging,
-// and keep anything unrecognized or still needed in place with a
-// warning instead of deleting it blindly. Runs under the copy lock.
+// only all-or-nothing (live database, targets, sidecars absent),
+// sweep superseded staging, keep the rest with a warning. Copy lock.
 const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
   readonly acpDirectory: string;
   readonly conversationsDirectory: string;
@@ -324,16 +370,28 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
   const path = yield* Path.Path;
   const liveDatabase = path.join(input.conversationsDirectory, `${input.conversationId}.db`);
   const liveBrain = path.join(input.brainDirectory, input.conversationId);
-  const destinationFor = (name: string): string | undefined =>
-    name === input.conversationId
-      ? liveBrain
-      : CONVERSATION_DATABASE_SUFFIXES.some((suffix) => name === `${input.conversationId}${suffix}`)
-        ? path.join(input.conversationsDirectory, name)
-        : undefined;
-  const stagingPrefix = `.import-${input.conversationId}-`;
+  // Previous entries were named after the destination leaves, whose
+  // conversation id case is the caller's; match case-insensitively so
+  // a differently-cased import still recovers them, restoring to this
+  // call's destination names.
+  const destinationFor = (name: string): string | undefined => {
+    const normalized = name.toLowerCase();
+    const id = input.conversationId.toLowerCase();
+    if (normalized === id) return liveBrain;
+    const suffix = CONVERSATION_DATABASE_SUFFIXES.find(
+      (candidate) => normalized === `${id}${candidate}`,
+    );
+    return suffix === undefined
+      ? undefined
+      : path.join(input.conversationsDirectory, `${input.conversationId}${suffix}`);
+  };
+  // Staging is named with the lowercased id (see the temp directory
+  // below) so every casing of the same conversation sweeps the same
+  // staging; match case-insensitively for staging left before that.
+  const stagingPrefix = `.import-${input.conversationId.toLowerCase()}-`;
   const stale: Array<{ readonly directory: string; readonly mtimeMs: number }> = [];
   for (const name of yield* fs.readDirectory(input.acpDirectory)) {
-    if (!name.startsWith(stagingPrefix)) continue;
+    if (!name.toLowerCase().startsWith(stagingPrefix)) continue;
     const directory = path.join(input.acpDirectory, name);
     const info = yield* lstatOptional(directory);
     if (Option.isNone(info)) continue;
@@ -382,25 +440,43 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
     if (previous.length > 0) {
       const live = yield* lstatOptional(liveDatabase);
       if (Option.isNone(live)) {
-        for (const { from, to } of previous) {
-          if (Option.isSome(yield* lstatOptional(to))) {
-            // Never overwrite a live piece with the previous copy.
-            preserve = true;
-            continue;
+        // All-or-nothing: restoring beside a live brain, WAL, or
+        // metadata sidecar would mix two snapshots, and a partial
+        // restore would strand the rest in staging.
+        const targets = previous.map(({ to }) => to);
+        const sidecars = CONVERSATION_DATABASE_SUFFIXES.filter((suffix) => suffix !== ".db").map(
+          (suffix) => path.join(input.conversationsDirectory, `${input.conversationId}${suffix}`),
+        );
+        let blocked = preserve || new Set(targets).size !== targets.length;
+        for (const target of new Set([...targets, ...sidecars])) {
+          if (Option.isSome(yield* lstatOptional(target))) blocked = true;
+        }
+        if (blocked) {
+          preserve = true;
+        } else {
+          for (const { from, to } of previous) {
+            yield* fs.rename(from, to);
           }
-          yield* fs.rename(from, to);
         }
       } else {
-        // A live database supersedes the previous copy, unless the
-        // live snapshot is still missing its brain or holds only an
-        // empty database placeholder the previous copy could fill:
-        // keep that staging until a copy completes the live snapshot.
+        // A live database supersedes the previous copy, unless a
+        // piece is missing, empty, or the wrong type: the previous
+        // copy may be the only usable one, so keep that staging.
         const brain = yield* lstatOptional(liveBrain);
-        const missingPiece = previous.some(
-          ({ to }) =>
-            (to === liveBrain && Option.isNone(brain)) ||
-            (to === liveDatabase && Number(live.value.size) === 0),
-        );
+        let missingPiece =
+          live.value.type !== "File" ||
+          previous.some(
+            ({ to }) =>
+              (to === liveBrain && (Option.isNone(brain) || brain.value.type !== "Directory")) ||
+              (to === liveDatabase && Number(live.value.size) === 0),
+          );
+        for (const { to } of previous) {
+          const livePiece = yield* lstatOptional(to);
+          const expectedType = to === liveBrain ? "Directory" : "File";
+          if (Option.isSome(livePiece) && livePiece.value.type !== expectedType) {
+            missingPiece = true;
+          }
+        }
         if (missingPiece) preserve = true;
       }
     }
@@ -586,20 +662,6 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         databasePath: database.success.value,
       });
     }
-    if (candidates.length === 0) {
-      if (preferredMissingDatabase || collectionFailures.some((failure) => failure.retryable)) {
-        return false;
-      }
-      // No copy can ever be copied (layout/id mismatch in every store):
-      // deterministic, so the importer records history only.
-      return yield* (
-        collectionFailures[0] ??
-        importError(
-          "Antigravity transcript path does not match its conversation layout",
-          input.sourceFilePath,
-        )
-      );
-    }
     const directories = yield* resolveAntigravityInstanceDirectories(
       input.stateDir,
       input.providerInstanceId,
@@ -617,6 +679,8 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       return yield* refuse(
         "Antigravity profile directory escapes the state directory",
         directories.profile,
+        false,
+        "destination",
       );
     }
     const profileSegments = profileRelative.split(path.sep);
@@ -638,12 +702,30 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       segments: [...acpSegments, "brain"],
     });
     yield* refuseDestinationSymlinks(profileRoot, input.conversationId);
+    // Crash recovery runs even when no source copy can be copied
+    // (for example the source store was deleted after a crash left
+    // the previous snapshot in staging): once the profile is
+    // resolved, restoring it must not wait for a usable candidate.
     yield* sweepStaleImportStaging({
       acpDirectory,
       conversationsDirectory,
       brainDirectory,
       conversationId: input.conversationId,
     });
+    if (candidates.length === 0) {
+      if (preferredMissingDatabase || collectionFailures.some((failure) => failure.retryable)) {
+        return false;
+      }
+      // No copy can ever be copied (layout/id mismatch in every store):
+      // deterministic, so the importer records history only.
+      return yield* (
+        collectionFailures[0] ??
+        importError(
+          "Antigravity transcript path does not match its conversation layout",
+          input.sourceFilePath,
+        )
+      );
+    }
 
     const attemptCopy = Effect.fnUntraced(function* (candidate: SourceCandidate) {
       // A complete destination wins before the source is validated,
@@ -741,7 +823,7 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         Effect.gen(function* () {
           const stagingDirectory = yield* fs.makeTempDirectoryScoped({
             directory: acpDirectory,
-            prefix: `.import-${input.conversationId}-`,
+            prefix: `.import-${input.conversationId.toLowerCase()}-`,
           });
           yield* chmodPrivate(stagingDirectory, 0o700);
           const stagedConversationsDirectory = path.join(stagingDirectory, "conversations");
@@ -865,6 +947,8 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
                   return yield* refuse(
                     "Refusing Antigravity profile symbolic link",
                     destinationPath,
+                    false,
+                    "destination",
                   );
                 }
               }
@@ -925,7 +1009,11 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
     for (const candidate of candidates) {
       const result = yield* attemptCopy(candidate).pipe(Effect.result);
       if (result._tag === "Success") return result.success;
-      attemptFailures.push(toImportError(result.failure, candidate.databasePath));
+      const failure = toImportError(result.failure, candidate.databasePath);
+      // A destination-side refusal is identical for every candidate:
+      // staging another copy into the same destination cannot help.
+      if (failure.side === "destination") return yield* failure;
+      attemptFailures.push(failure);
     }
     const retryable =
       attemptFailures.find((failure) => failure.retryable) ??
