@@ -1789,6 +1789,16 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
               content: "<USER_REQUEST>Prompt</USER_REQUEST>",
             }),
             JSON.stringify({ content: "x".repeat(33 * 1024 * 1024), type: "TOOL_CALL" }),
+            // The nested message object is another provider's shape and
+            // is never read for Antigravity: a huge one on a real user
+            // record must not assemble, charge the history budget, or
+            // turn the copy into a limit skip.
+            JSON.stringify({
+              type: "USER_INPUT",
+              created_at: "2026-08-24T11:00:30.000Z",
+              content: "<USER_REQUEST>Second prompt</USER_REQUEST>",
+              message: { role: "user", content: "x".repeat(33 * 1024 * 1024) },
+            }),
             encodeTranscriptRecord({
               type: "PLANNER_RESPONSE",
               created_at: "2026-08-24T11:01:00.000Z",
@@ -1808,7 +1818,11 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         thread: { title: "Speculative chat" },
       });
       const thread = outcomes[0]?._tag === "Importable" ? outcomes[0].thread : undefined;
-      expect(thread?.messages.map((message) => message.text)).toEqual(["Prompt", "Reply"]);
+      expect(thread?.messages.map((message) => message.text)).toEqual([
+        "Prompt",
+        "Second prompt",
+        "Reply",
+      ]);
     }),
   );
 
@@ -2120,6 +2134,20 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
           [conversationId, "Older title", JSON.stringify([workspaceUri]), null],
         ]);
+        // Summary titles score by the later of transcript and summary
+        // database mtime, so the databases carry the same recency
+        // story as the transcripts below.
+        for (const [store, mtimeMs] of [
+          ["antigravity", nowMs - 900],
+          ["antigravity-ide", nowMs - 1_900],
+        ] as const) {
+          const seconds = mtimeMs / 1000;
+          yield* fs.utimes(
+            path.join(geminiHome, store, "conversation_summaries.db"),
+            seconds,
+            seconds,
+          );
+        }
         for (const [store, prompt, mtimeMs] of [
           ["antigravity-cli", "First prompt", nowMs - 500],
           ["antigravity", "First prompt", nowMs - 1_000],
@@ -2675,7 +2703,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
   );
 
   it.effect(
-    "an oversized summary workspace list does not downgrade a renamed title to the CLI prompt",
+    "an oversized summary workspace list or title does not downgrade a renamed title to the CLI prompt",
     () =>
       Effect.gen(function* () {
         const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
@@ -2726,6 +2754,17 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         ]);
         const second = yield* runOutcomes(completed);
         expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+
+        // The workspace list fits again, but the title itself now runs
+        // past the SQL substr cap: the visible prefix is not the whole
+        // title, so the scan is incomplete and must not retitle the
+        // imported thread to that prefix either.
+        yield* fs.remove(path.join(geminiHome, "antigravity-cli", "conversation_summaries.db"));
+        yield* writeAntigravitySummaries(geminiHome, "antigravity-cli", [
+          [conversationId, "x".repeat(2_000), JSON.stringify([workspaceUri]), null],
+        ]);
+        const third = yield* runOutcomes(completed);
+        expect(third.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
       }),
   );
 
@@ -2906,21 +2945,23 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         yield* makeAntigravityFixture("t3code-antigravity-newest-title-home-");
       const summaryOnlyId = "12121212-1212-4121-8121-121212121212";
       const copyTitleId = "34343434-3434-4343-8343-343434343434";
-      // Both titles live in the first-scanned store with an old summary
-      // database and in a later store whose database is newer. Neither
-      // summary-only copy has a transcript in its title stores; the
-      // other conversation's transcript copy carries the old title.
+      const renameId = "56565656-5656-4565-8565-565656565656";
+      // Titles live in the first-scanned store (old database) and a
+      // later store (newer database). The third conversation was
+      // renamed there after its newest transcript elsewhere.
       yield* writeAntigravitySummaries(geminiHome, "antigravity", [
         [summaryOnlyId, "Old store title", JSON.stringify([workspaceUri]), null],
         [copyTitleId, "Old copy title", JSON.stringify([workspaceUri]), null],
+        [renameId, "Title before rename", JSON.stringify([workspaceUri]), null],
       ]);
       yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
         [summaryOnlyId, "New store title", JSON.stringify([workspaceUri]), null],
         [copyTitleId, "Renamed in newer store", JSON.stringify([workspaceUri]), null],
+        [renameId, "Renamed after transcript", JSON.stringify([workspaceUri]), null],
       ]);
       for (const [store, mtimeMs] of [
         ["antigravity", nowMs - 3_000],
-        ["antigravity-ide", nowMs - 1_000],
+        ["antigravity-ide", nowMs - 500],
       ] as const) {
         const seconds = mtimeMs / 1000;
         yield* fs.utimes(
@@ -2943,6 +2984,22 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         contents: antigravityTranscript("Copy prompt", "Copy reply"),
         mtimeMs: nowMs - 2_000,
       });
+      // Newest transcript in the first store, older copy in the store
+      // whose summary database was renamed in afterwards.
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: renameId,
+        contents: antigravityTranscript("Rename prompt", "Rename reply"),
+        mtimeMs: nowMs - 1_000,
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-ide",
+        conversationId: renameId,
+        contents: antigravityTranscript("Rename prompt", "Rename reply"),
+        mtimeMs: nowMs - 4_000,
+      });
       yield* writeTranscript({
         filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
         contents:
@@ -2962,6 +3019,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       ).toEqual({
         [summaryOnlyId]: "New store title",
         [copyTitleId]: "Renamed in newer store",
+        [renameId]: "Renamed after transcript",
       });
     }),
   );

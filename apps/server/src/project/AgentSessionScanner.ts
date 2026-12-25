@@ -185,6 +185,7 @@ const CodexSessionIndexEntry = Schema.Struct({
 const AntigravitySummaryRow = Schema.Struct({
   conversation_id: Schema.optional(Schema.NullOr(Schema.String)),
   title: Schema.optional(Schema.NullOr(Schema.String)),
+  title_length: Schema.optional(Schema.NullOr(Schema.Number)),
   workspace_uris: Schema.optional(Schema.NullOr(Schema.String)),
   workspace_uris_length: Schema.optional(Schema.NullOr(Schema.Number)),
   parent_conversation_id: Schema.optional(Schema.NullOr(Schema.String)),
@@ -1831,6 +1832,11 @@ export const make = Effect.gen(function* () {
                       jsonPath[0] !== "model"
                     );
                   }
+                  // Antigravity records carry content directly; the
+                  // nested message object is another provider's shape
+                  // and is never read here, so a huge one must not
+                  // assemble or charge the history budget.
+                  if (jsonPath[0] === "message") return false;
                   const selected =
                     jsonPath[0] !== "content" ||
                     (kind === "string" &&
@@ -2609,6 +2615,7 @@ export const make = Effect.gen(function* () {
             const statement = database.prepare(
               "SELECT substr(conversation_id, 1, 64) AS conversation_id, " +
                 "substr(title, 1, 1024) AS title, " +
+                "length(title) AS title_length, " +
                 "substr(workspace_uris, 1, 8192) AS workspace_uris, " +
                 "length(workspace_uris) AS workspace_uris_length, " +
                 "substr(parent_conversation_id, 1, 64) AS parent_conversation_id " +
@@ -2670,6 +2677,13 @@ export const make = Effect.gen(function* () {
         // may be skipped below; say so instead of skipping silently, and
         // treat CLI fallback titles as possibly stale.
         if ((row.workspace_uris_length ?? 0) > 8192) {
+          truncated = true;
+          summaryScanIncomplete = true;
+        }
+        // Same for the title substr cap: the visible title may be a
+        // truncated prefix (or blank, when the real title starts past
+        // the cap), so this scan cannot prove a rename either way.
+        if ((row.title_length ?? 0) > 1024) {
           truncated = true;
           summaryScanIncomplete = true;
         }
@@ -2856,9 +2870,9 @@ export const make = Effect.gen(function* () {
       );
       const winner = ordered[0]!;
       // A summary (/rename) title beats the CLI first-prompt title.
-      // Between stores the newest wins: transcript mtime in the
-      // candidate's store, else its summary database mtime; scan
-      // order only breaks exact ties.
+      // Between stores the newest wins, scored by max(transcript,
+      // summary database) mtime: a /rename touches only the database.
+      // Tradeoff: database mtime is store-wide, not per-row.
       let summaryTitle: string | undefined;
       let summaryTitleMtimeMs = Number.NEGATIVE_INFINITY;
       const summaryTitleCandidates =
@@ -2869,10 +2883,7 @@ export const make = Effect.gen(function* () {
         const storeCopyMtimeMs = ordered
           .filter((copy) => copy.filePath.startsWith(candidate.storeDir + path.sep))
           .reduce((newest, copy) => Math.max(newest, copy.mtimeMs), Number.NEGATIVE_INFINITY);
-        const candidateMtimeMs =
-          storeCopyMtimeMs === Number.NEGATIVE_INFINITY
-            ? candidate.databaseMtimeMs
-            : storeCopyMtimeMs;
+        const candidateMtimeMs = Math.max(storeCopyMtimeMs, candidate.databaseMtimeMs);
         if (candidateMtimeMs > summaryTitleMtimeMs) {
           summaryTitle = candidate.title;
           summaryTitleMtimeMs = candidateMtimeMs;
