@@ -508,16 +508,31 @@ it.effect("a symlinked source database charges the target size", () =>
   ),
 );
 
-it.effect("an oversized metadata sidecar is dropped instead of read", () =>
+it.effect("an oversized metadata sidecar is dropped instead of charged or read", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const fixture = yield* makeFixture();
-    yield* fs.writeFileString(
-      fixture.sourceMetadata,
-      JSON.stringify({ cwd: fixture.destinationCwd, pad: "x".repeat(1_100_000) }),
-    );
+    // Sparse 300 MiB: over the per-file copy cap, so charging the
+    // dispensable sidecar would refuse the whole copy before the
+    // staging drop could discard it.
+    yield* fs.writeFileString(fixture.sourceMetadata, "");
+    yield* fs.truncate(fixture.sourceMetadata, 300 * 1024 * 1024);
 
     expect(yield* fixture.importState(true)).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
+    expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
+
+    // Without a destination cwd the sidecar is dropped too, never
+    // copied verbatim past the staging cap.
+    expect(
+      yield* importAntigravitySessionState({
+        stateDir: fixture.stateDir,
+        providerInstanceId,
+        conversationId,
+        sourceFilePath: fixture.transcriptPath,
+        refreshExisting: true,
+      }),
+    ).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
     expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
   }).pipe(
@@ -637,6 +652,80 @@ it.effect("a missing fallback database does not mask a permanent refusal", () =>
     yield* fs.symlink(secondDatabase, path.join(secondStore, "brain", conversationId, "linked.db"));
     expect(yield* importFrom([fixture.transcriptPath, secondTranscript])).toBe(false);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a complete destination wins before corrupt, empty, or over-budget source refusals", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* makeFixture();
+
+    // The destination snapshot is already resumable, so a source copy
+    // that can no longer be copied must not un-record or replace it.
+    yield* fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
+    expect(yield* fixture.importState(false)).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+
+    yield* fs.truncate(fixture.sourceDatabase, 0);
+    expect(yield* fixture.importState(false)).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+
+    // Sparse 300 MiB: over the per-file copy cap if it were charged.
+    yield* fs.truncate(fixture.sourceDatabase, 300 * 1024 * 1024);
+    expect(yield* fixture.importState(false)).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
+      "previous brain",
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a 0-byte destination database is partial and a copy replaces it", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* makeFixture();
+
+    // Database file plus brain, but the database is an empty
+    // placeholder: existence alone must not count as resumable.
+    yield* fs.truncate(fixture.destinationDatabase, 0);
+    expect(yield* fixture.importState(false)).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
+    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
+      "refreshed brain",
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
+it.effect("a corrupt sole database refuses permanently instead of retrying forever", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* makeFixture();
+    yield* fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
+
+    // Refresh forces the copy attempt; the same bytes would fail the
+    // same way on every retry, so the importer records history only.
+    const error = yield* failureOf(fixture.importState(true));
+    expect(error?.retryable).toBe(false);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
+      "previous brain",
+    );
+    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
+      entry.startsWith(".import-"),
+    );
+    expect(leftovers).toEqual([]);
   }).pipe(
     Effect.scoped,
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),

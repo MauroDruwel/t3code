@@ -31,7 +31,7 @@ const MAX_NATIVE_COPY_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_NATIVE_COPY_ENTRIES = 10_000;
 const MAX_NATIVE_COPY_DEPTH = 32;
 // The .meta sidecar is a small JSON object; never read an unbounded one
-// into memory to rewrite its cwd.
+// into memory to rewrite its cwd, and never stage one above this size.
 const MAX_METADATA_READ_BYTES = 1024 * 1024;
 
 interface NativeCopyBudget {
@@ -259,9 +259,10 @@ const destinationSessionPaths = Effect.fnUntraced(function* (
   return paths;
 });
 
-// Resumable = database present, plus brain when the source has one.
-// Anything less is partial and a copy must complete it. `.meta` is not
-// required: newer runtimes write none and use database workspace URIs.
+// Resumable = non-empty database present, plus brain when the source has
+// one. Anything less is partial and a copy must complete it: a 0-byte
+// database is a placeholder a copy must replace, not a snapshot. `.meta`
+// is not required: newer runtimes write none and use database URIs.
 const hasCompleteDestinationSession = Effect.fn(
   "AntigravitySessionImport.hasCompleteDestinationSession",
 )(function* (input: {
@@ -269,12 +270,14 @@ const hasCompleteDestinationSession = Effect.fn(
   readonly conversationId: string;
   readonly sourceHasBrain: boolean;
 }) {
+  const fs = yield* FileSystem.FileSystem;
   const database = yield* existingPath({
     root: input.profileRoot,
     segments: ["antigravity-acp", "conversations", `${input.conversationId}.db`],
     kind: "file",
   });
   if (Option.isNone(database)) return false;
+  if (Number((yield* fs.stat(database.value)).size) === 0) return false;
   if (!input.sourceHasBrain) return true;
   const brain = yield* existingPath({
     root: input.profileRoot,
@@ -307,6 +310,16 @@ const refuseDestinationSymlinks = Effect.fnUntraced(function* (
   }
 });
 
+// SQLITE_CORRUPT and SQLITE_NOTADB (extended codes: low byte is the
+// primary code) fail the same way on every retry, so a corrupt or
+// non-SQLite source database refuses deterministically and history
+// imports without native state. Busy/locked/I/O stay retryable.
+const isDamagedDatabase = (cause: unknown): boolean =>
+  cause instanceof Error &&
+  "errcode" in cause &&
+  typeof cause.errcode === "number" &&
+  [11, 26].includes(cause.errcode & 0xff);
+
 const backupConversationDatabase = Effect.fnUntraced(function* (input: {
   readonly source: string;
   readonly destination: string;
@@ -323,9 +336,11 @@ const backupConversationDatabase = Effect.fnUntraced(function* (input: {
     },
     catch: (cause) =>
       importError(
-        "Could not back up the Antigravity conversation database",
+        isDamagedDatabase(cause)
+          ? "Antigravity conversation database is corrupt or not a SQLite database"
+          : "Could not back up the Antigravity conversation database",
         input.source,
-        true,
+        !isDamagedDatabase(cause),
         cause,
       ),
   });
@@ -501,6 +516,36 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
     yield* refuseDestinationSymlinks(profileRoot, input.conversationId);
 
     const attemptCopy = Effect.fnUntraced(function* (candidate: SourceCandidate) {
+      // A complete destination wins before the source is validated,
+      // charged, or refused (empty, over-budget, corrupt). Database
+      // plus brain is complete whatever the source has; a database
+      // alone is complete only when the source has no brain.
+      if (
+        input.refreshExisting !== true &&
+        (yield* hasCompleteDestinationSession({
+          profileRoot,
+          conversationId: input.conversationId,
+          sourceHasBrain: true,
+        }))
+      ) {
+        return true;
+      }
+      const sourceBrain = yield* existingPath({
+        root: candidate.storeDirectory,
+        segments: ["brain", candidate.conversationId],
+        kind: "directory",
+      });
+      if (
+        input.refreshExisting !== true &&
+        Option.isNone(sourceBrain) &&
+        (yield* hasCompleteDestinationSession({
+          profileRoot,
+          conversationId: input.conversationId,
+          sourceHasBrain: false,
+        }))
+      ) {
+        return true;
+      }
       // SQLite reads sidecars beside the real database file, so a symlinked
       // database validates and charges those, not ones beside the link.
       // Validation only here: a non-file sidecar refuses permanently, and
@@ -518,13 +563,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         segments: ["conversations", `${candidate.conversationId}.meta`],
         kind: "file",
       });
-      const sourceBrain = yield* existingPath({
-        root: candidate.storeDirectory,
-        segments: ["brain", candidate.conversationId],
-        kind: "directory",
-      });
-      // Charge database (with WAL/journal, folded in by the backup) and
-      // metadata before staging; the brain is charged as it copies.
+      // Charge the database (with WAL/journal, folded in by the backup)
+      // and a stageable metadata sidecar before staging; the brain is
+      // charged as it copies.
       const budget: NativeCopyBudget = {
         bytesRemaining: ANTIGRAVITY_NATIVE_COPY_MAX_BYTES,
         entriesRemaining: MAX_NATIVE_COPY_ENTRIES,
@@ -550,25 +591,20 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         entries: 1,
         path: candidate.databasePath,
       });
+      // `.meta` is dispensable and only staged at or below the read
+      // cap, so charge only a stageable sidecar: an oversized one is
+      // dropped below and must not spend the budget or trip the
+      // per-file cap and kill the whole copy.
       let metadataBytes = 0;
       if (Option.isSome(sourceMetadata)) {
         metadataBytes = Number((yield* fs.stat(sourceMetadata.value)).size);
-        yield* chargeNativeCopy(budget, {
-          bytes: metadataBytes,
-          entries: 1,
-          path: sourceMetadata.value,
-        });
-      }
-
-      if (
-        input.refreshExisting !== true &&
-        (yield* hasCompleteDestinationSession({
-          profileRoot,
-          conversationId: input.conversationId,
-          sourceHasBrain: Option.isSome(sourceBrain),
-        }))
-      ) {
-        return true;
+        if (metadataBytes <= MAX_METADATA_READ_BYTES) {
+          yield* chargeNativeCopy(budget, {
+            bytes: metadataBytes,
+            entries: 1,
+            path: sourceMetadata.value,
+          });
+        }
       }
 
       return yield* Effect.scoped(
@@ -616,14 +652,19 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
           budget.bytesRemaining -= backupGrowth;
           yield* chmodPrivate(stagedDatabase, 0o600);
           let stagedMetadata: string | undefined;
+          // An absent or dropped `.meta` is not synthesized: a fabricated
+          // { cwd } sidecar would shadow the database workspace check
+          // without moving its recorded URIs, so a no-meta session from
+          // another workspace still cannot resume in destinationCwd.
           if (Option.isSome(sourceMetadata)) {
             const target = path.join(stagedConversationsDirectory, `${input.conversationId}.meta`);
-            if (input.destinationCwd === undefined) {
+            if (metadataBytes > MAX_METADATA_READ_BYTES) {
+              // Too large to stage or read for a cwd rewrite; drop it
+              // like an unparsable sidecar and let the database URIs
+              // decide.
+            } else if (input.destinationCwd === undefined) {
               yield* fs.copyFile(sourceMetadata.value, target);
               stagedMetadata = target;
-            } else if (metadataBytes > MAX_METADATA_READ_BYTES) {
-              // Too large to read for a cwd rewrite; drop it like an
-              // unparsable sidecar and let the database URIs decide.
             } else {
               // Rewrite the recorded cwd to the destination workspace,
               // keeping any other fields. A sidecar that is not a JSON
