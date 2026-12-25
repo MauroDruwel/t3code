@@ -61,6 +61,11 @@ export function createTranscriptJsonReader(
     readonly maxDepth?: number;
     // Reports each selected top-level string field as soon as it ends, before the record does.
     readonly onTopLevelString?: (key: string, value: string) => void;
+    // Reports a top-level string field whose key (undefined) or value was
+    // cut by the reserve budget, so it will never be reported above. The
+    // caller cannot tell what the field was, unlike a field dropped under
+    // the dropped-record cap, which is provably too long to match.
+    readonly onTopLevelStringDropped?: (key: string | undefined) => void;
   },
 ) {
   // 3.6.0 omits the synchronous tokenizer from types; parser() adds an unnecessary async generator.
@@ -111,6 +116,19 @@ export function createTranscriptJsonReader(
       dropped = true;
       value = "";
       valueTruncated = true;
+      // A budget drop inside a selected top-level string value loses that
+      // field: its remaining chunks are only tracked under the dropped
+      // cap, and valueTruncated keeps the partial value unreported.
+      const parent = stack[0];
+      if (
+        selectedValue &&
+        stack.length === 1 &&
+        typeof parent?.key === "string" &&
+        !parent.keyTruncated &&
+        (token.name === "startString" || token.name === "stringChunk" || token.name === "endString")
+      ) {
+        options?.onTopLevelStringDropped?.(parent.key);
+      }
       return;
     }
     switch (token.name) {
@@ -244,11 +262,13 @@ export function createTranscriptJsonReader(
                 keyTruncated = true;
               }
             } else if (reserve(token.value.length * 2) === false) {
-              // Keep scanning for a later top-level type field, but this
-              // key is incomplete: resetting it would let a later chunk
-              // (for example a trailing "type") pose as the whole key.
+              // Keep scanning for a later type field, but this key is
+              // incomplete: a later chunk must not pose as the whole key,
+              // and the unseen remainder could complete any field name,
+              // so a top-level key cut here is reported as unknown.
               dropped = true;
               keyTruncated = true;
+              if (stack.length === 1) options?.onTopLevelStringDropped?.(undefined);
             } else {
               key += token.value;
             }

@@ -113,6 +113,47 @@ describe("transcript JSON projection", () => {
     ).toEqual([["type", "USER_INPUT"]]);
   });
 
+  it("reports a top-level key or type value cut by the reserve budget as dropped", () => {
+    const run = (limit: number, writes: ReadonlyArray<string>) => {
+      let used = 0;
+      const reported: Array<readonly [string, string]> = [];
+      const dropped: Array<string | undefined> = [];
+      const reader = createTranscriptJsonReader(
+        (bytes) => {
+          used += bytes;
+          return used <= limit;
+        },
+        () => true,
+        {
+          onTopLevelString: (key, value) => reported.push([key, value]),
+          onTopLevelStringDropped: (key) => dropped.push(key),
+        },
+      );
+      for (const write of writes) reader.write(write);
+      expect(reader.finish()).toBeUndefined();
+      return { reported, dropped };
+    };
+    // The budget runs out inside the "type" key itself: the field name is
+    // unknown, so the caller must not assume the record is not a message.
+    // A later duplicate type field is still reported in full.
+    expect(run(70, ['{"ty', 'pe":"USER_INPUT","type":"TOOL_CALL"}'])).toEqual({
+      reported: [["type", "TOOL_CALL"]],
+      dropped: [undefined],
+    });
+    // The budget runs out inside the type value: the key is known, the
+    // value is not, and the partial value is never reported.
+    expect(run(250, ['{"type":"USER_', 'INPUT"}'])).toEqual({
+      reported: [],
+      dropped: ["type"],
+    });
+    // A drop inside another top-level value names that field, so the
+    // caller can ignore it and still learn the type that follows.
+    expect(run(250, ['{"content":"xxxx', 'xxxx","type":"TOOL_CALL"}'])).toEqual({
+      reported: [["type", "TOOL_CALL"]],
+      dropped: ["content"],
+    });
+  });
+
   it("does not charge keys in unselected objects", () => {
     const unselected = Object.fromEntries(
       Array.from({ length: 80 }, (_, index) => [`key-${index}-${"x".repeat(80)}`, null]),

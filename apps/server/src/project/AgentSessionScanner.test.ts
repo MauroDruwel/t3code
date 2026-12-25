@@ -2729,6 +2729,261 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
   );
 
+  it.effect("an incomplete summary scan keeps a renamed title even with no visible title", () =>
+    Effect.gen(function* () {
+      const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-stale-no-title-home-");
+      const conversationId = "55555555-5555-4555-8555-555555555555";
+      yield* writeAntigravitySummaries(geminiHome, "antigravity-cli", [
+        [conversationId, "Renamed chat", JSON.stringify([workspaceUri]), null],
+      ]);
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-cli",
+        conversationId,
+        contents: antigravityTranscript("First prompt", "First reply"),
+        mtimeMs: nowMs - 1_000,
+      });
+      // Slash-only history: no CLI title is visible at all.
+      yield* writeTranscript({
+        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+        contents: encodeTranscriptRecord({ conversationId, workspace, display: "/model" }) + "\n",
+        mtimeMs: nowMs,
+      });
+      const input = antigravityInput(path, homeDir, geminiHome);
+      const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
+        Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          return Array.from(
+            yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
+          );
+        }).pipe(
+          Effect.provide(layerScannerTest(input)),
+          Effect.provideService(HostProcess.HomeDirectory, homeDir),
+        );
+      const first = yield* runOutcomes([]);
+      expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
+      const completed = first.flatMap((outcome) =>
+        outcome._tag === "Importable" ? [outcome.source] : [],
+      );
+      // The summary database corrupts and the transcript grows. With no
+      // visible title, the first-prompt title derived from the transcript
+      // must not downgrade the /rename title this scan cannot see.
+      yield* fs.writeFileString(
+        path.join(geminiHome, "antigravity-cli", "conversation_summaries.db"),
+        "not a sqlite database",
+      );
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-cli",
+        conversationId,
+        contents:
+          antigravityTranscript("First prompt", "First reply") +
+          encodeTranscriptRecord({
+            type: "USER_INPUT",
+            created_at: "2026-08-24T11:02:00.000Z",
+            content: "<USER_REQUEST>Second prompt</USER_REQUEST>",
+          }) +
+          "\n",
+        mtimeMs: nowMs - 500,
+      });
+      const second = yield* runOutcomes(completed);
+      expect(second).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
+    }),
+  );
+
+  it.effect("a tail-truncated CLI history does not retitle from a later prompt", () =>
+    Effect.gen(function* () {
+      const { path, nowMs, homeDir, workspace, geminiHome } = yield* makeAntigravityFixture(
+        "t3code-antigravity-history-tail-home-",
+      );
+      const conversationId = "66666666-6666-4666-8666-666666666666";
+      const fillerId = "77777777-7777-4777-8777-777777777777";
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-cli",
+        conversationId,
+        contents: antigravityTranscript("First prompt", "First reply"),
+        mtimeMs: nowMs - 1_000,
+      });
+      const historyPath = path.join(geminiHome, "antigravity-cli", "history.jsonl");
+      yield* writeTranscript({
+        filePath: historyPath,
+        contents:
+          encodeTranscriptRecord({ conversationId, workspace, display: "First prompt" }) + "\n",
+        mtimeMs: nowMs,
+      });
+      const input = antigravityInput(path, homeDir, geminiHome);
+      const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
+        Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          return Array.from(
+            yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
+          );
+        }).pipe(
+          Effect.provide(layerScannerTest(input)),
+          Effect.provideService(HostProcess.HomeDirectory, homeDir),
+        );
+      const first = yield* runOutcomes([]);
+      expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "First prompt" } }]);
+      const completed = first.flatMap((outcome) =>
+        outcome._tag === "Importable" ? [outcome.source] : [],
+      );
+      // History grows past the tail window: the first-prompt entry falls
+      // out of the window and only a later prompt remains visible. That
+      // title is stale, not a rename.
+      const filler = encodeTranscriptRecord({
+        conversationId: fillerId,
+        workspace,
+        display: "x".repeat(1_000),
+      });
+      yield* writeTranscript({
+        filePath: historyPath,
+        contents:
+          [
+            encodeTranscriptRecord({ conversationId, workspace, display: "First prompt" }),
+            ...Array.from({ length: 1_200 }, () => filler),
+            encodeTranscriptRecord({ conversationId, workspace, display: "Later prompt" }),
+          ].join("\n") + "\n",
+        mtimeMs: nowMs,
+      });
+      const second = yield* runOutcomes(completed);
+      expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+      // A changed transcript re-imports, keeping the imported title.
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-cli",
+        conversationId,
+        contents:
+          antigravityTranscript("First prompt", "First reply") +
+          encodeTranscriptRecord({
+            type: "USER_INPUT",
+            created_at: "2026-08-24T11:02:00.000Z",
+            content: "<USER_REQUEST>Second prompt</USER_REQUEST>",
+          }) +
+          "\n",
+        mtimeMs: nowMs - 500,
+      });
+      const third = yield* runOutcomes(completed);
+      expect(third).toMatchObject([{ _tag: "Importable", thread: { title: "First prompt" } }]);
+    }),
+  );
+
+  it.effect("a summary title applies across stores even without a transcript there", () =>
+    Effect.gen(function* () {
+      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-cross-store-title-home-");
+      const conversationId = "88888888-8888-4888-8888-888888888888";
+      // The summary row lives in a store with no transcript copy; the
+      // transcript and its first-prompt history live in the CLI store.
+      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+        [conversationId.toUpperCase(), "Renamed elsewhere", JSON.stringify([workspaceUri]), null],
+      ]);
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-cli",
+        conversationId,
+        contents: antigravityTranscript("First prompt", "First reply"),
+        mtimeMs: nowMs - 1_000,
+      });
+      yield* writeTranscript({
+        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+        contents:
+          encodeTranscriptRecord({ conversationId, workspace, display: "First prompt" }) + "\n",
+        mtimeMs: nowMs,
+      });
+      const threads = yield* runRecentThreads({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+      expect(threads.map((thread) => thread.title)).toEqual(["Renamed elsewhere"]);
+    }),
+  );
+
+  it.effect("keeps the earliest CLI conversationId casing for the transcript lookup", () =>
+    Effect.gen(function* () {
+      const { path, nowMs, homeDir, workspace, geminiHome } = yield* makeAntigravityFixture(
+        "t3code-antigravity-cli-casing-home-",
+      );
+      const upperId = "ABCDEFAB-CDEF-4ABC-8DEF-ABCDEFABCDEF";
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-cli",
+        conversationId: upperId,
+        contents: antigravityTranscript("Cased prompt", "Cased reply"),
+        mtimeMs: nowMs - 1_000,
+      });
+      yield* writeTranscript({
+        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+        contents:
+          [
+            encodeTranscriptRecord({
+              conversationId: upperId,
+              workspace,
+              display: "Cased prompt",
+            }),
+            encodeTranscriptRecord({
+              conversationId: upperId.toLowerCase(),
+              workspace,
+              display: "Later prompt",
+            }),
+          ].join("\n") + "\n",
+        mtimeMs: nowMs,
+      });
+      const threads = yield* runRecentThreads({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+      expect(threads).toHaveLength(1);
+      expect(threads[0]).toMatchObject({
+        providerSessionId: upperId.toLowerCase(),
+        nativeSessionId: upperId,
+        title: "Cased prompt",
+      });
+    }),
+  );
+
+  it.effect("a duplicate null content replaces a skipped Antigravity content string", () =>
+    Effect.gen(function* () {
+      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-duplicate-null-home-");
+      const conversationId = "99999999-9999-4999-8999-999999999999";
+      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+        [conversationId, "Duplicate null chat", JSON.stringify([workspaceUri]), null],
+      ]);
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId,
+        contents:
+          [
+            encodeTranscriptRecord({
+              type: "USER_INPUT",
+              created_at: "2026-08-24T11:00:00.000Z",
+              content: "<USER_REQUEST>Prompt</USER_REQUEST>",
+            }),
+            // JSON.parse keeps the last duplicate key: the final content
+            // is null, so the string skipped under the earlier tool type
+            // was replaced, not lost, and this is not a limit skip.
+            '{"type":"TOOL_CALL","content":"tool output","content":null,"type":"USER_INPUT","created_at":"2026-08-24T11:00:30.000Z"}',
+            encodeTranscriptRecord({
+              type: "PLANNER_RESPONSE",
+              created_at: "2026-08-24T11:01:00.000Z",
+              content: "Reply",
+            }),
+          ].join("\n") + "\n",
+        mtimeMs: nowMs - 1_000,
+      });
+      const outcomes = yield* runRecentThreadOutcomes({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+      expect(outcomes).toHaveLength(1);
+      const thread = outcomes[0]?._tag === "Importable" ? outcomes[0].thread : undefined;
+      expect(thread?.messages.map((message) => message.text)).toEqual(["Prompt", "Reply"]);
+    }),
+  );
+
   describe("recentThreads", () => {
     it.effect("imports Codex conversations stored only as zstd-compressed rollouts", () =>
       Effect.gen(function* () {
