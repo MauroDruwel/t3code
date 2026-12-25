@@ -1060,7 +1060,8 @@ function ProjectsSection({
 }) {
   const gt = useGT();
   const m = useMessages();
-  const { label: importSourcesLabel } = useImportSourcesLabel(environmentId);
+  const { label: importSourcesLabel, sources: enabledSources } =
+    useImportSourcesLabel(environmentId);
   const [reviewing, setReviewing] = useState(initiallyReviewing);
   const {
     canWrite,
@@ -1072,6 +1073,11 @@ function ProjectsSection({
     setSelectedKeys,
     visibleImportError,
   } = projectImport;
+  // Keep the Antigravity icon column when a scanned candidate uses it, even
+  // if the provider was turned off after the scan.
+  const showAntigravity =
+    enabledSources.includes("antigravity") ||
+    candidates.some((candidate) => candidate.sources.includes("antigravity"));
   if (scan === undefined) return null;
   if (scan.isPending && candidates.length === 0) {
     return (
@@ -1213,6 +1219,7 @@ function ProjectsSection({
                 candidates={candidates}
                 selectedKeys={selectedKeys}
                 onSelectionChange={setSelectedKeys}
+                showAntigravity={showAntigravity}
               />
             </div>
           </ScrollArea>
@@ -1939,10 +1946,12 @@ function ImportCandidateList({
   candidates,
   selectedKeys,
   onSelectionChange,
+  showAntigravity,
 }: {
   readonly candidates: ReadonlyArray<ImportCandidate>;
   readonly selectedKeys: ReadonlySet<string>;
   readonly onSelectionChange: (next: ReadonlySet<string>) => void;
+  readonly showAntigravity: boolean;
 }) {
   const otherLabelId = useId();
   const { repositories, other } = groupOnboardingProjects(candidates);
@@ -1965,6 +1974,7 @@ function ImportCandidateList({
           group={group}
           selectedKeys={selectedKeys}
           onToggle={setKeys}
+          showAntigravity={showAntigravity}
         />
       ))}
       {other.length > 0 ? (
@@ -2006,6 +2016,7 @@ function ImportCandidateList({
                 nested
                 checked={selectedKeys.has(candidate.key)}
                 onCheckedChange={(checked) => setKeys([candidate.key], checked)}
+                showAntigravity={showAntigravity}
               />
             ))}
           </CollapsiblePanel>
@@ -2019,10 +2030,12 @@ function ImportRepositoryGroup({
   group,
   selectedKeys,
   onToggle,
+  showAntigravity,
 }: {
   readonly group: OnboardingProjectGroup<ImportCandidate>;
   readonly selectedKeys: ReadonlySet<string>;
   readonly onToggle: (keys: ReadonlyArray<string>, checked: boolean) => void;
+  readonly showAntigravity: boolean;
 }) {
   const keys = group.candidates.map((candidate) => candidate.key);
   const selectedCount = keys.filter((key) => selectedKeys.has(key)).length;
@@ -2036,6 +2049,7 @@ function ImportRepositoryGroup({
         path={only.path}
         checked={selectedKeys.has(only.key)}
         onCheckedChange={(checked) => onToggle([only.key], checked)}
+        showAntigravity={showAntigravity}
       />
     );
   }
@@ -2052,10 +2066,10 @@ function ImportRepositoryGroup({
           <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground transition-transform group-data-panel-open:rotate-90" />
           <span className="truncate text-sm font-medium">{group.label}</span>
           <ImportRowMeta
-            environmentId={group.candidates[0]!.environmentId}
             sources={[...new Set(group.candidates.flatMap((c) => c.sources))]}
             threadCount={group.threadCount}
             lastActiveAt={group.lastActiveAt}
+            showAntigravity={showAntigravity}
           />
         </CollapsibleTrigger>
       </div>
@@ -2068,6 +2082,7 @@ function ImportRepositoryGroup({
             nested
             checked={selectedKeys.has(candidate.key)}
             onCheckedChange={(checked) => onToggle([candidate.key], checked)}
+            showAntigravity={showAntigravity}
           />
         ))}
       </CollapsiblePanel>
@@ -2098,6 +2113,7 @@ function ImportCandidateRow({
   nested = false,
   checked,
   onCheckedChange,
+  showAntigravity,
 }: {
   readonly candidate: ImportCandidate;
   readonly label?: string;
@@ -2105,6 +2121,7 @@ function ImportCandidateRow({
   readonly nested?: boolean;
   readonly checked: boolean;
   readonly onCheckedChange: (checked: boolean) => void;
+  readonly showAntigravity: boolean;
 }) {
   return (
     <label
@@ -2128,10 +2145,10 @@ function ImportCandidateRow({
         ) : null}
       </SharedTooltipTrigger>
       <ImportRowMeta
-        environmentId={candidate.environmentId}
         sources={nested ? null : candidate.sources}
         threadCount={candidate.threadCount}
         lastActiveAt={candidate.lastActiveAt}
+        showAntigravity={showAntigravity}
       />
     </label>
   );
@@ -2159,23 +2176,22 @@ function useImportSourcesLabel(environmentId: EnvironmentId) {
 }
 
 function ImportRowMeta({
-  environmentId,
   sources,
   threadCount,
   lastActiveAt,
+  showAntigravity,
 }: {
-  readonly environmentId: EnvironmentId;
   readonly sources: ReadonlyArray<AgentSessionSource> | null;
   readonly threadCount: number;
   readonly lastActiveAt: string | null;
+  readonly showAntigravity: boolean;
 }) {
   const messages = useMessages();
-  const { sources: enabledSources } = useImportSourcesLabel(environmentId);
   const age = lastActiveAt === null ? "" : formatCompactRelativeTime(lastActiveAt, messages);
-  // The Antigravity column only takes width when Antigravity is turned on;
+  // The Antigravity column only takes width when Antigravity is in play;
   // the other source columns keep the width they always had.
   const columns = AgentSessionSource.literals.filter(
-    (source) => source !== "antigravity" || enabledSources.includes(source),
+    (source) => source !== "antigravity" || showAntigravity,
   );
   return (
     <span
