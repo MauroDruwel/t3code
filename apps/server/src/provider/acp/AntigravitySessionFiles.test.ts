@@ -208,6 +208,29 @@ it.layer(NodeServices.layer)("antigravitySessionBelongsToOtherWorkspace", (it) =
           cwd: worktree,
         }),
       ).toBe(true);
+
+      // Any UUID version gets the workspace check, matching the
+      // import/protocol id checks: a v7 conversation id recorded
+      // for another workspace is not silently treated as ours.
+      const version7Id = "047c62f6-607b-74db-bfbe-f83b67e9e8b1";
+      const version7 = yield* makeNativeSessionFixture({
+        sessionId: version7Id,
+        workspacePaths: [checkout],
+      });
+      expect(
+        yield* antigravitySessionBelongsToOtherWorkspace({
+          profileDirectory: version7.profileDirectory,
+          sessionId: version7Id,
+          cwd: worktree,
+        }),
+      ).toBe(true);
+      expect(
+        yield* antigravitySessionBelongsToOtherWorkspace({
+          profileDirectory: version7.profileDirectory,
+          sessionId: version7Id,
+          cwd: checkout,
+        }),
+      ).toBe(false);
     }),
   );
 });

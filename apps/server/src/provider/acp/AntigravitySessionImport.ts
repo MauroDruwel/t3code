@@ -124,48 +124,33 @@ const tagPlatformError =
       ),
     );
 
-// copyFile names the source path even when the destination is
-// unwritable, so prove each side first: open/read the source and
-// open/write the destination, tagged by the side that failed.
-const copyFileWithSide = Effect.fnUntraced(function* (from: string, to: string) {
+// Single-pass bounded streaming copy: reads tag source-side,
+// writes destination-side (ENOSPC/EDQUOT stops the candidate
+// loop), and at most maxBytes are staged; one extra byte is
+// read only to prove overflow, never written.
+const copyFileWithSide = Effect.fnUntraced(function* (from: string, to: string, maxBytes: number) {
   const fs = yield* FileSystem.FileSystem;
   yield* Effect.scoped(
     Effect.gen(function* () {
-      const source = yield* fs.open(from, { flag: "r" });
-      yield* source.readAlloc(1);
-    }),
-  ).pipe(tagPlatformError("source", from));
-  yield* Effect.scoped(
-    Effect.gen(function* () {
-      const destination = yield* fs.open(to, { flag: "w", mode: 0o600 });
-      yield* destination.writeAll(new Uint8Array(0));
-    }),
-  ).pipe(tagPlatformError("destination", to));
-  yield* fs.copyFile(from, to).pipe(
-    Effect.catchIf(PlatformError.isPlatformError, (cause) => {
-      // ENOSPC/EDQUOT name the source path but fail writing the
-      // destination: a full destination stops the candidate loop.
-      const code =
-        cause.reason._tag !== "BadArgument" &&
-        typeof cause.reason.cause === "object" &&
-        cause.reason.cause !== null &&
-        "code" in cause.reason.cause
-          ? cause.reason.cause.code
-          : undefined;
-      const sourceFailed =
-        code !== "ENOSPC" &&
-        code !== "EDQUOT" &&
-        cause.reason._tag !== "BadArgument" &&
-        cause.reason.pathOrDescriptor === from;
-      return Effect.fail(
-        importError(
-          "Could not copy the Antigravity session state",
-          sourceFailed ? from : to,
-          true,
-          cause,
-          sourceFailed ? "source" : "destination",
-        ),
-      );
+      const source = yield* fs.open(from, { flag: "r" }).pipe(tagPlatformError("source", from));
+      const destination = yield* fs
+        .open(to, { flag: "w", mode: 0o600 })
+        .pipe(tagPlatformError("destination", to));
+      let copied = 0;
+      while (copied <= maxBytes) {
+        const chunk = yield* source
+          .readAlloc(Math.min(1024 * 1024, maxBytes + 1 - copied))
+          .pipe(tagPlatformError("source", from));
+        if (Option.isNone(chunk) || chunk.value.byteLength === 0) break;
+        copied += chunk.value.byteLength;
+        if (copied > maxBytes) {
+          return yield* refuse(
+            "Antigravity session state exceeds the native copy size budget",
+            from,
+          );
+        }
+        yield* destination.writeAll(chunk.value).pipe(tagPlatformError("destination", to));
+      }
     }),
   );
 });
@@ -681,42 +666,46 @@ const backupConversationDatabase = Effect.fnUntraced(function* (input: {
 }) {
   yield* Effect.tryPromise({
     try: async () => {
-      // Opening the source is a source failure whatever its code: a
-      // CANTOPEN here is the source file, not the destination.
-      let sourceDatabase: NodeSqlite.DatabaseSync;
+      // Outer finally: a failure forcing the source read below must
+      // not leak the opened database handle.
+      let sourceDatabase: NodeSqlite.DatabaseSync | undefined;
       try {
-        sourceDatabase = new NodeSqlite.DatabaseSync(input.source, { readOnly: true });
-        sourceDatabase.exec("PRAGMA busy_timeout = 1000");
-        // Force the source read (WAL recovery included) inside this
-        // source-tagged try: a read-only WAL source fails here, not
-        // during backup where READONLY/CANTOPEN would name destination.
-        sourceDatabase.prepare("SELECT count(*) FROM sqlite_master").get();
-      } catch (cause) {
-        throw importError(
-          isDamagedDatabase(cause)
-            ? "Antigravity conversation database is corrupt or not a SQLite database"
-            : "Could not back up the Antigravity conversation database",
-          input.source,
-          !isDamagedDatabase(cause),
-          cause,
-          "source",
-        );
-      }
-      try {
-        await NodeSqlite.backup(sourceDatabase, input.destination);
-      } catch (cause) {
-        const destination = !isDamagedDatabase(cause) && isDestinationBackupError(cause);
-        throw importError(
-          isDamagedDatabase(cause)
-            ? "Antigravity conversation database is corrupt or not a SQLite database"
-            : "Could not back up the Antigravity conversation database",
-          destination ? input.destination : input.source,
-          !isDamagedDatabase(cause),
-          cause,
-          destination ? "destination" : "source",
-        );
+        // Opening the source is a source failure whatever its code: a
+        // CANTOPEN here is the source file, not the destination.
+        try {
+          sourceDatabase = new NodeSqlite.DatabaseSync(input.source, { readOnly: true });
+          sourceDatabase.exec("PRAGMA busy_timeout = 1000");
+          // Force the source read (WAL recovery included) inside this
+          // source-tagged try: a read-only WAL source fails here, not
+          // during backup where READONLY/CANTOPEN would name destination.
+          sourceDatabase.prepare("SELECT count(*) FROM sqlite_master").get();
+        } catch (cause) {
+          throw importError(
+            isDamagedDatabase(cause)
+              ? "Antigravity conversation database is corrupt or not a SQLite database"
+              : "Could not back up the Antigravity conversation database",
+            input.source,
+            !isDamagedDatabase(cause),
+            cause,
+            "source",
+          );
+        }
+        try {
+          await NodeSqlite.backup(sourceDatabase, input.destination);
+        } catch (cause) {
+          const destination = !isDamagedDatabase(cause) && isDestinationBackupError(cause);
+          throw importError(
+            isDamagedDatabase(cause)
+              ? "Antigravity conversation database is corrupt or not a SQLite database"
+              : "Could not back up the Antigravity conversation database",
+            destination ? input.destination : input.source,
+            !isDamagedDatabase(cause),
+            cause,
+            destination ? "destination" : "source",
+          );
+        }
       } finally {
-        sourceDatabase.close();
+        sourceDatabase?.close();
       }
     },
     catch: (cause) =>
@@ -728,144 +717,6 @@ const backupConversationDatabase = Effect.fnUntraced(function* (input: {
             true,
             cause,
           ),
-  });
-});
-
-const WAL_RECOVERY_PROBE_TABLE = "__t3_wal_recovery_probe";
-
-// SQLite deletes a WAL beside a 0-page database instead of reading
-// it, so never open that source: graft a WAL copy onto a fresh
-// staging database, install only if recovery is clean.
-const backupZeroByteWalDatabase = Effect.fnUntraced(function* (input: {
-  readonly sourceDatabase: string;
-  readonly sourceWal: string;
-  readonly sourceWalBytes: number;
-  readonly stagingDirectory: string;
-  readonly destination: string;
-}) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const refuseEmpty = refuse(
-    "Antigravity conversation database is empty",
-    input.sourceDatabase,
-    true,
-  );
-  const header = yield* Effect.scoped(
-    Effect.gen(function* () {
-      const file = yield* fs.open(input.sourceWal, { flag: "r" });
-      const bytes = yield* file.readAlloc(32);
-      return Option.isSome(bytes) ? bytes.value : new Uint8Array(0);
-    }),
-  ).pipe(tagPlatformError("source", input.sourceWal));
-  const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
-  const magic = header.byteLength >= 12 ? view.getUint32(0) : 0;
-  const pageSize = header.byteLength >= 12 ? view.getUint32(8) : 0;
-  if (
-    (magic !== 0x377f0682 && magic !== 0x377f0683) ||
-    pageSize < 512 ||
-    pageSize > 65_536 ||
-    (pageSize & (pageSize - 1)) !== 0
-  ) {
-    return yield* refuseEmpty;
-  }
-  const scratchDirectory = path.join(input.stagingDirectory, "wal-recovery");
-  yield* fs
-    .makeDirectory(scratchDirectory, { mode: 0o700 })
-    .pipe(tagPlatformError("destination", scratchDirectory));
-  yield* chmodPrivate(scratchDirectory, 0o700).pipe(
-    tagPlatformError("destination", scratchDirectory),
-  );
-  const recoveredDatabase = path.join(scratchDirectory, "recovered.db");
-  yield* Effect.try({
-    try: () => {
-      const database = new NodeSqlite.DatabaseSync(recoveredDatabase);
-      try {
-        database.exec(
-          `PRAGMA page_size = ${pageSize}; PRAGMA journal_mode = WAL; ` +
-            `CREATE TABLE ${WAL_RECOVERY_PROBE_TABLE} (value TEXT);`,
-        );
-      } finally {
-        database.close();
-      }
-    },
-    catch: (cause) =>
-      importError(
-        "Could not back up the Antigravity conversation database",
-        recoveredDatabase,
-        true,
-        cause,
-        "destination",
-      ),
-  });
-  // Bounded copy: the charged WAL size caps what staging accepts, so
-  // a source growing after its stat cannot fill the profile.
-  yield* Effect.scoped(
-    Effect.gen(function* () {
-      const source = yield* fs
-        .open(input.sourceWal, { flag: "r" })
-        .pipe(tagPlatformError("source", input.sourceWal));
-      const destination = yield* fs
-        .open(`${recoveredDatabase}-wal`, { flag: "w", mode: 0o600 })
-        .pipe(tagPlatformError("destination", `${recoveredDatabase}-wal`));
-      let copied = 0;
-      while (copied <= input.sourceWalBytes) {
-        const chunk = yield* source
-          .readAlloc(Math.min(1024 * 1024, input.sourceWalBytes + 1 - copied))
-          .pipe(tagPlatformError("source", input.sourceWal));
-        if (Option.isNone(chunk) || chunk.value.byteLength === 0) break;
-        copied += chunk.value.byteLength;
-        if (copied > input.sourceWalBytes) {
-          return yield* refuse(
-            "Antigravity session state exceeds the native copy size budget",
-            input.sourceDatabase,
-          );
-        }
-        yield* destination
-          .writeAll(chunk.value)
-          .pipe(tagPlatformError("destination", `${recoveredDatabase}-wal`));
-      }
-    }),
-  );
-  yield* fs
-    .remove(`${recoveredDatabase}-shm`, { force: true })
-    .pipe(tagPlatformError("destination", `${recoveredDatabase}-shm`));
-  const clean = yield* Effect.try({
-    try: () => {
-      const database = new NodeSqlite.DatabaseSync(recoveredDatabase, { readOnly: true });
-      try {
-        database.exec("PRAGMA busy_timeout = 1000");
-        const integrity = database.prepare("PRAGMA integrity_check").all() as Array<{
-          integrity_check?: unknown;
-        }>;
-        const probe = database
-          .prepare("SELECT count(*) AS count FROM sqlite_master WHERE name = ?")
-          .get(WAL_RECOVERY_PROBE_TABLE) as { count: number };
-        const tables = database.prepare("SELECT count(*) AS count FROM sqlite_master").get() as {
-          count: number;
-        };
-        return (
-          integrity.length === 1 &&
-          integrity[0]?.integrity_check === "ok" &&
-          probe.count === 0 &&
-          tables.count > 0
-        );
-      } finally {
-        database.close();
-      }
-    },
-    catch: (cause) =>
-      importError(
-        "Antigravity conversation database is empty",
-        input.sourceDatabase,
-        true,
-        cause,
-        "source",
-      ),
-  });
-  if (!clean) return yield* refuseEmpty;
-  yield* backupConversationDatabase({
-    source: recoveredDatabase,
-    destination: input.destination,
   });
 });
 
@@ -928,9 +779,15 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
           entries: 1,
           path: from,
         });
-        yield* copyFileWithSide(from, to);
-        // The source can grow while copying; charge the staged growth
-        // (and enforce the per-file cap on the staged size) so the
+        // Cap the stream at the per-file limit and at what the
+        // remaining budget can still cover beyond the charged size.
+        yield* copyFileWithSide(
+          from,
+          to,
+          Math.min(MAX_NATIVE_COPY_FILE_BYTES, chargedBytes + input.budget.bytesRemaining),
+        );
+        // Charge any staged growth the stream allowed (the recheck
+        // also guards a staged file changed after the copy) so the
         // installed snapshot stays within budget.
         const stagedBytes = Number(
           (yield* fs.stat(to).pipe(tagPlatformError("destination", to))).size,
@@ -1018,12 +875,19 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       }
       if (Option.isNone(database.success)) {
         if (index === 0) {
-          const transcriptStat = yield* fs.stat(sourceFilePath).pipe(Effect.option);
-          const transcriptMtimeMs = Option.flatMap(transcriptStat, (info) => info.mtime);
+          const transcriptStat = yield* fs.stat(sourceFilePath).pipe(Effect.result);
+          const transcriptMtimeMs =
+            transcriptStat._tag === "Success" ? transcriptStat.success.mtime : Option.none();
           const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
           if (
-            Option.isSome(transcriptMtimeMs) &&
-            nowMs - transcriptMtimeMs.value.getTime() > PREFERRED_MISSING_DATABASE_WAIT_MS
+            // A vanished preferred transcript will not gain a
+            // database either: waiting on it would stay pending
+            // forever and mask a deterministic fallback refusal.
+            // Other stat failures stay retryable pending.
+            (transcriptStat._tag === "Failure" &&
+              transcriptStat.failure.reason._tag === "NotFound") ||
+            (Option.isSome(transcriptMtimeMs) &&
+              nowMs - transcriptMtimeMs.value.getTime() > PREFERRED_MISSING_DATABASE_WAIT_MS)
           ) {
             preferredMissingDatabasePath = path.join(
               source.success.storeDirectory,
@@ -1178,23 +1042,17 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         (yield* fs.stat(databasePath).pipe(tagPlatformError("source", databasePath))).size,
       );
       let databaseBytes = databaseFileBytes;
-      let walBytes = 0;
-      let journalBytes = 0;
       for (const suffix of ["-wal", "-journal"] as const) {
         const sidecar = yield* statOptional(`${databasePath}${suffix}`).pipe(
           tagPlatformError("source", `${databasePath}${suffix}`),
         );
-        if (Option.isSome(sidecar)) {
-          databaseBytes += Number(sidecar.value.size);
-          if (suffix === "-wal") walBytes = Number(sidecar.value.size);
-          else journalBytes = Number(sidecar.value.size);
-        }
+        if (Option.isSome(sidecar)) databaseBytes += Number(sidecar.value.size);
       }
-      // A 0-byte database with a nonempty WAL recovers from the WAL
-      // in staging (below); without one it is still being created
-      // and retries like a missing database.
-      const recoverFromWal = databaseFileBytes === 0 && walBytes > 0 && journalBytes === 0;
-      if (databaseFileBytes === 0 && !recoverFromWal) {
+      // A 0-byte database is a retryable empty refusal, WAL beside
+      // it or not: never opened here (SQLite would delete that WAL
+      // unread) and never grafted/recovered in staging; a later
+      // import retries once the runtime checkpoints it.
+      if (databaseFileBytes === 0) {
         return yield* refuse(
           "Antigravity conversation database is empty",
           candidate.databasePath,
@@ -1265,20 +1123,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
             tagPlatformError("destination", stagedConversationsDirectory),
           );
           const stagedDatabase = path.join(stagedConversationsDirectory, `${destinationId}.db`);
-          if (recoverFromWal) {
-            yield* backupZeroByteWalDatabase({
-              sourceDatabase: candidate.databasePath,
-              sourceWal: `${databasePath}-wal`,
-              sourceWalBytes: walBytes,
-              stagingDirectory,
-              destination: stagedDatabase,
-            });
-          } else {
-            yield* backupConversationDatabase({
-              source: databasePath,
-              destination: stagedDatabase,
-            });
-          }
+          yield* backupConversationDatabase({
+            source: databasePath,
+            destination: stagedDatabase,
+          });
           for (const suffix of [".db-wal", ".db-shm", ".db-journal"] as const) {
             yield* fs
               .remove(`${stagedDatabase}${suffix}`, { force: true })

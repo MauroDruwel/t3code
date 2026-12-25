@@ -467,7 +467,7 @@ it.effect("a later store copy is tried when the first database cannot be copied"
   ),
 );
 
-it.effect("an empty database retries, a WAL-only database recovers, layout refuses", () =>
+it.effect("an empty database retries even with a WAL beside it, layout refuses", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -500,8 +500,10 @@ it.effect("an empty database retries, a WAL-only database recovers, layout refus
     expect(yield* fs.readFileString(`${fixture.sourceDatabase}-wal`)).toBe("not a wal");
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
 
-    // A clean WAL holding the whole conversation recovers in
-    // staging and installs, source files still untouched.
+    // Even a clean WAL holding the whole conversation is not
+    // grafted or recovered in staging: a 0-byte database is a
+    // retryable empty refusal until the runtime checkpoints the
+    // WAL into it, and the source files stay untouched.
     const walSource = path.join(fixture.root, "wal-source.db");
     let walDatabase: NodeSqlite.DatabaseSync | undefined;
     yield* Effect.sync(() => {
@@ -514,8 +516,10 @@ it.effect("an empty database retries, a WAL-only database recovers, layout refus
     });
     yield* fs.copyFile(`${walSource}-wal`, `${fixture.sourceDatabase}-wal`);
     yield* Effect.sync(() => walDatabase?.close());
-    expect(yield* fixture.importState(true)).toBe(true);
-    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("wal snapshot");
+    const walOnly = yield* failureOf(fixture.importState(true));
+    expect(walOnly?.retryable).toBe(true);
+    expect(walOnly?.detail).toContain("database is empty");
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
     expect(Number((yield* fs.stat(fixture.sourceDatabase)).size)).toBe(0);
     expect(Number((yield* fs.stat(`${fixture.sourceDatabase}-wal`)).size)).toBeGreaterThan(0);
   }).pipe(
@@ -720,6 +724,48 @@ it.effect("a missing fallback database does not mask a permanent refusal", () =>
   ),
 );
 
+it.effect("a vanished preferred transcript does not stay pending forever", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const fixture = yield* makeFixture();
+    yield* fs.remove(fixture.sourceDatabase, { force: true });
+    // The transcript exists when its store resolves, then vanishes
+    // before the missing-database wait checks it: that copy will
+    // not gain a database, so the refusal is deterministic instead
+    // of a pending retry that masks every later outcome.
+    let transcriptStats = 0;
+    const vanishingFs = {
+      ...fs,
+      stat: (target: string) => {
+        if (target === fixture.transcriptPath) {
+          transcriptStats += 1;
+          if (transcriptStats >= 2) {
+            return Effect.fail(
+              PlatformError.systemError({
+                _tag: "NotFound",
+                module: "FileSystem",
+                method: "stat",
+                pathOrDescriptor: target,
+              }),
+            );
+          }
+        }
+        return fs.stat(target);
+      },
+    };
+    const error = yield* failureOf(
+      fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, vanishingFs)),
+    );
+    expect(error?.retryable).toBe(false);
+    expect(error?.detail).toContain("database is missing");
+    expect(error?.path).toBe(fixture.sourceDatabase);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
 it.effect("a complete destination wins before corrupt, empty, or over-budget source refusals", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -883,14 +929,18 @@ it.effect("a destination symlink appearing during staging refuses the install", 
     let planted = false;
     const plantingFs = {
       ...fs,
-      copyFile: (from: string, to: string) => {
-        if (!planted && to.includes(`${path.sep}.import-${conversationId}-`)) {
+      open: (target: string, options?: Parameters<typeof fs.open>[1]) => {
+        if (
+          !planted &&
+          options?.flag === "w" &&
+          target.includes(`${path.sep}.import-${conversationId}-`)
+        ) {
           planted = true;
           return fs
             .symlink(path.join(fixture.root, "missing-wal-target"), staleWal)
-            .pipe(Effect.andThen(fs.copyFile(from, to)));
+            .pipe(Effect.andThen(fs.open(target, options)));
         }
-        return fs.copyFile(from, to);
+        return fs.open(target, options);
       },
     };
     const error = yield* failureOf(
@@ -1466,17 +1516,31 @@ it.effect("a partial sweep restore rolls back into staging and preserves it", ()
   ),
 );
 
-it.effect("a brain file that grows during copy is refused by the staged recheck", () =>
+it.effect("a brain file that grows during copy is refused by the bounded stream", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const fixture = yield* makeFixture();
+    // The source keeps yielding chunks past the copy cap (its stat
+    // charged only the small note): the streaming copy must refuse
+    // at the cap instead of staging the growth for a later recheck.
+    // Destination writes are discarded so the test stages no bytes.
     const growingFs = {
       ...fs,
-      copyFile: (from: string, to: string) =>
-        to.includes(`${path.sep}.import-${conversationId}-`) && to.endsWith("note.txt")
-          ? fs.copyFile(from, to).pipe(Effect.andThen(fs.truncate(to, 257 * 1024 * 1024)))
-          : fs.copyFile(from, to),
+      open: (target: string, options?: Parameters<typeof fs.open>[1]) =>
+        fs.open(target, options).pipe(
+          Effect.map((file) =>
+            target === fixture.sourceBrainNote
+              ? {
+                  ...file,
+                  readAlloc: () => Effect.succeedSome(new Uint8Array(1024 * 1024)),
+                }
+              : target.includes(`${path.sep}.import-${conversationId}-`) &&
+                  target.endsWith(path.join("notes", "note.txt"))
+                ? { ...file, writeAll: () => Effect.void }
+                : file,
+          ),
+        ),
     };
 
     const error = yield* failureOf(
@@ -1808,9 +1872,9 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getu
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const fixture = yield* makeFixture();
-      // copyFile names the source path on a destination EACCES, so the
-      // side must come from proving the destination writable, not from
-      // the copy error's path.
+      // The streaming copy opens the staged destination itself, so a
+      // destination EACCES is tagged by that open, not by a copy
+      // error naming the source path.
       const notesSuffix = path.join("brain", conversationId, "notes");
       const readonlyFs = {
         ...fs,
@@ -1849,25 +1913,35 @@ it.effect("a brain copy failing ENOSPC or EDQUOT is a destination failure", () =
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const fixture = yield* makeFixture();
-    // copyFile names the source path even when the destination
-    // filesystem is full or over quota, so the side must come from
-    // the error code, not the path it names.
+    // The streaming copy writes the destination itself, so a
+    // full destination (ENOSPC/EDQUOT on write) is destination-side
+    // and stops the candidate loop.
     for (const code of ["ENOSPC", "EDQUOT"] as const) {
       const fullFs = {
         ...fs,
-        copyFile: (from: string, to: string) =>
-          to.includes(`${path.sep}.import-${conversationId}-`) &&
-          to.endsWith(path.join("notes", "note.txt"))
-            ? Effect.fail(
-                PlatformError.systemError({
-                  _tag: "Unknown",
-                  module: "FileSystem",
-                  method: "copyFile",
-                  pathOrDescriptor: from,
-                  cause: Object.assign(new Error(`${code}: no space left on device`), { code }),
-                }),
-              )
-            : fs.copyFile(from, to),
+        open: (target: string, options?: Parameters<typeof fs.open>[1]) =>
+          fs.open(target, options).pipe(
+            Effect.map((file) =>
+              target.includes(`${path.sep}.import-${conversationId}-`) &&
+              target.endsWith(path.join("notes", "note.txt"))
+                ? {
+                    ...file,
+                    writeAll: () =>
+                      Effect.fail(
+                        PlatformError.systemError({
+                          _tag: "Unknown",
+                          module: "FileSystem",
+                          method: "writeAll",
+                          pathOrDescriptor: target,
+                          cause: Object.assign(new Error(`${code}: no space left on device`), {
+                            code,
+                          }),
+                        }),
+                      ),
+                  }
+                : file,
+            ),
+          ),
       };
       const error = yield* failureOf(
         fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, fullFs)),

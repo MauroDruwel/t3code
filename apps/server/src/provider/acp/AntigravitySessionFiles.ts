@@ -9,7 +9,9 @@ import * as Schema from "effect/Schema";
 import { protoFields } from "./AntigravityConfig.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
-const isNativeSessionId = Schema.is(Schema.String.check(Schema.isUUID(4)));
+// Any UUID version, matching the import/protocol id checks: a
+// non-v4 conversation id must still get its workspace check.
+const isNativeSessionId = Schema.is(Schema.String.check(Schema.isUUID()));
 const decodeSessionMetadata = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Struct({ cwd: Schema.String })),
 );
