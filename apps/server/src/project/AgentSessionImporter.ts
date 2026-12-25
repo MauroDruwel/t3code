@@ -418,15 +418,16 @@ const make = Effect.gen(function* () {
                 });
                 if (changed.length === 0 && stored.length === thread.messages.length) {
                   if (titleEvents.length > 0) yield* writeAllocated(titleEvents);
-                  // With runs, or a recorded transcript with unchanged
-                  // messages (title-only refresh/manual rename), never
-                  // recopy the snapshot. An unrecorded transcript still
-                  // refreshes so a retryable copy failure keeps retrying.
+                  // Exact transcript identity, not just the session:
+                  // a refreshed copy that failed retryably is
+                  // unrecorded and must retry; a title-only change
+                  // keeps the identity and never recopies.
                   const recorded = completedSources.some(
                     (completed) =>
                       completed.provider === thread.source &&
                       completed.providerInstanceId === source.providerInstanceId &&
-                      completed.providerSessionId === source.providerSessionId,
+                      completed.providerSessionId === source.providerSessionId &&
+                      AgentSessionScanner.sameTranscriptIdentity(completed, source),
                   );
                   return yield* runs.length > 0 || recorded ? finishExisting() : finishRefreshed();
                 }

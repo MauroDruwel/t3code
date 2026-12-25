@@ -883,10 +883,7 @@ it.effect("re-import brings back an import thread deleted with its previous proj
       deletedAt: null,
       messages: ["Fix it", "Fixed"],
     });
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("re-import leaves an import thread that has runs at its stored messages", () =>
@@ -1757,10 +1754,7 @@ it.effect("re-import with runs leaves the Antigravity snapshot untouched", () =>
 
     expect(yield* fixture.runImport()).toEqual({ importedCount: 0, skippedCount: 0 });
     expect(yield* fixture.readDestinationState).toBe("advanced in T3");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("a missing Antigravity database stays unrecorded until it appears", () =>
@@ -1784,10 +1778,7 @@ it.effect("a missing Antigravity database stays unrecorded until it appears", ()
       (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
         ?.importedTranscripts,
     ).toHaveLength(1);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("a title-only Antigravity re-import does not recopy the native snapshot", () =>
@@ -1840,10 +1831,7 @@ it.effect("a title-only Antigravity re-import does not recopy the native snapsho
       "Manual title",
     );
     expect(yield* fixture.readDestinationState).toBe("source snapshot");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("a deterministic Antigravity refusal records history and stops retrying", () =>
@@ -1866,10 +1854,7 @@ it.effect("a deterministic Antigravity refusal records history and stops retryin
     yield* fixture.writeSourceState("repaired snapshot");
     expect(yield* fixture.runImport()).toEqual({ importedCount: 0, skippedCount: 0 });
     expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("a retryable Antigravity copy failure stays unrecorded until it succeeds", () =>
@@ -1895,8 +1880,49 @@ it.effect("a retryable Antigravity copy failure stays unrecorded until it succee
       (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
         ?.importedTranscripts,
     ).toHaveLength(1);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("a refreshed transcript whose copy failed retryably retries the native copy", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const fixture = yield* makeAntigravityImportFixture({ withDatabase: true });
+    expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+    expect(yield* fixture.readDestinationState).toBe("source snapshot");
+
+    // The transcript continues (new identity, changed messages) but
+    // the native copy fails retryably: history refreshes, the new
+    // transcript stays unrecorded, the snapshot stays at v1.
+    const continued = {
+      ...fixture.antigravityCandidate,
+      source: { ...fixture.antigravityCandidate.source, size: 101, mtimeMs: 3 },
+      thread: {
+        ...fixture.antigravityCandidate.thread,
+        messages: [
+          { role: "user" as const, text: "Fix it", createdAt: timestamp },
+          { role: "assistant" as const, text: "Fixed, continued", createdAt: timestamp },
+        ],
+      },
+    };
+    yield* fs.truncate(fixture.sourceDatabase, 0);
+    expect(yield* fixture.runImport(continued)).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect(yield* fixture.readDestinationState).toBe("source snapshot");
+    const pending = yield* runtimeOf(fixture.threadId);
+    expect(
+      (pending?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(1);
+
+    // Messages now match the stored thread, so only the recorded
+    // check decides: v1 is recorded, v2 is not, and the copy must
+    // retry instead of recording v2 over the stale snapshot.
+    yield* fixture.writeSourceState("continued snapshot");
+    expect(yield* fixture.runImport(continued)).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect(yield* fixture.readDestinationState).toBe("continued snapshot");
+    const recorded = yield* runtimeOf(fixture.threadId);
+    expect(
+      (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toEqual([expect.objectContaining({ size: 101, mtimeMs: 3 })]);
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
