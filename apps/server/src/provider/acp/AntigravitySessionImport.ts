@@ -142,9 +142,8 @@ const copyFileWithSide = Effect.fnUntraced(function* (from: string, to: string) 
 });
 
 // Bounded .meta read: the stat that charged the sidecar can race a
-// growing source file, so read at most the cap plus one byte and drop
-// the sidecar instead of allocating an unbounded string. Undefined
-// means over the cap.
+// growing source, so read at most cap+1 bytes (undefined = over) and
+// drop it instead of staging an unbounded copy. Bytes stay exact.
 const readMetadataBounded = Effect.fnUntraced(function* (source: string) {
   const fs = yield* FileSystem.FileSystem;
   return yield* Effect.scoped(
@@ -165,7 +164,7 @@ const readMetadataBounded = Effect.fnUntraced(function* (source: string) {
         bytes.set(chunk, offset);
         offset += chunk.byteLength;
       }
-      return new TextDecoder().decode(bytes);
+      return bytes;
     }),
   ).pipe(tagPlatformError("source", source));
 });
@@ -616,11 +615,26 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
 // primary code) fail the same way on every retry, so a corrupt or
 // non-SQLite source database refuses deterministically and history
 // imports without native state. Busy/locked/I/O stay retryable.
-const isDamagedDatabase = (cause: unknown): boolean =>
-  cause instanceof Error &&
-  "errcode" in cause &&
-  typeof cause.errcode === "number" &&
-  [11, 26].includes(cause.errcode & 0xff);
+const sqliteErrcode = (cause: unknown): number | undefined =>
+  cause instanceof Error && "errcode" in cause && typeof cause.errcode === "number"
+    ? cause.errcode
+    : undefined;
+
+const isDamagedDatabase = (cause: unknown): boolean => {
+  const errcode = sqliteErrcode(cause);
+  return errcode !== undefined && [11, 26].includes(errcode & 0xff);
+};
+
+// During backup the source is open read-only, so FULL, READONLY, and
+// CANTOPEN name the destination. IOERR is ambiguous, so only its
+// write-side extended codes count as destination; the rest is source.
+const isDestinationBackupError = (cause: unknown): boolean => {
+  const errcode = sqliteErrcode(cause);
+  if (errcode === undefined) return false;
+  const primary = errcode & 0xff;
+  if (primary === 8 || primary === 13 || primary === 14) return true;
+  return primary === 10 && [778, 1034, 1290, 1546, 2570].includes(errcode);
+};
 
 const backupConversationDatabase = Effect.fnUntraced(function* (input: {
   readonly source: string;
@@ -628,23 +642,49 @@ const backupConversationDatabase = Effect.fnUntraced(function* (input: {
 }) {
   yield* Effect.tryPromise({
     try: async () => {
-      const sourceDatabase = new NodeSqlite.DatabaseSync(input.source, { readOnly: true });
+      // Opening the source is a source failure whatever its code: a
+      // CANTOPEN here is the source file, not the destination.
+      let sourceDatabase: NodeSqlite.DatabaseSync;
       try {
+        sourceDatabase = new NodeSqlite.DatabaseSync(input.source, { readOnly: true });
         sourceDatabase.exec("PRAGMA busy_timeout = 1000");
+      } catch (cause) {
+        throw importError(
+          isDamagedDatabase(cause)
+            ? "Antigravity conversation database is corrupt or not a SQLite database"
+            : "Could not back up the Antigravity conversation database",
+          input.source,
+          !isDamagedDatabase(cause),
+          cause,
+          "source",
+        );
+      }
+      try {
         await NodeSqlite.backup(sourceDatabase, input.destination);
+      } catch (cause) {
+        const destination = !isDamagedDatabase(cause) && isDestinationBackupError(cause);
+        throw importError(
+          isDamagedDatabase(cause)
+            ? "Antigravity conversation database is corrupt or not a SQLite database"
+            : "Could not back up the Antigravity conversation database",
+          destination ? input.destination : input.source,
+          !isDamagedDatabase(cause),
+          cause,
+          destination ? "destination" : "source",
+        );
       } finally {
         sourceDatabase.close();
       }
     },
     catch: (cause) =>
-      importError(
-        isDamagedDatabase(cause)
-          ? "Antigravity conversation database is corrupt or not a SQLite database"
-          : "Could not back up the Antigravity conversation database",
-        input.source,
-        !isDamagedDatabase(cause),
-        cause,
-      ),
+      isImportError(cause)
+        ? cause
+        : importError(
+            "Could not back up the Antigravity conversation database",
+            input.source,
+            true,
+            cause,
+          ),
   });
 });
 
@@ -1060,24 +1100,30 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
               // Too large to stage or read for a cwd rewrite; drop it
               // like an unparsable sidecar and let the database URIs
               // decide.
-            } else if (input.destinationCwd === undefined) {
-              yield* copyFileWithSide(sourceMetadata.value, target);
-              stagedMetadata = target;
             } else {
-              // Rewrite the recorded cwd, keeping other fields. A
-              // sidecar that is not a JSON object, or grew past the cap
-              // after its stat, is dropped; database URIs decide instead.
+              // Bounded read in both branches: the source can grow
+              // after its stat, and an unbounded copy would stage it
+              // all before the size recheck below could drop it.
               const contents = yield* readMetadataBounded(sourceMetadata.value);
-              const parsed =
-                contents === undefined ? Option.none() : decodeSessionMetadata(contents);
-              if (Option.isSome(parsed)) {
-                yield* fs
-                  .writeFileString(
-                    target,
-                    encodeSessionMetadata({ ...parsed.value, cwd: input.destinationCwd }),
-                  )
-                  .pipe(tagPlatformError("destination", target));
+              if (contents !== undefined && input.destinationCwd === undefined) {
+                yield* fs.writeFile(target, contents).pipe(tagPlatformError("destination", target));
                 stagedMetadata = target;
+              } else if (contents !== undefined) {
+                // Rewrite the recorded cwd, keeping other fields. A
+                // sidecar that is not a JSON object is dropped;
+                // database URIs decide instead.
+                const parsed = decodeSessionMetadata(new TextDecoder().decode(contents));
+                if (Option.isSome(parsed)) {
+                  yield* fs
+                    .writeFile(
+                      target,
+                      new TextEncoder().encode(
+                        encodeSessionMetadata({ ...parsed.value, cwd: input.destinationCwd }),
+                      ),
+                    )
+                    .pipe(tagPlatformError("destination", target));
+                  stagedMetadata = target;
+                }
               }
             }
             if (stagedMetadata !== undefined) {
@@ -1194,14 +1240,12 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
           yield* install.pipe(
             Effect.onError(() =>
               Effect.gen(function* () {
+                let removeFailed = false;
                 for (const createdPath of createdPaths.toReversed()) {
                   yield* fs.remove(createdPath, { recursive: true, force: true }).pipe(
                     Effect.catch((cause) =>
                       Effect.sync(() => {
-                        // A partial install that cannot be removed
-                        // while the previous snapshot is still aside
-                        // must not lose that snapshot to cleanup.
-                        if (movedAside.length > 0) preserveStaging = true;
+                        removeFailed = true;
                       }).pipe(
                         Effect.andThen(
                           Effect.logWarning(
@@ -1212,6 +1256,14 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
                       ),
                     ),
                   );
+                }
+                if (removeFailed) {
+                  // A partial install is still live, so restoring the
+                  // previous snapshot beside it would mix snapshots.
+                  // Keep the previous copy in preserved staging for
+                  // the next sweep instead.
+                  preserveStaging = true;
+                  return;
                 }
                 const restored: Array<{ readonly from: string; readonly to: string }> = [];
                 let restoreFailed = false;
@@ -1302,6 +1354,9 @@ export const importAntigravitySessionState = (input: AntigravitySessionImportInp
     `${input.stateDir}\0${input.providerInstanceId}\0${input.conversationId.toLowerCase()}`,
     importAntigravitySessionStateUnlocked(input).pipe(
       // Filesystem failures are transient or fixable: typed, retryable.
+      // Anything untagged reaching here is outside the candidate loop
+      // (profile resolution and setup), so destination is the safer
+      // tag: it stops instead of staging every copy into it.
       Effect.catchIf(PlatformError.isPlatformError, (cause) =>
         Effect.fail(
           importError(
@@ -1311,6 +1366,7 @@ export const importAntigravitySessionState = (input: AntigravitySessionImportInp
               : input.sourceFilePath,
             true,
             cause,
+            "destination",
           ),
         ),
       ),

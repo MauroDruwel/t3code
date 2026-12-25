@@ -272,6 +272,10 @@ const make = Effect.gen(function* () {
           return;
         }
 
+        // Only a settled native copy lets a later Duplicate outcome
+        // record its copy too; a retryable copy failure must stay
+        // unrecorded on every copy so the retry still happens.
+        let copied = false;
         const imported: ImportOutcome = yield* Effect.gen(function* () {
           const thread = outcome.thread;
           if (
@@ -285,10 +289,15 @@ const make = Effect.gen(function* () {
           }
           const driver = ProviderDriverKind.make(thread.source);
           // Pi resumes by session file path; its session UUID only names the thread.
+          // Antigravity installs native state under the lowercased
+          // conversation id, so resume must name that id, not the
+          // source store's casing. Other providers' ids are exact.
           const nativeThreadId =
             thread.source === "pi"
               ? source.filePath
-              : (thread.nativeSessionId ?? thread.providerSessionId);
+              : thread.source === "antigravity"
+                ? (thread.nativeSessionId ?? thread.providerSessionId).toLowerCase()
+                : (thread.nativeSessionId ?? thread.providerSessionId);
           const persistRuntime = runtimes.upsert({
             threadId,
             providerName: driver,
@@ -353,6 +362,9 @@ const make = Effect.gen(function* () {
               threadId,
               Effect.gen(function* () {
                 const finishExisting = Effect.fn("finishExisting")(function* () {
+                  // Already recorded, or runs advanced the native state:
+                  // no copy is pending, so duplicates may record too.
+                  copied = true;
                   yield* persistRuntime;
                   yield* runtimes.recordImportedTranscript({ threadId, source });
                   return "existing" as const;
@@ -360,7 +372,7 @@ const make = Effect.gen(function* () {
                 const finishRefreshed = Effect.fn("finishRefreshed")(function* () {
                   // No runs: refresh the snapshot with the history, and
                   // record only once the snapshot matches it.
-                  const copied = yield* copyAntigravityState(true);
+                  copied = yield* copyAntigravityState(true);
                   yield* persistRuntime;
                   if (copied) {
                     yield* runtimes.recordImportedTranscript({ threadId, source });
@@ -466,7 +478,7 @@ const make = Effect.gen(function* () {
                 return yield* finishRefreshed();
               }),
             );
-            if (current === "existing") {
+            if (current === "existing" && copied) {
               importedThreadIds.add(threadId);
             }
             return current;
@@ -613,7 +625,7 @@ const make = Effect.gen(function* () {
               }
               if (committed === null) return "thread-deleting" as const;
               if (committed.length === 0) return "existing" as const;
-              const copied = yield* copyAntigravityState(false);
+              copied = yield* copyAntigravityState(false);
               yield* persistRuntime;
               if (copied) {
                 yield* runtimes.recordImportedTranscript({ threadId, source });
@@ -632,7 +644,7 @@ const make = Effect.gen(function* () {
           ),
         );
         if (imported === "imported") {
-          importedThreadIds.add(threadId);
+          if (copied) importedThreadIds.add(threadId);
           importedCount += 1;
         } else if (imported !== "existing") {
           skip(imported);

@@ -1618,6 +1618,7 @@ const ANTIGRAVITY_MODEL_SELECTION = {
 // emit for it, importing into a fresh server base directory.
 const makeAntigravityImportFixture = Effect.fn(function* (input: {
   readonly withDatabase: boolean;
+  readonly nativeSessionId?: string;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1681,15 +1682,26 @@ const makeAntigravityImportFixture = Effect.fn(function* (input: {
     source: { ...base.source, filePath: transcriptPath },
     thread: {
       ...base.thread,
-      nativeSessionId: conversationId,
+      nativeSessionId: input.nativeSessionId ?? conversationId,
       nativeStateSourceFilePaths: [transcriptPath],
     },
   } satisfies AgentSessionScanner.AgentSessionRecentThread;
-  const runImport = (candidateOverride = antigravityCandidate) =>
-    makeImporter([candidateOverride], Effect.void, undefined, undefined, undefined, {
-      workspaceRoot: workspace,
-      baseDir,
-    }).pipe(Effect.flatMap((importer) => importer.run));
+  const runImport = (
+    candidateOverride:
+      | typeof antigravityCandidate
+      | ReadonlyArray<AgentSessionScanner.AgentSessionRecentThread> = antigravityCandidate,
+  ) =>
+    makeImporter(
+      Array.isArray(candidateOverride) ? candidateOverride : [candidateOverride],
+      Effect.void,
+      undefined,
+      undefined,
+      undefined,
+      {
+        workspaceRoot: workspace,
+        baseDir,
+      },
+    ).pipe(Effect.flatMap((importer) => importer.run));
   return {
     root,
     sourceDatabase,
@@ -1924,5 +1936,71 @@ it.effect("a refreshed transcript whose copy failed retryably retries the native
       (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
         ?.importedTranscripts,
     ).toEqual([expect.objectContaining({ size: 101, mtimeMs: 3 })]);
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("Antigravity resume ids use the lowercased installed conversation id", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const fixture = yield* makeAntigravityImportFixture({
+      withDatabase: true,
+      nativeSessionId: "047C62F6-607B-44DB-BFBE-F83B67E9E8B1",
+    });
+    // The source store names the conversation in upper case, but the
+    // native state installs under the lowercased id, so every resume
+    // reference must name the lowercased id too.
+    expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+    expect(yield* fixture.readDestinationState).toBe("source snapshot");
+    const records = yield* projections.getThreadRecords(fixture.threadId, ["providerThreads"]);
+    expect(records.providerThreads[0]?.nativeThreadRef?.nativeId).toBe(fixture.conversationId);
+    expect(yield* runtimeOf(fixture.threadId)).toMatchObject({
+      resumeCursor: { threadId: fixture.conversationId },
+    });
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("a duplicate copy is not recorded while the native copy is still pending", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeAntigravityImportFixture({ withDatabase: false });
+    const duplicate = {
+      _tag: "Duplicate" as const,
+      source: { ...fixture.antigravityCandidate.source, filePath: "/tmp/duplicate.jsonl" },
+    };
+    // The database is missing, so the copy is pending and the primary
+    // transcript stays unrecorded. Recording the duplicate copy now
+    // would let a later scan treat the session as settled and skip
+    // the copy retry.
+    expect(yield* fixture.runImport([fixture.antigravityCandidate, duplicate])).toEqual({
+      importedCount: 1,
+      skippedCount: 0,
+    });
+    const pending = yield* runtimeOf(fixture.threadId);
+    expect(
+      (pending?.runtimePayload as { importedTranscripts?: unknown } | undefined)
+        ?.importedTranscripts,
+    ).toBeUndefined();
+    // Same on the refresh path while the copy still cannot happen.
+    expect(yield* fixture.runImport([fixture.antigravityCandidate, duplicate])).toEqual({
+      importedCount: 0,
+      skippedCount: 0,
+    });
+    const stillPending = yield* runtimeOf(fixture.threadId);
+    expect(
+      (stillPending?.runtimePayload as { importedTranscripts?: unknown } | undefined)
+        ?.importedTranscripts,
+    ).toBeUndefined();
+    // Once the database appears and the copy lands, the duplicate
+    // copy records alongside the primary.
+    yield* fixture.writeSourceState("late snapshot");
+    expect(yield* fixture.runImport([fixture.antigravityCandidate, duplicate])).toEqual({
+      importedCount: 0,
+      skippedCount: 0,
+    });
+    expect(yield* fixture.readDestinationState).toBe("late snapshot");
+    const recorded = yield* runtimeOf(fixture.threadId);
+    expect(
+      (recorded?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(2);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
