@@ -263,7 +263,11 @@ const make = Effect.gen(function* () {
         }
         const source = outcome.source;
         const threadId = ThreadId.make(
-          `import:${source.providerInstanceId}:${source.providerSessionId}`,
+          `import:${source.providerInstanceId}:${
+            source.provider === "antigravity"
+              ? source.providerSessionId.toLowerCase()
+              : source.providerSessionId
+          }`,
         );
         if (outcome._tag === "AlreadyImported") {
           importedThreadIds.add(threadId);

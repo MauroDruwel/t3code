@@ -2474,6 +2474,7 @@ export const make = Effect.gen(function* () {
       Array<{
         readonly title: string;
         readonly storeDir: string;
+        readonly databaseMtimeMs: number;
       }>
     >();
     const transcripts: Array<TranscriptCandidate> = [];
@@ -2574,7 +2575,11 @@ export const make = Effect.gen(function* () {
     // this scan never saw.
     const queueIsSummary: Array<boolean> = [];
     const SUMMARY_BYTES_BUDGET = 8 * 1024 * 1024;
-    const summaryStores: Array<{ readonly storeDir: string; readonly dbPath: string }> = [];
+    const summaryStores: Array<{
+      readonly storeDir: string;
+      readonly dbPath: string;
+      readonly dbMtimeMs: number;
+    }> = [];
 
     // Every store is checked for conversation_summaries.db: its title
     // reflects /rename, while the CLI history.jsonl below only knows the
@@ -2595,12 +2600,16 @@ export const make = Effect.gen(function* () {
         continue;
       }
       if (Option.isNone(dbStat.info) || dbStat.info.value.type !== "File") continue;
-      summaryStores.push({ storeDir, dbPath });
+      const dbMtimeMs = Option.match(dbStat.info.value.mtime, {
+        onNone: () => 0,
+        onSome: (mtime) => mtime.getTime(),
+      });
+      summaryStores.push({ storeDir, dbPath, dbMtimeMs });
     }
     // Partition the summary byte budget per present store so one oversized
     // database cannot starve later stores' summaries or /rename titles.
     const summaryShares = splitOperationBudget(SUMMARY_BYTES_BUDGET, summaryStores.length);
-    for (const [storeIndex, { storeDir, dbPath }] of summaryStores.entries()) {
+    for (const [storeIndex, { storeDir, dbPath, dbMtimeMs }] of summaryStores.entries()) {
       const storeByteBudget = summaryShares[storeIndex] ?? 0;
       // Cap every column in SQL and iterate under a byte budget: the
       // summary database is another program's file, and one row must not
@@ -2666,6 +2675,20 @@ export const make = Effect.gen(function* () {
         truncated = true;
         summaryScanIncomplete = true;
       }
+      // A /rename in WAL mode lands in -wal until checkpointed.
+      const walStat = yield* statChecked(`${dbPath}-wal`);
+      if (walStat.failed) {
+        truncated = true;
+        summaryScanIncomplete = true;
+      }
+      const walMtimeMs =
+        !walStat.failed && Option.isSome(walStat.info) && walStat.info.value.type === "File"
+          ? Option.match(walStat.info.value.mtime, {
+              onNone: () => 0,
+              onSome: (mtime) => mtime.getTime(),
+            })
+          : 0;
+      const databaseMtimeMs = Math.max(dbMtimeMs, walMtimeMs);
       const queue: Array<AntigravityEntry> = [];
       for (const rawRow of summaryRead.rows) {
         const decodedRow = decodeAntigravitySummaryRow(rawRow);
@@ -2719,7 +2742,7 @@ export const make = Effect.gen(function* () {
           // Rows arrive newest-first within one database, so its first
           // title for a conversation is that store's only candidate.
           if (!candidates.some((candidate) => candidate.storeDir === storeDir)) {
-            candidates.push({ title, storeDir });
+            candidates.push({ title, storeDir, databaseMtimeMs });
             summaryTitlesByConversationId.set(key, candidates);
           }
         }
@@ -2885,18 +2908,20 @@ export const make = Effect.gen(function* () {
         winner.sessionId === undefined
           ? []
           : (summaryTitlesByConversationId.get(winner.sessionId.toLowerCase()) ?? []);
-      // Deterministic: the summary title from the store holding the
-      // newest transcript copy wins. Store-wide database mtimes do not
-      // establish per-row rename order, so they are not scored.
+      // Between stores the newest wins, scored by max(transcript, summary
+      // database) mtime: a /rename touches only the database.
+      // Tradeoff: database mtime is store-wide, not per-row.
       const summaryTitle = summaryTitleCandidates
         .map((candidate) => ({
           candidate,
-          storeCopyMtimeMs: ordered
-            .filter((copy) => copy.filePath.startsWith(candidate.storeDir + path.sep))
-            .reduce((newest, copy) => Math.max(newest, copy.mtimeMs), Number.NEGATIVE_INFINITY),
+          scoreMs: Math.max(
+            ordered
+              .filter((copy) => copy.filePath.startsWith(candidate.storeDir + path.sep))
+              .reduce((newest, copy) => Math.max(newest, copy.mtimeMs), Number.NEGATIVE_INFINITY),
+            candidate.databaseMtimeMs,
+          ),
         }))
-        .toSorted((left, right) => right.storeCopyMtimeMs - left.storeCopyMtimeMs)[0]
-        ?.candidate.title;
+        .toSorted((left, right) => right.scoreMs - left.scoreMs)[0]?.candidate.title;
       const title =
         summaryTitle ?? winner.title ?? ordered.find((copy) => copy.title !== undefined)?.title;
       // An incomplete summary scan may hide a /rename in any store, so
