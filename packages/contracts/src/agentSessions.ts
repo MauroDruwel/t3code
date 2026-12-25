@@ -17,10 +17,10 @@ export const AgentSessionImportSource = Schema.Struct({
   // records stored a number.
   inode: Schema.NullOr(Schema.Union([Schema.String, Schema.Number])),
   birthtimeMs: Schema.NullOr(Schema.Number),
-  // Title the thread was imported with. A later source title that differs
-  // re-imports so a rename refreshes, but only while the thread still
-  // carries this title: a manual rename in T3 must survive. Older records
-  // may not carry one; those never refresh the title.
+  // Antigravity only: title the thread was imported with. A later source
+  // title that differs re-imports so a rename refreshes, but only while
+  // the thread still carries this title: a manual rename in T3 must
+  // survive. Older records may not carry one; those never refresh.
   title: Schema.optional(Schema.String),
 });
 export type AgentSessionImportSource = typeof AgentSessionImportSource.Type;

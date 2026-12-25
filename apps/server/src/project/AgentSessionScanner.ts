@@ -104,11 +104,16 @@ const MAX_IMPORT_BYTES = 4 * 1024 * 1024 * 1024;
 const MAX_IMPORT_TRANSCRIPTS = 100;
 const MAX_IMPORT_RECORDS = 100_000;
 
-/** open() under macOS privacy protection or on a FIFO blocks a libuv thread interruption cannot
- * free; git files of arbitrary cwds are read by a killable `cat` child. */
+/**
+ * open() of a file under macOS privacy protection waits on a consent prompt
+ * that a headless server never gets, and a FIFO waits for a writer. Either
+ * pins a libuv pool thread that interruption cannot free, so git files of
+ * arbitrary transcript cwds are read by a `cat` child we can kill instead.
+ */
 const GIT_FILE_READ_DEADLINE = "2 seconds";
 const MAX_GIT_FILE_BYTES = 1024 * 1024;
-// Concurrent reads: each phase waits one deadline per batch, not per blocked file.
+// Reads run concurrently, so each phase waits one deadline per batch of this
+// many blocked files rather than one per blocked file.
 const GIT_FILE_READ_CONCURRENCY = 16;
 // A blocked path is skipped for a while, then read again in case it was fixed.
 const BLOCKED_GIT_FILE_RETRY_MS = 5 * 60 * 1000;
@@ -220,7 +225,7 @@ const decodePiEntryLinks = Schema.decodeUnknownOption(
   }),
 );
 const selectTranscriptPath = createTranscriptJsonSelector(TranscriptRecord);
-// Only fields extractCwd reads, so cwd records with large images stay small.
+// Only the fields extractCwd reads, so a cwd record carrying a large image stays small in memory.
 const selectCwdPath = createTranscriptJsonSelector(
   Schema.Struct({
     cwd: Schema.String,
@@ -245,22 +250,22 @@ const decodeCodexHistoryBase = Schema.decodeUnknownOption(
 const CODEX_ROLLOUT_ID_PATTERN =
   /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))?\.jsonl(?:\.zst)?$/i;
 const codexThreadId = (filePath: string) => CODEX_ROLLOUT_ID_PATTERN.exec(filePath)?.[1];
-// Newest first; mtime tie goes to later path (rollout paths sort by start; rewound `_<id>` sorts
-// after original).
+// Newest first. On an mtime tie the later path wins: Codex rollout paths sort by their
+// start time, and a rewound rollout's `_<rollout ID>` sorts after its original's `.jsonl`.
 const compareTranscriptsNewestFirst = (
   left: { readonly mtimeMs: number; readonly filePath: string },
   right: { readonly mtimeMs: number; readonly filePath: string },
 ) =>
   right.mtimeMs - left.mtimeMs ||
   (left.filePath < right.filePath ? 1 : left.filePath > right.filePath ? -1 : 0);
-// Codex zstd-compresses older rollouts; limits/offsets count decompressed bytes.
+// Codex zstd-compresses older rollouts; their byte limits and offsets count decompressed bytes.
 const COMPRESSED_TRANSCRIPT_SUFFIX = ".jsonl.zst";
 const isCompressedTranscript = (filePath: string) =>
   filePath.endsWith(COMPRESSED_TRANSCRIPT_SUFFIX);
 // Codex records a chat's project here, not in the rollout; moving a chat leaves its cwd unchanged.
 const CODEX_STATE_DATABASE = "state_5.sqlite";
-// Codex Desktop move-to-project lives only in global state: newer SQLite, older JSON (stale once
-// SQLite exists).
+// Codex Desktop records a move into a local project only in its own global state. Older versions
+// used the JSON file; newer ones use SQLite and leave a stale JSON file behind.
 const CODEX_GLOBAL_STATE_DATABASE = ".codex-global-state.sqlite";
 const CODEX_GLOBAL_STATE_JSON = ".codex-global-state.json";
 const CodexGlobalStateEntries = Schema.Record(Schema.String, Schema.Unknown);
@@ -390,11 +395,12 @@ interface TranscriptCandidate {
   readonly nativeSessionId?: string | undefined;
   readonly nativeStateSourceFilePaths?: ReadonlyArray<string> | undefined;
   readonly title?: string | undefined;
-  // CLI fallback title from a failed/overflowed summary scan; a /rename may exist unseen, so never
-  // overwrite a previous title.
+  // The title is a CLI first-prompt fallback read while a summary database
+  // scan failed or overflowed, so a /rename title may exist that this scan
+  // could not see. It must not overwrite a previously imported title.
   readonly titleMayBeStale?: boolean | undefined;
-  // Other copies in preference order; import falls back when preferred is unreadable or has no user
-  // message.
+  // Other copies of the same conversation, in preference order. Import tries
+  // them when the preferred copy is unreadable or holds no user message.
   readonly fallbackTranscripts?: ReadonlyArray<TranscriptFallback> | undefined;
 }
 
@@ -517,8 +523,9 @@ function foldClaudeFields(fields: ClaudeFields, record: DecodedTranscriptRecord)
   };
 }
 
-// Codex setup/image/review text precedes the real request: skip for titles, keep in imported
-// messages.
+// Codex records setup context, attached image tags (or the error for an image it
+// could not read) and the outcome of `/review` as user text ahead of the real
+// request. Skip these leading blocks when deriving a title; imported messages keep them.
 const CODEX_TITLE_PREAMBLE =
   /^(?:\s*(?:<(recommended_plugins|environment_context|user_instructions|INSTRUCTIONS|in-app-browser-context|external_codex_apps_open_page|image|user_action)(?:\s[^>]*)?>[\s\S]*?<\/\1>|# AGENTS\.md instructions\b[^\n]*|## My request for Codex:|Codex could not read the local image at `[^`\n]*`:[^\n]*))+/;
 
@@ -533,7 +540,8 @@ function parseCodexThreadNames(contents: string): ReadonlyMap<string, string> {
   return names;
 }
 
-// Rewound paginated thread continues in a new rollout inheriting a byte prefix of the old.
+// A rewound paginated Codex thread continues in a new rollout that inherits a
+// byte prefix of the rollout it replaced.
 function codexHistoryBase(records: ReadonlyArray<DecodedTranscriptRecord>) {
   const base = Option.getOrUndefined(
     decodeCodexHistoryBase(
@@ -547,6 +555,7 @@ function codexHistoryBase(records: ReadonlyArray<DecodedTranscriptRecord>) {
     : undefined;
 }
 
+// Where the run of sticky `block` matches at the start of `text` ends.
 function leadingBlocksEnd(text: string, block: RegExp): number {
   let end = 0;
   while (block.test(text)) {
@@ -555,8 +564,8 @@ function leadingBlocksEnd(text: string, block: RegExp): number {
   return end;
 }
 
-// Claude records its UI as user turns (commands, `!` runs, notifications); keep what the user
-// typed.
+// Claude Code records its own UI as user turns: slash commands, `!` shell runs and
+// their output, task notifications. Keep what the user typed, as they typed it.
 function claudeUiOutputEnd(text: string): number {
   return leadingBlocksEnd(
     text,
@@ -564,7 +573,8 @@ function claudeUiOutputEnd(text: string): number {
   );
 }
 
-// Shell output can print closing tags: judge envelopes by outer tags; quoted prose stays visible.
+// Shell payloads can print closing tags verbatim, so a complete envelope is
+// judged by its outer tags; prose after a quoted block stays visible.
 function isClaudeShellOutput(text: string): boolean {
   if (text.startsWith("<bash-stderr>")) return text.endsWith("</bash-stderr>");
   if (!text.startsWith("<bash-stdout>")) return false;
@@ -576,8 +586,10 @@ function isClaudeShellOutput(text: string): boolean {
 
 const CLAUDE_COMMAND_BLOCK = /<command-(name|message|args)>[\s\S]*?<\/command-\1>\s*/y;
 
-/** Slash command as typed; arguments may name the thread, bare command defers to a later prompt.
- * Else null. */
+/**
+ * A slash command as typed. Its arguments may name the thread; a bare command
+ * leaves that to a later prompt. Null for any other text.
+ */
 function claudeCommand(text: string): { readonly text: string; readonly titleText: string } | null {
   if (!/^<command-(?:name|message)>/.test(text)) return null;
   if (leadingBlocksEnd(text, CLAUDE_COMMAND_BLOCK) !== text.length) return null;
@@ -643,20 +655,25 @@ function claudeTitle(title: string | undefined): string | undefined {
   return claudeUserText(trimmed).text === trimmed ? trimmed : undefined;
 }
 
-// Agent-started prompt sits in a `<wake>` envelope; title from inside it.
+// Agent-started sessions wrap the prompt in a `<wake reason=… current-time=…>`
+// envelope; title them after the prompt inside it.
 const WAKE_ENVELOPE = /^\s*<wake(?:\s[^>]*)?>([\s\S]*?)(?:<\/wake>|$)/;
 
-// Claude injects reminders/IDE/project context ahead of the request: skip for titles, keep in
-// messages (users can quote them).
+// Claude records injected reminders, IDE context (the open file or selection)
+// and Claude Desktop project context as user text ahead of the real request.
+// Skip these leading blocks when deriving a title; imported messages keep them,
+// since a user can quote a reminder too.
 const CLAUDE_TITLE_PREAMBLE =
   /^(?:\s*(?:<(system-reminder|ide_opened_file|ide_selection)>[\s\S]*?<\/\1>|<project id="chan_[^"\s]+" type="project">(?:[\s\S]*?<\/project>|$)))+/;
 
-// Pi `/skill:name` is stored as skill block then request (Pi's parseSkillBlock pattern).
+// Pi stores `/skill:name request` as the skill file in a `<skill>` block, then the request.
+// Same pattern as Pi's own parseSkillBlock.
 const PI_SKILL_BLOCK =
   /^<skill name="([^"]+)" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/;
 
-// Pi `@file` expansions precede the request, contents unescaped: text ends at first exact `</file>`
-// line.
+// Pi expands `@file` arguments ahead of the request: text as `<file name="/abs">\n…\n</file>\n`,
+// images with an empty body or `[Image …]` hints. Contents are unescaped, so a text file
+// ends at its first line that is exactly `</file>`.
 const PI_FILE_BLOCK = /<file name="([^"\n]+)">(?:\n[\s\S]*?\n|\[Image[^<]*)?<\/file>(?:\n|$)/y;
 
 function piFilesEnd(text: string): number {
@@ -675,7 +692,8 @@ function piRequestText(text: string): string {
   return skill ? skill[2]?.trim() || `/skill:${skill[1]}` : request;
 }
 
-// Codex `!` shell envelope is recognized by opening tag alone; output may contain the closing tag.
+// Codex records each `!` shell run as a whole user message in this envelope, and
+// recognizes it by the opening tag alone: the output may contain the closing one.
 const CODEX_SHELL_COMMAND = /^\s*<user_shell_command>/;
 
 function deriveTitle(source: AgentSessionSource, text: string): string | undefined {
@@ -693,6 +711,7 @@ function deriveTitle(source: AgentSessionSource, text: string): string | undefin
   return graphemePrefix(line, 100).trim() || undefined;
 }
 
+// Antigravity wraps the user's prompt in `<USER_REQUEST>...</USER_REQUEST>` along with metadata.
 const ANTIGRAVITY_USER_REQUEST_OPEN = /<USER_REQUEST(?:\s[^>]*)?>/;
 
 function antigravityVisibleText(record: DecodedTranscriptRecord): {
@@ -717,12 +736,13 @@ function antigravityVisibleText(record: DecodedTranscriptRecord): {
   return null;
 }
 
-// Pi keeps abandoned branches; active branch runs last entry to root.
+// Pi keeps abandoned branches in the file; its active branch runs from the last entry to the root.
 function activePiBranch(
   records: ReadonlyArray<DecodedTranscriptRecord>,
 ): ReadonlyArray<DecodedTranscriptRecord> {
   const entries = records.filter((record) => record.type !== "session");
   const leaf = entries.at(-1);
+  // Version 1 sessions predate the tree and are linear.
   if (leaf?.id === undefined) return entries;
   const byId = new Map(
     entries.flatMap((entry) => (entry.id === undefined ? [] : [[entry.id, entry] as const])),
@@ -774,8 +794,8 @@ function parseAgentSessionRecords(
   if (input.source === "claudeAgent" && claudeFields.customTitle === CLAUDE_COMPACTION_TITLE)
     return "empty";
   const fallbackTimestamp = DateTime.formatIso(DateTime.makeUnsafe(input.lastActiveAtMs));
-  // Claude filenames are session IDs; Codex rollout names carry timestamps, so only metadata gives
-  // a resumable ID.
+  // Claude filenames are session IDs. Codex rollout filenames include extra
+  // timestamp text, so only transcript metadata can provide a resumable ID.
   let providerSessionId =
     input.source === "codex"
       ? ""
@@ -793,6 +813,7 @@ function parseAgentSessionRecords(
         : (claudeFields.title ?? null);
   let model = claudeFields.model ?? null;
   let derivedTitle: string | undefined;
+  // Names a session whose only request was a bare command, such as `/review`.
   let bareCommandTitle: string | undefined;
   let hasAssistantMessage = false;
   let hasClaudeSyntheticReply = false;
@@ -953,7 +974,7 @@ function parseAgentSessionRecords(
     if (record.type === "event_msg" && record.payload?.type === "user_message") {
       const text = record.payload.message ?? "";
       if (text.trim().length === 0) continue;
-      // Codex may duplicate prompts across formats; remove only matching response copies.
+      // Codex can duplicate prompts across formats; remove only matching response copies.
       for (let index = messages.length - 1; index >= 0; index--) {
         const message = messages[index];
         if (message?.role === "assistant") break;
@@ -1003,8 +1024,9 @@ function parseAgentSessionRecords(
   if (
     providerSessionId.trim().length === 0 ||
     firstUserMessage === undefined ||
-    // Bare-command Claude session with no reply did nothing.
+    // A Claude session of bare commands such as `/clear` that no reply followed did nothing.
     (input.source === "claudeAgent" && derivedTitle === undefined && !hasAssistantMessage) ||
+    // Nor did one whose only replies are Claude Code's own errors.
     (input.source === "claudeAgent" &&
       droppedMessageCount === 0 &&
       hasClaudeSyntheticReply &&
@@ -1042,6 +1064,7 @@ const nonBlankCwd = (value: unknown): string | null =>
   typeof value === "string" && value.trim().length > 0 ? value : null;
 
 function extractDecodedCwd(record: DecodedTranscriptRecord): string | null {
+  // A recorded working directory is a literal path, not a pasted form value.
   return nonBlankCwd(record.cwd) ?? nonBlankCwd(record.payload?.cwd);
 }
 
@@ -1061,7 +1084,7 @@ function shouldRetainDecodedRecord(
     if (isHiddenClaudeRecord(record) || claudeRole(record) === undefined) {
       return false;
     }
-    // Same rule as parser: Claude's own output never takes a history slot.
+    // Same rule as the parser, so Claude Code's own output never takes a history window slot.
     return claudeVisibleText(record).text.length > 0;
   }
   if (extractDecodedCwd(record) !== null) return true;
@@ -1075,12 +1098,14 @@ function shouldRetainDecodedRecord(
   );
 }
 
-// Import shows first user + latest messages; long Claude sessions hold only those, rest dropped.
+// The import shows only the first user message and the latest messages, so a
+// long Claude session holds just those and counts the rest as dropped.
 function createClaudeHistoryWindow() {
   const recent: Array<{ readonly record: DecodedTranscriptRecord; readonly bytes: number }> = [];
   let firstUser: DecodedTranscriptRecord | undefined;
   let droppedMessageCount = 0;
   return {
+    // Takes a record shouldRetainDecodedRecord kept; returns the bytes it released.
     push: (record: DecodedTranscriptRecord, bytes: number): number => {
       if (firstUser === undefined && claudeRole(record) === "user") firstUser = record;
       recent.push({ record, bytes });
@@ -1116,12 +1141,15 @@ function isT3ManagedWorktree(
 }
 
 const MAX_NATIVE_METADATA_RECORD_BYTES = 4 * 1024;
-// Below streaming depth limit, so a record it rejects never reaches JSON.parse.
+// Below the streaming reader's depth limit, so a record it rejects never reaches JSON.parse.
 const MAX_NATIVE_METADATA_RECORD_CONTAINERS = 128;
 const metadataRecordDecoder = new TextDecoder();
 
-/** Parse short metadata natively when streaming would agree, else defer; escapes, repeated cwd,
- * `__proto__` can disagree. */
+/**
+ * Parses a short complete metadata record natively when the streaming reader would see the
+ * same value, or returns undefined to defer to it. Escapes, a repeated cwd key and
+ * `__proto__` are the cases where the two can disagree.
+ */
 function parseShortMetadataRecord(bytes: Uint8Array): { readonly value: unknown } | undefined {
   if (bytes.byteLength > MAX_NATIVE_METADATA_RECORD_BYTES) return undefined;
   let containers = 0;
@@ -1146,7 +1174,7 @@ function parseShortMetadataRecord(bytes: Uint8Array): { readonly value: unknown 
   }
 }
 
-// false stops metadata scanning for an excluded rollout, even if later records have cwd.
+// false stops metadata scanning for an excluded rollout, even if later records contain a cwd.
 function extractCwd(parsed: unknown, source: AgentSessionSource): string | null | false {
   if (typeof parsed !== "object" || parsed === null) return null;
 
@@ -1177,9 +1205,6 @@ function extractCwd(parsed: unknown, source: AgentSessionSource): string | null 
   }
   return null;
 }
-
-const mtimeMsOr0 = (mtime: Option.Option<Date>) =>
-  Option.match(mtime, { onNone: () => 0, onSome: (date) => date.getTime() });
 
 function transcriptIdentity(filePath: string, stats: FileSystem.File.Info) {
   return {
@@ -1226,7 +1251,7 @@ export function sameTranscriptIdentity(
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const processRunner = yield* ProcessRunner.ProcessRunner;
-  // Concurrent imports must not hold multiple selected-history budgets.
+  // Concurrent client imports must not hold multiple selected-history budgets.
   const importReadLock = yield* Semaphore.make(1);
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig.ServerConfig;
@@ -1237,7 +1262,7 @@ export const make = Effect.gen(function* () {
     baseDir: path.resolve(serverConfig.baseDir),
     worktreesDir: path.resolve(serverConfig.worktreesDir),
   };
-  // Compare resolved candidates with resolved T3 folders so symlinked bases match.
+  // Resolved candidates are compared with T3's folders as resolved too, so a symlinked base still matches.
   const realPathOf = (directory: string) =>
     fileSystem.realPath(directory).pipe(Effect.orElseSucceed(() => directory));
   const realT3Dirs = {
@@ -1249,8 +1274,6 @@ export const make = Effect.gen(function* () {
   const foldWorktreeCase = isWindows;
   const hostEnvironment = yield* HostProcess.Environment;
   const homeDir = yield* HostProcess.HomeDirectory;
-  const resolveExpanded = (candidatePath: string) =>
-    path.resolve(expandHomePath(candidatePath, homeDir));
   // `/private/tmp` is what macOS reports for sessions started in `/tmp`.
   const excludedProjectRoots = new Set(
     [homeDir, NodeOS.tmpdir(), "/tmp", "/private/tmp"].map((directory) =>
@@ -1273,7 +1296,7 @@ export const make = Effect.gen(function* () {
     normalizeForWorktreeMatch(candidatePath, foldWorktreeCase).startsWith(
       normalizeForWorktreeMatch(t3Dirs.baseDir, foldWorktreeCase),
     ) || isT3ManagedWorktree(candidatePath, t3Dirs.worktreesDir, foldWorktreeCase);
-  // Scratch roots are undiscovered, but a user-added one imports normally.
+  // Scratch roots are never discovered, but one the user added as a project imports like any other.
   const isExcludedProjectPath = (
     candidatePath: string,
     explicitRoots: ReadonlySet<string>,
@@ -1294,9 +1317,9 @@ export const make = Effect.gen(function* () {
       );
     const roots = new Set<string>();
     for (const project of projects) {
-      const root = resolveExpanded(project.workspaceRoot);
+      const root = path.resolve(expandHomePath(project.workspaceRoot, homeDir));
       roots.add(normalizeProjectPathForComparison(root));
-      // Symlink re-checks compare real paths (project may link home; macOS /tmp is /private/tmp).
+      // The symlink re-checks compare real paths: a project may link to home, and macOS keeps /tmp at /private/tmp.
       roots.add(normalizeProjectPathForComparison(yield* realPathOf(root)));
     }
     return { projects, roots };
@@ -1318,8 +1341,9 @@ export const make = Effect.gen(function* () {
   const statOption = (target: string) =>
     fileSystem.stat(target).pipe(Effect.asSome, Effect.orElseSucceed(Option.none));
 
-  // Like statOption, but non-NotFound failures report: unreadable index = incomplete scan, not
-  // empty.
+  // Like statOption, but a failure other than NotFound is reported: a
+  // missing index file is normal, an unreadable one means the scan is
+  // incomplete and must not look like a complete scan with no entries.
   const statChecked = (target: string) =>
     fileSystem.stat(target).pipe(
       Effect.map((info) => ({ info: Option.some(info), failed: false })),
@@ -1343,6 +1367,7 @@ export const make = Effect.gen(function* () {
     );
     let pending: Array<Uint8Array> = [];
     let done = false;
+    // Untraced: called once per chunk inside the caller's traced read.
     return Effect.fnUntraced(function* (size: number) {
       while (pending.length === 0) {
         if (done) return Option.none<Uint8Array>();
@@ -1385,14 +1410,16 @@ export const make = Effect.gen(function* () {
     const realPath = yield* fileSystem
       .realPath(directory)
       .pipe(Effect.orElseSucceed(() => directory));
-    // Symlinks can disguise excluded worktrees; re-check targets.
+    // Symlinks can disguise excluded worktree paths; re-check their targets.
     return isExcludedProjectPath(realPath, explicitRoots, realT3Dirs) ? Option.none() : stats;
   });
 
-  // Blocked paths retry after a delay, else every scan waits the deadline per phase touching them.
+  // Paths whose own read outlived the deadline, mapped to when they may be read
+  // again. Without this every later scan would wait out the deadline again for
+  // each phase that touches them.
   const blockedGitFilePaths = new Map<string, number>();
 
-  /** Reads small files off the libuv pool; "" when missing/unreadable/blocked. */
+  /** Reads small files without the libuv pool; "" when missing, unreadable or blocked. */
   const readGitFiles = Effect.fn("AgentSessionScanner.readGitFiles")(function* (
     filePaths: ReadonlyArray<string>,
   ) {
@@ -1401,6 +1428,7 @@ export const make = Effect.gen(function* () {
     const contents = yield* Effect.forEach(
       unique,
       (filePath) => {
+        // No privacy prompts or FIFOs to block open() here.
         if (isWindows) {
           return fileSystem.readFileString(filePath).pipe(Effect.orElseSucceed(() => ""));
         }
@@ -1502,13 +1530,13 @@ export const make = Effect.gen(function* () {
           originUrl === null ? null : sourceControlDefinitions.repositoryKeyFromRemote(originUrl),
         repository: repositoryPathFromRemoteUrl(originUrl),
       };
-      // Bare repos have no main checkout; offer linked worktrees independently.
+      // Bare repositories have no main checkout, so offer their linked worktrees independently.
       if (worktreeGitDir !== null && !isBareGitConfig(configText)) {
         identities.set(directory, {
           _tag: "Worktree",
           gitDir: worktreeGitDir,
-          // Only a common dir named .git sits in its main checkout; unreadable config cannot rule
-          // out bare.
+          // Only a common dir named .git sits inside its main checkout, and an
+          // unreadable config can't rule out a bare repository.
           mainCheckout:
             configText.length > 0 && path.basename(gitDir) === ".git" ? path.dirname(gitDir) : null,
           git,
@@ -1520,9 +1548,10 @@ export const make = Effect.gen(function* () {
     return identities;
   });
 
-  /** Directory to owning project; linked worktree counts toward main checkout. */
+  /** Maps each directory to the project it counts toward: a linked worktree counts toward its main checkout. */
   const resolveDirectoryProjects = Effect.fn("AgentSessionScanner.resolveDirectoryProjects")(
     function* (resolvedDirectories: ReadonlyArray<string>, explicitRoots: ReadonlySet<string>) {
+      // Stat every directory first so one batch reads all git identities.
       const directories = new Map<string, Option.Option<FileSystem.File.Info>>();
       for (const resolved of resolvedDirectories) {
         if (directories.has(resolved)) continue;
@@ -1610,8 +1639,8 @@ export const make = Effect.gen(function* () {
                 });
               }
             };
-            // Claude writes cwd before message (large images need not be read to end); Pi header
-            // must be complete before cwd is trusted.
+            // Claude writes cwd before message, so a record with a large image need not be read to its end.
+            // Pi uses a small header, which must be complete before its cwd is trusted.
             let topLevelCwd: string | null = null;
             const createReader = () =>
               createTranscriptJsonReader(reserveSelected, selectCwdPath, {
@@ -1625,7 +1654,7 @@ export const make = Effect.gen(function* () {
               reader: createReader(),
               decoder: new TextDecoder(),
             });
-            // Built on demand; short complete records parse natively.
+            // Built on demand: short complete records parse natively and never need one.
             let record: ReturnType<typeof createRecordReader> | undefined;
             let recordStarted = false;
             const reserveRecord = () => {
@@ -1756,11 +1785,14 @@ export const make = Effect.gen(function* () {
             let cwd = Option.none<string>();
             let claudeFields = emptyClaudeFields;
             let antigravityRecordType: string | undefined;
-            // Budget drop cut a key/type value: type unknown, may be a dropped message; a later
-            // full duplicate type clears this.
+            // A budget drop cut a top-level key or the type value, so
+            // the type is unknown and may be a dropped real message.
+            // A later duplicate type reported in full clears this.
             let antigravityTypeUnknown = false;
-            // Last content was skipped under an earlier duplicate non-message type; JSON.parse
-            // keeps last type, so a message type means content was lost.
+            // Whether the last top-level content string was skipped
+            // because an earlier duplicate type field named a non-message
+            // record. JSON.parse keeps the last duplicate key, so if the
+            // final type is a message, that content was lost, not absent.
             let antigravityLastContentSkipped = false;
             let historyBytes = prefix?.historyBytes ?? 0;
             let recordBytes = 0;
@@ -1768,8 +1800,10 @@ export const make = Effect.gen(function* () {
             let bytesRead = 0;
             const reserve = (bytes: number) => {
               if (recordDropped) return false;
-              // Antigravity content precedes type, so untyped records assemble speculatively;
-              // overflow drops it, finishRecord limit-errors if type is a message.
+              // Antigravity puts content before type, so an untyped record
+              // is assembled speculatively. Overflowing drops just it, but
+              // finishRecord makes it a limit error if its type, scanned
+              // after the drop, turns out to be a real message.
               if (historyBytes + recordBytes + bytes > MAX_IMPORT_HISTORY_BYTES) {
                 if (source === "antigravity" && antigravityRecordType === undefined) {
                   recordDropped = true;
@@ -1787,8 +1821,9 @@ export const make = Effect.gen(function* () {
                 reserve,
                 (jsonPath, kind) => {
                   if (!selectTranscriptPath(jsonPath)) return false;
-                  // content/created_at/model are Antigravity fields; other providers must not
-                  // assemble/charge same-named values.
+                  // content/created_at/model are Antigravity record fields;
+                  // other providers' records must not assemble (or charge
+                  // the history budget for) a same-named top-level value.
                   if (source !== "antigravity") {
                     return (
                       jsonPath[0] !== "content" &&
@@ -1796,8 +1831,10 @@ export const make = Effect.gen(function* () {
                       jsonPath[0] !== "model"
                     );
                   }
-                  // Antigravity content is direct; nested message is another provider's shape,
-                  // never read, must not assemble/charge.
+                  // Antigravity records carry content directly; the
+                  // nested message object is another provider's shape
+                  // and is never read here, so a huge one must not
+                  // assemble or charge the history budget.
                   if (jsonPath[0] === "message") return false;
                   const selected =
                     jsonPath[0] !== "content" ||
@@ -1806,8 +1843,9 @@ export const make = Effect.gen(function* () {
                         antigravityRecordType === "USER_INPUT" ||
                         antigravityRecordType === "PLANNER_RESPONSE"));
                   if (jsonPath.length === 1 && jsonPath[0] === "content") {
-                    // Later duplicate content wins (JSON.parse last key); non-string replaces
-                    // skipped string, nothing lost.
+                    // A later duplicate content wins (JSON.parse keeps the
+                    // last key): a non-string content replaces any skipped
+                    // string, so nothing was lost.
                     antigravityLastContentSkipped = kind === "string" && !selected;
                   }
                   return selected;
@@ -1821,8 +1859,9 @@ export const make = Effect.gen(function* () {
                   },
                   onTopLevelStringDropped: (key) => {
                     if (source === "antigravity" && (key === undefined || key === "type")) {
-                      // Drop also counts as dropped record: speculative content may already be
-                      // gone.
+                      // The drop also counts as a dropped record: even if
+                      // the budget failure was in the type field itself,
+                      // earlier speculative content may already be gone.
                       recordDropped = true;
                       antigravityTypeUnknown = true;
                     }
@@ -1851,8 +1890,10 @@ export const make = Effect.gen(function* () {
                 (antigravityRecordType === "USER_INPUT" ||
                   antigravityRecordType === "PLANNER_RESPONSE")
               ) {
-                // Duplicate type reclassified record as message after content was skipped;
-                // importing rest would silently drop it.
+                // A duplicate type field after the content reclassified
+                // this record as a message, but the content was skipped
+                // under the earlier type. Importing the rest would
+                // silently drop the message.
                 throw new TranscriptJsonLimitError({
                   message: "Transcript record content was skipped under a duplicate type field",
                 });
@@ -1862,7 +1903,7 @@ export const make = Effect.gen(function* () {
               }
               const decoded = decodeTranscriptValue(value);
               if (Option.isNone(decoded) && source === "pi") {
-                // Pi accepts schema-rejected messages (e.g. null content); keep tree links.
+                // Pi accepts messages this schema rejects, such as null content; keep their tree links.
                 records.push(...Option.toArray(decodePiEntryLinks(value)));
               } else if (Option.isSome(decoded)) {
                 if (source !== "pi" && Option.isNone(cwd)) {
@@ -1879,7 +1920,7 @@ export const make = Effect.gen(function* () {
                     decoded.value.type === "message" &&
                     !isPiConversationRecord(decoded.value)
                   ) {
-                    // Tool output can dwarf conversation; keep only tree links.
+                    // Tool output can dwarf the conversation; keep only the tree links.
                     const { message: _message, ...links } = decoded.value;
                     records.push(links);
                   } else {
@@ -1904,7 +1945,7 @@ export const make = Effect.gen(function* () {
                 Math.min(TRANSCRIPT_PREFIX_BYTES, readBytes - bytesRead),
               );
               if (Option.isNone(next)) {
-                // Compressed rollout length is known only at its end.
+                // A compressed rollout's decompressed length is only known at its end.
                 if (readToEnd) break;
                 return null;
               }
@@ -1930,7 +1971,7 @@ export const make = Effect.gen(function* () {
               if (!withinBudget) return "limit";
             }
 
-            // Budget-filling full rollout is usable only if it ends here.
+            // A full rollout that fills the budget is only usable if it ends here.
             if (readToEnd && bytesRead === readBytes && Option.isSome(yield* readChunk(1))) {
               return "limit";
             }
@@ -1983,7 +2024,7 @@ export const make = Effect.gen(function* () {
           onNone: () => "",
           onSome: (value) => new TextDecoder().decode(value),
         });
-        // Tail read starts a byte early so a preceding newline keeps the first complete record.
+        // A tail read starts one byte early so a preceding newline keeps the first complete record.
         return parseCodexThreadNames(
           start > 0 ? contents.slice(contents.indexOf("\n") + 1) : contents,
         );
@@ -1994,11 +2035,11 @@ export const make = Effect.gen(function* () {
   const resolveClaudeConfigDir = (homePath: string, environmentHome?: string): string => {
     const configured = homePath.trim();
     if (configured.length > 0) {
-      return resolveExpanded(configured);
+      return path.resolve(expandHomePath(configured, homeDir));
     }
     const fromEnvironment = environmentHome?.trim() ?? "";
     if (fromEnvironment.length > 0) {
-      return resolveExpanded(fromEnvironment);
+      return path.resolve(expandHomePath(fromEnvironment, homeDir));
     }
     return path.join(homeDir, ".claude");
   };
@@ -2016,8 +2057,8 @@ export const make = Effect.gen(function* () {
         operationsRemaining -= 1;
         return listDirectory(directory, contents);
       };
-      // Undated folder names: newest folders first so budget drops oldest; dating has separate
-      // allowance.
+      // Folder names carry no date, so read the newest folders first: a budget that runs out
+      // then drops the oldest sessions. Dating has its own allowance, apart from the reads.
       let datesRemaining = operationBudget;
       const dated: Array<{ readonly name: string; readonly mtimeMs: number }> = [];
       const undated: Array<string> = [];
@@ -2031,7 +2072,10 @@ export const make = Effect.gen(function* () {
         if (Option.isNone(stats) || stats.value.type !== "Directory") continue;
         dated.push({
           name,
-          mtimeMs: mtimeMsOr0(stats.value.mtime),
+          mtimeMs: Option.match(stats.value.mtime, {
+            onNone: () => 0,
+            onSome: (mtime) => mtime.getTime(),
+          }),
         });
       }
       const projectDirectories = [
@@ -2143,7 +2187,7 @@ export const make = Effect.gen(function* () {
   )(function* (homePath: string) {
     const rootsByThread = new Map<string, ReadonlyArray<string>>();
     const databasePath = path.join(homePath, CODEX_GLOBAL_STATE_DATABASE);
-    // Unreadable existing database must not revive stale JSON.
+    // An existing database that cannot be read, such as a locked one, must not revive the stale JSON.
     const databaseExists = yield* fileSystem
       .exists(databasePath)
       .pipe(Effect.orElseSucceed(() => true));
@@ -2178,13 +2222,13 @@ export const make = Effect.gen(function* () {
   const isMovableScratchPath = (resolved: string) =>
     isScratchPath(resolved) && !isT3OwnedPath(resolved);
 
-  // Only scratch-folder chats take project root; T3's own stay excluded.
+  // Only chats left in a scratch folder, such as Codex's, take their project's root; T3's own stay excluded.
   const projectCwd = Effect.fnUntraced(function* (
     cwd: string,
     projectRoots: ReadonlyArray<string> | undefined,
   ) {
     if (projectRoots === undefined) return cwd;
-    const resolved = resolveExpanded(cwd);
+    const resolved = path.resolve(expandHomePath(cwd, homeDir));
     if (!isMovableScratchPath(resolved)) return cwd;
     const realCwd = yield* realPathOf(resolved);
     return isT3OwnedPath(realCwd, realT3Dirs) ? cwd : projectRoots[0]!;
@@ -2269,7 +2313,7 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  // Pi nests per cwd; custom session directory is flat.
+  // Pi nests sessions in one directory per cwd, but a custom session directory holds them flat.
   const discoverPiTranscripts = Effect.fn("AgentSessionScanner.discoverPiTranscripts")(function* (
     sessionsDir: string,
     providerInstanceId: ProviderInstanceId,
@@ -2323,8 +2367,10 @@ export const make = Effect.gen(function* () {
     return { transcripts, truncated, operationsUsed: operationBudget - operationsRemaining };
   });
 
-  // Newest copy wins (later compact beats full); full preferred only on mtime tie, other copy is
-  // fallback if winner corrupt/empty.
+  // The newest copy wins: a compact transcript.jsonl written after
+  // transcript_full.jsonl holds the later conversation. The full copy is
+  // preferred only on an mtime tie, and the other copy stays available as
+  // a fallback when the winner is corrupt or holds no user message.
   const resolveAntigravityTranscriptPath = Effect.fnUntraced(function* (
     storeDir: string,
     conversationId: string,
@@ -2343,7 +2389,8 @@ export const make = Effect.gen(function* () {
         copies.push({ filePath, stats: stats.value });
       }
     }
-    // Stable sort: full pushed first stays ahead on mtime tie.
+    // Newest first; the full copy was pushed first, so a stable sort keeps
+    // it ahead of the compact copy on an mtime tie.
     copies.sort(
       (left, right) =>
         Option.getOrThrow(right.stats.mtime).getTime() -
@@ -2358,7 +2405,10 @@ export const make = Effect.gen(function* () {
         : {
             fallback: {
               filePath: fallback.filePath,
-              mtimeMs: mtimeMsOr0(fallback.stats.mtime),
+              mtimeMs: Option.match(fallback.stats.mtime, {
+                onNone: () => 0,
+                onSome: (mtime) => mtime.getTime(),
+              }),
             },
           }),
     };
@@ -2369,17 +2419,19 @@ export const make = Effect.gen(function* () {
       Effect.map((stats) => Option.isSome(stats) && stats.value.type === "Directory"),
     );
 
-  // Keep preferred workspace unless gone here and fallback exists; stale path must not hide a real
-  // workspace.
+  // Keep the preferred workspace unless it is gone from this host and the
+  // fallback exists: a stale path must not hide a conversation that
+  // another copy placed in a real workspace.
   const pickExistingCwd = Effect.fnUntraced(function* (preferred: string, fallback: string) {
     return (yield* isExistingDirectory(preferred)) || !(yield* isExistingDirectory(fallback))
       ? preferred
       : fallback;
   });
 
-  // Summary/history workspace is untrusted: UNC paths would make existence checks hit a network
-  // share on Windows.
-  const isUncPath = (value: string): boolean => value.startsWith("\\") || value.startsWith("//");
+  // A workspace recorded in a summary database or history file is
+  // untrusted input: a UNC path (\\server\share, \\?\, \\.\) would make
+  // the existence checks below reach out to a network share on Windows.
+  const isUncPath = (value: string): boolean => /^[\\/]{2}/.test(value);
 
   const parseFileUriPath = (uri: string): string | null => {
     const normalized = uri.trim();
@@ -2403,12 +2455,16 @@ export const make = Effect.gen(function* () {
   ) {
     let operationsRemaining = operationBudget;
     let truncated = false;
-    // Unread summary database may hold unseen /rename titles; CLI fallbacks are stale.
+    // A summary database that could not be read in full may hold /rename
+    // titles this scan never saw; CLI fallback titles are then stale.
     let summaryScanIncomplete = false;
-    // Tail-read CLI history may miss earliest entry; its title may not be first prompt.
+    // The CLI history was read from a tail window, so its earliest entry
+    // for a conversation may be missing and a history title may not be
+    // the first prompt.
     let historyTailTruncated = false;
-    // All summary titles by conversation/store, even without workspace/transcript; recency decides
-    // at dedupe, not scan order.
+    // Every summary title seen, by conversation and store, even without
+    // a usable workspace or transcript there. Candidates compete on
+    // recency at dedupe time, never on fixed store scan order.
     const summaryTitlesByConversationId = new Map<
       string,
       Array<{
@@ -2419,14 +2475,11 @@ export const make = Effect.gen(function* () {
     >();
     const transcripts: Array<TranscriptCandidate> = [];
     const seenPaths = new Map<string, number>();
-    // Summary title = /rename, beats history title for same file.
-    const summaryTitlePaths = new Set<string>();
-
     interface AntigravityEntry {
       readonly storeDir: string;
       readonly conversationId: string;
-      // Workspace candidates in recorded order; first existing wins so stale first cannot hide
-      // conversation.
+      // Workspace candidates in recorded order; the first one that exists on
+      // this host wins, so a stale first entry cannot hide the conversation.
       readonly cwdCandidates: ReadonlyArray<string>;
       readonly title: string | undefined;
       readonly titleFromSummary: boolean;
@@ -2441,15 +2494,19 @@ export const make = Effect.gen(function* () {
         (cwd) => !isUncPath(cwd) && cwd.length <= 8192,
       );
       if (cwdCandidates.length === 0) return;
+      // Reserve for both transcript stats.
       if (operationsRemaining < 2) {
         truncated = true;
         return;
       }
+      operationsRemaining -= 2;
+      const found = yield* resolveAntigravityTranscriptPath(storeDir, conversationId);
+      if (found === null) return;
       let cwd = cwdCandidates[0]!;
       if (cwdCandidates.length > 1) {
         for (const candidate of cwdCandidates) {
-          if (operationsRemaining <= 2) {
-            // Unchecked candidates remain, so this workspace is a guess.
+          if (operationsRemaining <= 0) {
+            // The remaining candidates went unchecked, so this workspace is a guess.
             truncated = true;
             break;
           }
@@ -2460,22 +2517,15 @@ export const make = Effect.gen(function* () {
           }
         }
       }
-      operationsRemaining -= 2;
-      const found = yield* resolveAntigravityTranscriptPath(storeDir, conversationId);
-      if (found === null) return;
       const seenIndex = seenPaths.get(found.filePath);
       if (seenIndex !== undefined) {
-        // Listed in both stores: summary title replaces history; later workspace replaces missing
-        // first only if it exists.
+        // Listed twice (summary database and history.jsonl): a summary title
+        // replaces a history one, and a later workspace only replaces a
+        // missing first one when it exists.
         const existing = transcripts[seenIndex]!;
         let merged = existing;
-        if (
-          title !== undefined &&
-          (merged.title === undefined ||
-            (entry.titleFromSummary && !summaryTitlePaths.has(found.filePath)))
-        ) {
+        if (title !== undefined && (merged.title === undefined || entry.titleFromSummary)) {
           merged = { ...merged, title };
-          if (entry.titleFromSummary) summaryTitlePaths.add(found.filePath);
         }
         if (cwd !== existing.cwd) {
           if (operationsRemaining >= 2) {
@@ -2489,12 +2539,12 @@ export const make = Effect.gen(function* () {
         return;
       }
       seenPaths.set(found.filePath, transcripts.length);
-      if (title !== undefined && entry.titleFromSummary) {
-        summaryTitlePaths.add(found.filePath);
-      }
       transcripts.push({
         filePath: found.filePath,
-        mtimeMs: mtimeMsOr0(found.stats.mtime),
+        mtimeMs: Option.match(found.stats.mtime, {
+          onNone: () => 0,
+          onSome: (mtime) => mtime.getTime(),
+        }),
         providerInstanceId,
         homePath: geminiHome,
         identity: transcriptIdentity(found.filePath, found.stats),
@@ -2507,16 +2557,20 @@ export const make = Effect.gen(function* () {
       });
     });
 
-    // Collect all stores, add round-robin so one large store cannot spend budget first; each entry
-    // costs 2 stats, cap at half budget.
+    // Collect every store's entries first, then add them round-robin: one
+    // large store must not spend the whole budget before the others are read.
+    // Each entry costs at least the two transcript stats, so no store needs
+    // more entries than half the budget.
     const entryCap = Math.max(Math.ceil(operationBudget / 2), 0);
     const queues: Array<Array<AntigravityEntry>> = [];
-    // Parallel to queues: summary queues carry /rename titles, CLI history does not; unprocessed
-    // summary = unseen titles.
+    // Parallel to queues: summary queues carry /rename titles, the CLI
+    // history queue does not. Unprocessed summary entries mean titles
+    // this scan never saw.
     const queueIsSummary: Array<boolean> = [];
 
-    // Check every store for conversation_summaries.db (/rename titles; CLI history knows only first
-    // prompt).
+    // Every store is checked for conversation_summaries.db: its title
+    // reflects /rename, while the CLI history.jsonl below only knows the
+    // first prompt.
     for (const storeName of [
       "antigravity",
       "antigravity-ide",
@@ -2527,15 +2581,16 @@ export const make = Effect.gen(function* () {
       const dbPath = path.join(storeDir, "conversation_summaries.db");
       const dbStat = yield* statChecked(dbPath);
       if (dbStat.failed) {
-        // Database may hold /rename titles this scan cannot see.
+        // The database may hold /rename titles this scan cannot see.
         truncated = true;
         summaryScanIncomplete = true;
         continue;
       }
       const dbStats = dbStat.info;
       if (Option.isNone(dbStats) || dbStats.value.type !== "File") continue;
-      // Cap columns in SQL, iterate under byte budget: another program's file must not allocate
-      // unbounded strings.
+      // Cap every column in SQL and iterate under a byte budget: the
+      // summary database is another program's file, and one row must not
+      // be able to allocate unbounded title/workspace strings.
       const summaryRead = yield* Effect.try({
         try: () => {
           const database = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
@@ -2551,10 +2606,12 @@ export const make = Effect.gen(function* () {
                 "substr(workspace_uris, 1, 8192) AS workspace_uris, " +
                 "length(workspace_uris) AS workspace_uris_length, " +
                 "substr(parent_conversation_id, 1, 64) AS parent_conversation_id " +
-                "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?",
+                "FROM conversation_summaries " +
+                "WHERE parent_conversation_id IS NULL OR trim(parent_conversation_id) = '' " +
+                "ORDER BY rowid DESC LIMIT ?",
             );
             for (const row of statement.iterate(entryCap + 1)) {
-              // Row past cap only proves overflow; not kept.
+              // The row past the cap only proves overflow; it is not kept.
               if (rows.length >= entryCap) {
                 overflow = true;
                 break;
@@ -2590,7 +2647,24 @@ export const make = Effect.gen(function* () {
         truncated = true;
         summaryScanIncomplete = true;
       }
-      const databaseMtimeMs = mtimeMsOr0(dbStats.value.mtime);
+      // A /rename in WAL mode lands in the -wal file until checkpoint, so
+      // the store's recency is the newer of the two mtimes. It stays a
+      // store-wide heuristic, not per-row proof of rename order.
+      const walStat = yield* statChecked(`${dbPath}-wal`);
+      const walMtimeMs =
+        !walStat.failed && Option.isSome(walStat.info)
+          ? Option.match(walStat.info.value.mtime, {
+              onNone: () => 0,
+              onSome: (mtime) => mtime.getTime(),
+            })
+          : 0;
+      const databaseMtimeMs = Math.max(
+        Option.match(dbStats.value.mtime, {
+          onNone: () => 0,
+          onSome: (mtime) => mtime.getTime(),
+        }),
+        walMtimeMs,
+      );
       const queue: Array<AntigravityEntry> = [];
       for (const rawRow of summaryRead.rows) {
         const decodedRow = decodeAntigravitySummaryRow(rawRow);
@@ -2601,13 +2675,17 @@ export const make = Effect.gen(function* () {
         }
         const conversationId = row.conversation_id?.trim() ?? "";
         if (conversationId.length === 0) continue;
-        // SQL cap cut workspace list (may skip row/title): report it and treat CLI fallbacks as
-        // possibly stale.
+        // The SQL substr cap cut this value, so its workspace list may be
+        // incomplete or unparseable and this row (with any /rename title)
+        // may be skipped below; say so instead of skipping silently, and
+        // treat CLI fallback titles as possibly stale.
         if ((row.workspace_uris_length ?? 0) > 8192) {
           truncated = true;
           summaryScanIncomplete = true;
         }
-        // Title cap likewise: visible title may be truncated/blank, rename unprovable either way.
+        // Same for the title substr cap: the visible title may be a
+        // truncated prefix (or blank, when the real title starts past
+        // the cap), so this scan cannot prove a rename either way.
         if ((row.title_length ?? 0) > 1024) {
           truncated = true;
           summaryScanIncomplete = true;
@@ -2623,7 +2701,7 @@ export const make = Effect.gen(function* () {
               ),
             ];
           } else if (!row.workspace_uris.trim().startsWith("[")) {
-            // Not a JSON array: bare file URI.
+            // Not a JSON array: a bare file URI recorded directly.
             cwdCandidates = Option.toArray(
               Option.fromNullOr(parseFileUriPath(row.workspace_uris.trim())),
             );
@@ -2636,7 +2714,8 @@ export const make = Effect.gen(function* () {
         if (title !== undefined) {
           const key = conversationId.toLowerCase();
           const candidates = summaryTitlesByConversationId.get(key) ?? [];
-          // Rows newest-first per database; first title is that store's only candidate.
+          // Rows arrive newest-first within one database, so its first
+          // title for a conversation is that store's only candidate.
           if (!candidates.some((candidate) => candidate.storeDir === storeDir)) {
             candidates.push({ title, storeDir, databaseMtimeMs });
             summaryTitlesByConversationId.set(key, candidates);
@@ -2663,7 +2742,9 @@ export const make = Effect.gen(function* () {
       const contents = yield* Effect.scoped(
         Effect.gen(function* () {
           const file = yield* fileSystem.open(historyPath, { flag: "r" });
-          const size = Number((yield* file.stat).size);
+          const openedStat = yield* file.stat;
+          if (openedStat.type !== "File") return "";
+          const size = Number(openedStat.size);
           const start = Math.max(0, size - MAX_CODEX_SESSION_INDEX_BYTES - 1);
           if (start > 0) {
             truncated = true;
@@ -2699,9 +2780,15 @@ export const make = Effect.gen(function* () {
         const cwd =
           parseFileUriPath(workspace) ??
           (workspace.toLowerCase().startsWith("file://") || isUncPath(workspace) ? "" : workspace);
-        if (conversationId.length === 0 || cwd.length === 0 || cwd.length > 8192) continue;
-        // Slash commands are not prompts; first real prompt titles it. Trim after grapheme cut like
-        // summary titles, else it looks renamed every scan.
+        if (
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conversationId) ||
+          cwd.length === 0 ||
+          cwd.length > 8192
+        )
+          continue;
+        // Slash commands are not prompts; the first real prompt titles it.
+        // Trim after the grapheme cut, like summary titles, or the stored
+        // trimmed title would look renamed on every scan.
         const display = entry.value.display?.trim();
         const title =
           display && !display.startsWith("/")
@@ -2709,8 +2796,9 @@ export const make = Effect.gen(function* () {
             : undefined;
         const key = conversationId.toLowerCase();
         const existing = cliConversations.get(key);
-        // Refresh insertion order (recent first); earliest title wins, all distinct workspaces stay
-        // candidates.
+        // Refresh insertion order so newest-first iteration visits
+        // recently resumed entries first. The earliest title wins; every
+        // distinct workspace stays a candidate, earliest first.
         cliConversations.delete(key);
         if (existing === undefined) {
           cliConversations.set(key, { conversationId, cwdCandidates: [cwd], title });
@@ -2720,7 +2808,9 @@ export const make = Effect.gen(function* () {
             else truncated = true;
           }
           cliConversations.set(key, {
-            // Keep earliest casing: it names the directory as created; later casing may not exist.
+            // Keep the earliest casing: it names the transcript directory
+            // as created, and a later differently-cased entry must not
+            // point the lookup at a directory that does not exist.
             conversationId: existing.conversationId,
             cwdCandidates: existing.cwdCandidates,
             title: existing.title ?? title,
@@ -2758,8 +2848,8 @@ export const make = Effect.gen(function* () {
     }
     if (pending > 0) {
       truncated = true;
-      // Unreached summary entries may hold /rename titles for conversations reached via another
-      // store.
+      // Summary entries the budget never reached may hold /rename titles
+      // for conversations that were reached through another store.
       if (
         queues.some(
           (queue, index) => queueIsSummary[index] === true && positions[index]! < queue.length,
@@ -2769,8 +2859,9 @@ export const make = Effect.gen(function* () {
       }
     }
 
-    // Same conversation in several stores: newest nonempty preferred, rest are import fallbacks in
-    // preference order.
+    // The same conversation can live in several stores. The newest nonempty
+    // copy is preferred; the rest stay as fallbacks for import, in the same
+    // preference order, instead of being discarded here.
     const copiesByConversationId = new Map<string, Array<TranscriptCandidate>>();
     for (const transcript of transcripts) {
       const key = transcript.sessionId?.toLowerCase() ?? transcript.filePath;
@@ -2782,14 +2873,15 @@ export const make = Effect.gen(function* () {
     for (const copies of copiesByConversationId.values()) {
       const ordered = copies.toSorted(
         (left, right) =>
-          Number(right.identity.size > 0) - Number(left.identity.size > 0) ||
           right.mtimeMs - left.mtimeMs ||
           Number(path.basename(right.filePath) === "transcript_full.jsonl") -
             Number(path.basename(left.filePath) === "transcript_full.jsonl"),
       );
       const winner = ordered[0]!;
-      // Summary title beats CLI title; between stores newest wins by max(transcript, summary db)
-      // mtime (/rename touches only db; db mtime is store-wide).
+      // A summary (/rename) title beats the CLI first-prompt title.
+      // Between stores the newest wins, scored by max(transcript,
+      // summary database) mtime: a /rename touches only the database.
+      // Tradeoff: database mtime is store-wide, not per-row.
       let summaryTitle: string | undefined;
       let summaryTitleMtimeMs = Number.NEGATIVE_INFINITY;
       const summaryTitleCandidates =
@@ -2806,13 +2898,12 @@ export const make = Effect.gen(function* () {
           summaryTitleMtimeMs = candidateMtimeMs;
         }
       }
-      summaryTitle ??= ordered.find(
-        (copy) => copy.title !== undefined && summaryTitlePaths.has(copy.filePath),
-      )?.title;
       const title =
         summaryTitle ?? winner.title ?? ordered.find((copy) => copy.title !== undefined)?.title;
-      // Incomplete summary scan may hide /rename anywhere: stay conservative even title-less;
-      // tail-truncated history may title from later prompt.
+      // An incomplete summary scan may hide a /rename in any store, so
+      // stay conservative even with no visible title (the derived
+      // first-prompt title is just as stale). A tail-truncated history
+      // may likewise title from a later prompt, absent a summary title.
       const titleMayBeStale =
         summaryScanIncomplete || (historyTailTruncated && summaryTitle === undefined);
       const nativeStateSourceFilePaths = Array.from(
@@ -2829,8 +2920,9 @@ export const make = Effect.gen(function* () {
         operationsRemaining -= 2;
         cwd = yield* pickExistingCwd(cwd ?? copy.cwd, copy.cwd);
       }
-      // Global preference: newest first, full before compact on tie; stale compact must not shadow
-      // newer other-store copy.
+      // Preference is global across stores: newest copy first, with a full
+      // transcript before a compact one on an mtime tie. A stale compact
+      // copy must not shadow a newer copy from another store.
       const fallbackTranscripts = [
         ...new Map(
           ordered
@@ -2884,7 +2976,7 @@ export const make = Effect.gen(function* () {
     >();
 
     const desktopRootsByHome = new Map<string, ReadonlyMap<string, ReadonlyArray<string>>>();
-    // Read only for scratch chats with no other project; most scans never open Desktop state.
+    // Read only once a scratch chat has no other project, so most scans never open Desktop's state.
     const withDesktopProjectRoots = Effect.fnUntraced(function* (
       transcript: TranscriptCandidate,
       cwd: string,
@@ -2894,7 +2986,7 @@ export const make = Effect.gen(function* () {
         source !== "codex" ||
         transcript.projectRoots !== undefined ||
         threadId === undefined ||
-        !isMovableScratchPath(resolveExpanded(cwd))
+        !isMovableScratchPath(path.resolve(expandHomePath(cwd, homeDir)))
       ) {
         return transcript;
       }
@@ -2906,8 +2998,9 @@ export const make = Effect.gen(function* () {
     });
 
     for (const candidate of transcripts) {
-      // Unchanged imports keep cwd, spend no read budget. Codex excluded: first record has
-      // cwd/subagent marker and pre-skip imports must still exclude.
+      // Unchanged imported transcripts keep their import cwd, so they never spend the read budget.
+      // Codex is excluded: its first record carries the cwd and the subagent marker, and
+      // rollouts imported before subagents were skipped must still be excluded by it.
       const rolloutCwd =
         candidate.cwd ??
         (source === "codex"
@@ -3002,7 +3095,9 @@ export const make = Effect.gen(function* () {
         let homePath: string;
         if (source === "antigravity") {
           const geminiHome = environmentHome("GEMINI_HOME")?.trim();
-          homePath = geminiHome ? resolveExpanded(geminiHome) : path.join(homeDir, ".gemini");
+          homePath = geminiHome
+            ? path.resolve(expandHomePath(geminiHome, homeDir))
+            : path.join(homeDir, ".gemini");
         } else if (source === "pi") {
           const environment = yield* mergeProviderInstanceEnvironment(
             instance.environment,
@@ -3067,7 +3162,7 @@ export const make = Effect.gen(function* () {
       }),
       ({ source }) => `${source.providerInstanceId}\0${source.filePath}`,
     );
-    // Sources share no budget/state; I/O overlaps, results keep source order.
+    // Sources share no budget or state, so their file I/O overlaps; results keep source order.
     const collectSource = Effect.fnUntraced(function* (
       source: AgentSessionSource,
       homes: ReadonlyArray<{ homePath: string; providerInstanceId: ProviderInstanceId }>,
@@ -3096,8 +3191,9 @@ export const make = Effect.gen(function* () {
             : yield* discover(home.homePath, home.providerInstanceId, operationBudget),
         );
       }
-      // Unused budget from small homes goes to starved homes in even splits; a no-finish pass
-      // spends it all, so repeats shrink.
+      // Budget that small homes left unused goes to the homes that ran out, which rescan with it.
+      // Each takes an even split of what is still unused; a pass in which no home finishes spends
+      // it all, so every repeat has fewer starved homes.
       let unused =
         MAX_DISCOVERY_OPERATIONS_PER_SOURCE -
         discovered.reduce((total, result) => total + result.operationsUsed, 0);
@@ -3114,7 +3210,8 @@ export const make = Effect.gen(function* () {
           unused -= result.operationsUsed - before;
           if (result.operationsUsed > before) progressed.add(index);
         }
-        // Truncation extra budget cannot lift makes no progress; rescanning would loop.
+        // Truncation that extra budget cannot lift (e.g. a tail-read history
+        // index) makes no progress; rescanning it would loop forever.
         starved = starved.filter((index) => discovered[index]!.truncated && progressed.has(index));
       }
       for (const result of discovered) {
@@ -3206,17 +3303,18 @@ export const make = Effect.gen(function* () {
           : Math.max(existing.lastActiveAtMs, candidate.lastActiveAtMs);
     }
 
-    // Resolve persisted roots too; transcripts may symlink differently to same directory.
+    // Resolve persisted roots too; transcripts may use different symlinks to the same directory.
     const importedProjectsByRoot = new Map<string, (typeof importedProjects)[number]>();
     for (const project of importedProjects) {
-      const projectRoot = resolveExpanded(project.workspaceRoot);
+      const projectRoot = path.resolve(expandHomePath(project.workspaceRoot, homeDir));
       importedProjectsByRoot.set(normalizeProjectPathForComparison(projectRoot), project);
       importedProjectsByRoot.set(yield* directoryIdentity(projectRoot), project);
     }
 
     const candidates: Array<AgentSessionProjectCandidate> = [];
     for (const [key, entry] of merged.entries()) {
-      // Roots trim edge whitespace on wire; only identity match associates unrepresentable paths.
+      // Project roots trim edge whitespace on the wire, so only an identity match can
+      // associate an otherwise unrepresentable path with an existing project.
       const storedPath = entry.path === entry.path.trim();
       const importedProject =
         (storedPath
@@ -3258,7 +3356,7 @@ export const make = Effect.gen(function* () {
     completedSources: ReadonlyArray<AgentSessionImportSource>,
   ) {
     const { roots: explicitRoots } = yield* listProjects();
-    const root = resolveExpanded(workspaceRoot);
+    const root = path.resolve(expandHomePath(workspaceRoot, homeDir));
     const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
     if (
       isExcludedProjectPath(root, explicitRoots) ||
@@ -3270,7 +3368,7 @@ export const make = Effect.gen(function* () {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const cutoffMs = nowMs - RECENT_THREAD_WINDOW_MS;
 
-    // Imports since a truncated collection can free budget for cut-off transcripts.
+    // Imports recorded since a budget-truncated collection can free budget for transcripts it cut off.
     const cached = cachedCandidates;
     let candidates: RawCandidate[];
     if (cached === null || cached.metadataTruncated) {
@@ -3289,7 +3387,7 @@ export const make = Effect.gen(function* () {
       );
     }
 
-    // Linked worktree sessions count toward main checkout; import with it.
+    // The scan counts a linked worktree's sessions toward its main checkout, so import them with it.
     const candidateDirectories = candidates.flatMap((candidate) => {
       const expanded = expandHomePath(candidate.cwd, homeDir);
       return path.isAbsolute(expanded) ? [path.resolve(expanded)] : [];
@@ -3321,7 +3419,7 @@ export const make = Effect.gen(function* () {
         const headPath = path.join(gitDir, "HEAD");
         const head = (yield* readGitFiles([headPath])).get(headPath) ?? "";
         let branch = /^ref: refs\/heads\/(.+)$/.exec(trimAsciiWhitespace(head))?.[1] ?? null;
-        // Reftable HEAD is a placeholder; only Git knows branch.
+        // Reftable repositories keep this placeholder in HEAD, so only Git knows the branch.
         if (branch === ".invalid") {
           const result = yield* processRunner
             .run({
@@ -3377,8 +3475,9 @@ export const make = Effect.gen(function* () {
       completedSources,
       (source) => `${source.providerInstanceId}\0${source.filePath}`,
     );
-    // Previous imported title per session, recent last; stale CLI fallback keeps it over
-    // downgrading unseen /rename.
+    // The title a previous import carried per session, most recent last.
+    // A stale CLI fallback title (summary scan incomplete) keeps this
+    // title instead of downgrading a /rename it could not see.
     const completedTitleBySession = new Map<string, string>();
     for (const source of completedSources) {
       if (source.title !== undefined) {
@@ -3403,7 +3502,7 @@ export const make = Effect.gen(function* () {
           return id === undefined ? [] : [[id, filePath] as const];
         }),
       );
-    // History base may be archived; archived rollouts are bases only, never imported.
+    // A history base may have been archived; archived rollouts are only read as bases, never imported.
     const codexRolloutPath = Effect.fnUntraced(function* (
       providerInstanceId: ProviderInstanceId,
       homePath: string,
@@ -3434,7 +3533,8 @@ export const make = Effect.gen(function* () {
       }
       return archived.get(rolloutId);
     });
-    // Inherited rewind prefixes, oldest first; without all, import rollout alone as before.
+    // Reads the prefixes a rewound rollout inherits, oldest first. Without all of
+    // them the rollout is imported on its own, as before.
     const readCodexHistoryBase = Effect.fn("AgentSessionScanner.readCodexHistoryBase")(function* (
       providerInstanceId: ProviderInstanceId,
       homePath: string,
@@ -3467,7 +3567,7 @@ export const make = Effect.gen(function* () {
         );
         if (inherited === null || inherited === "limit") return inherited;
         historyBytes = inherited.historyBytes;
-        // Rollout's own session_meta names thread; inherited may name fork parent.
+        // The rollout's own session_meta names the thread; inherited ones may name a fork parent.
         prefixes.unshift(inherited.records.filter((record) => record.type !== "session_meta"));
         base = codexHistoryBase(inherited.records);
       }
@@ -3476,22 +3576,25 @@ export const make = Effect.gen(function* () {
     return Stream.fromIteratorSucceed(eligibleTranscripts.values(), 1).pipe(
       Stream.mapEffect(({ candidate, transcript }) =>
         Effect.gen(function* () {
-          // Keep older rollouts for history_base, but spend no import slot on a read thread.
+          // A rewind leaves the older rollouts on disk. Keep them for history_base,
+          // but don't spend another import slot on a thread we've already read.
           if (candidate.source === "codex") {
             const id = codexThreadId(transcript.filePath);
             if (id && importedSessions.has(`${candidate.providerInstanceId}\0${id}`)) {
               return Option.none<AgentSessionRecentThread>();
             }
           }
-          // Try Antigravity copies in preference order; unreadable/empty/no-user copy must not hide
-          // usable older copy.
+          // Antigravity keeps several copies of one conversation. Try them in
+          // preference order: a copy that is unreadable, empty, or holds no
+          // user message must not hide a usable older copy.
           const attempts = [
             { filePath: transcript.filePath, mtimeMs: transcript.mtimeMs },
             ...(transcript.fallbackTranscripts ?? []),
           ];
           let skipped: AgentSessionRecentThread | undefined;
-          // First two copies charge budget once at largest tried; further attempts charge full,
-          // capping read amplification.
+          // The first two copies charge the import budget once, at the
+          // largest copy tried. Further attempts charge in full, so many
+          // large copies cannot amplify reads past the budget.
           let chargedBytes = 0;
           let attemptsRead = 0;
           for (const attempt of attempts) {
@@ -3514,8 +3617,9 @@ export const make = Effect.gen(function* () {
               (source) =>
                 source.provider === candidate.source && sameTranscriptIdentity(source, identity),
             );
-            // Rename changes only summary index: differing index title re-imports; stale CLI
-            // fallback never counts.
+            // An Antigravity rename changes only the summary index, so a
+            // differing index title re-imports for the refresh. A stale
+            // CLI fallback title never counts as a rename.
             const titleChanged =
               candidate.source === "antigravity" &&
               transcript.title !== undefined &&
@@ -3530,8 +3634,9 @@ export const make = Effect.gen(function* () {
                 source: completedSource,
               });
             }
-            // Over-cap copy is newest state; older copy would drop everything past it: limit skip,
-            // not fallback.
+            // A copy over the per-transcript cap is the newest state of the
+            // conversation; importing an older copy would silently drop
+            // everything past it, so this is a limit skip, not a fallback.
             if (identity.size > MAX_IMPORTED_TRANSCRIPT_BYTES) {
               return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
             }
@@ -3542,8 +3647,10 @@ export const make = Effect.gen(function* () {
               charge > bytesRemaining ||
               (isCompressedTranscript(attempt.filePath) && decompressionBudget.bytesRemaining === 0)
             ) {
-              // Newest copy exceeds remaining budget: older smaller copy would drop later history;
-              // limit skip, never fallback.
+              // The newest copy does not fit the remaining budget.
+              // Importing an older, smaller copy instead would silently
+              // drop everything past it, so this is a limit skip, never
+              // a fallback, exactly like the per-transcript size cap.
               return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
             }
             bytesRemaining -= charge;
@@ -3559,7 +3666,7 @@ export const make = Effect.gen(function* () {
               decompressionBudget,
             );
             if (snapshot === "limit") {
-              // Same as size cap: no older-copy fallback.
+              // Same as the size cap above: no older-copy fallback.
               return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
             }
             if (snapshot === null) {
@@ -3585,7 +3692,7 @@ export const make = Effect.gen(function* () {
               !path.isAbsolute(expandedCwd) ||
               !(yield* belongsToRoot(path.resolve(expandedCwd)))
             ) {
-              // All copies share workspace; no fallback can change it.
+              // Every copy shares this workspace, so no fallback can change it.
               return Option.some<AgentSessionRecentThread>({
                 _tag: "Skipped",
                 reason: "outside-project",
@@ -3632,15 +3739,15 @@ export const make = Effect.gen(function* () {
               snapshot.droppedMessageCount,
             );
             if (parsedThread === "empty") {
-              // Undelivered history base may hold conversation.
+              // A history base the read could not deliver may hold the conversation.
               if (candidate.source === "codex" && inheritedRecords === null) {
                 return Option.some<AgentSessionRecentThread>({
                   _tag: "Skipped",
                   reason: historyBase === "limit" ? "limit" : "unreadable",
                 });
               }
-              // Summary listed it, so empty copy is a counted skip once all copies tried, not
-              // silence.
+              // A summary listed this conversation, so an empty copy is a
+              // counted skip once every copy has been tried, not silence.
               skipped =
                 candidate.source === "antigravity"
                   ? { _tag: "Skipped", reason: "nothing-to-import" }
@@ -3651,8 +3758,8 @@ export const make = Effect.gen(function* () {
               skipped = { _tag: "Skipped", reason: "nothing-to-import" };
               continue;
             }
-            // Unusable transcripts cost bytes but no slot: charging one blocks older sessions every
-            // retry (never recorded).
+            // Unusable transcripts still cost bytes, but charging a slot would block older
+            // sessions on every retry because those files are never recorded as imported.
             transcriptsRemaining -= 1;
             let savedTitle: string | undefined;
             if (candidate.source === "codex") {
@@ -3668,8 +3775,9 @@ export const make = Effect.gen(function* () {
               provider: parsedThread.source,
               providerInstanceId: parsedThread.providerInstanceId,
               providerSessionId: parsedThread.providerSessionId,
-              // Title this import carries, to tell source rename from manual T3 rename later.
-              title: savedTitle ?? parsedThread.title,
+              // Antigravity only: the title this import carries, so a later
+              // refresh can tell a source rename from a manual rename in T3.
+              ...(parsedThread.source === "antigravity" ? { title: parsedThread.title } : {}),
             };
             const sessionKey = `${parsedThread.providerInstanceId}\0${parsedThread.providerSessionId}`;
             if (importedSessions.has(sessionKey)) {

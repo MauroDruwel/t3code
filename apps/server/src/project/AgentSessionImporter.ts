@@ -39,15 +39,14 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
 import {
-  AntigravitySessionImportError,
   importAntigravitySessionState,
+  isAntigravitySessionImportError,
 } from "../provider/acp/AntigravitySessionImport.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSessionScanner from "./AgentSessionScanner.ts";
 import * as ProjectService from "./ProjectService.ts";
 
 const IMPORT_EVENT_PREFIX = "agent-session-import:v2";
-const isAntigravitySessionImportError = Schema.is(AntigravitySessionImportError);
 // Keeps each IN (?) query below SQLite's 32,766 bound-parameter limit.
 const THREAD_METADATA_BATCH_SIZE = 10_000;
 const CLAUDE_SESSION_ID_PATTERN =
@@ -237,8 +236,8 @@ const make = Effect.gen(function* () {
     // anything else is a manual rename in T3.
     const previousTitles = new Map<string, string>();
     for (const source of completedSources) {
-      if (source.title === undefined) continue;
-      const key = `${source.providerInstanceId}\0${source.providerSessionId}`;
+      if (source.provider !== "antigravity" || source.title === undefined) continue;
+      const key = `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`;
       previousTitles.set(key, source.title.trim() === "" ? "Untitled thread" : source.title);
     }
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
@@ -293,11 +292,7 @@ const make = Effect.gen(function* () {
           // conversation id, so resume must name that id, not the
           // source store's casing. Other providers' ids are exact.
           const nativeThreadId =
-            thread.source === "pi"
-              ? source.filePath
-              : thread.source === "antigravity"
-                ? (thread.nativeSessionId ?? thread.providerSessionId).toLowerCase()
-                : (thread.nativeSessionId ?? thread.providerSessionId);
+            thread.source === "pi" ? source.filePath : thread.providerSessionId;
           const persistRuntime = runtimes.upsert({
             threadId,
             providerName: driver,
@@ -361,24 +356,32 @@ const make = Effect.gen(function* () {
             const current = yield* threadCommands.withLock(
               threadId,
               Effect.gen(function* () {
-                const finishExisting = Effect.fn("finishExisting")(function* () {
-                  // Already recorded, or runs advanced the native state:
-                  // no copy is pending, so duplicates may record too.
-                  copied = true;
-                  yield* persistRuntime;
-                  yield* runtimes.recordImportedTranscript({ threadId, source });
-                  return "existing" as const;
-                });
-                const finishRefreshed = Effect.fn("finishRefreshed")(function* () {
-                  // No runs: refresh the snapshot with the history, and
-                  // record only once the snapshot matches it.
-                  copied = yield* copyAntigravityState(true);
-                  yield* persistRuntime;
-                  if (copied) {
-                    yield* runtimes.recordImportedTranscript({ threadId, source });
-                  }
-                  return "existing" as const;
-                });
+                let sourceToRecord = source;
+                const finishExisting = Effect.fn("AgentSessionImporter.finishExisting")(
+                  function* () {
+                    // Already recorded, or runs advanced the native state:
+                    // no copy is pending, so duplicates may record too.
+                    copied = true;
+                    yield* persistRuntime;
+                    yield* runtimes.recordImportedTranscript({ threadId, source: sourceToRecord });
+                    return "existing" as const;
+                  },
+                );
+                const finishRefreshed = Effect.fn("AgentSessionImporter.finishRefreshed")(
+                  function* () {
+                    // No runs: refresh the snapshot with the history, and
+                    // record only once the snapshot matches it.
+                    copied = yield* copyAntigravityState(true);
+                    yield* persistRuntime;
+                    if (copied) {
+                      yield* runtimes.recordImportedTranscript({
+                        threadId,
+                        source: sourceToRecord,
+                      });
+                    }
+                    return "existing" as const;
+                  },
+                );
                 const {
                   thread: lockedThread,
                   messages: stored,
@@ -397,17 +400,18 @@ const make = Effect.gen(function* () {
                 // import gave it and no T3 run could have renamed it here.
                 // A manual rename before any run survives.
                 const importedTitle = thread.title.trim() === "" ? "Untitled thread" : thread.title;
+                const previousTitle = previousTitles.get(
+                  `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`,
+                );
                 const titleEvents: ReadonlyArray<OrchestrationV2DomainEvent> =
+                  thread.source === "antigravity" &&
                   runs.length === 0 &&
                   lockedThread.title !== importedTitle &&
-                  previousTitles.get(
-                    `${source.providerInstanceId}\0${source.providerSessionId}`,
-                  ) === lockedThread.title
+                  previousTitle === lockedThread.title
                     ? [
                         {
-                          id: EventId.make(
-                            `${IMPORT_EVENT_PREFIX}:thread:${threadId}:title-refresh`,
-                          ),
+                          // writeAllocated replaces this with an allocated id.
+                          id: EventId.make(`${IMPORT_EVENT_PREFIX}:thread:${threadId}:title`),
                           type: "thread.metadata-updated",
                           threadId,
                           providerInstanceId: thread.providerInstanceId,
@@ -416,6 +420,16 @@ const make = Effect.gen(function* () {
                         },
                       ]
                     : [];
+                // A manual rename must not advance the recorded baseline:
+                // recording the new source title would let the next source
+                // rename overwrite the manual title as if it were imported.
+                if (
+                  thread.source === "antigravity" &&
+                  previousTitle !== undefined &&
+                  lockedThread.title !== previousTitle
+                ) {
+                  sourceToRecord = { ...source, title: previousTitle };
+                }
                 const writeAllocated = Effect.fnUntraced(function* (
                   events: ReadonlyArray<OrchestrationV2DomainEvent>,
                 ) {

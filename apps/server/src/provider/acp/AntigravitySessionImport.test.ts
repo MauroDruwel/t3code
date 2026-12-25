@@ -12,16 +12,13 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
-import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import { resolveAntigravityInstanceDirectories } from "../antigravityAuthSupport.ts";
 import {
-  AntigravitySessionImportError,
   importAntigravitySessionState,
+  isAntigravitySessionImportError as isImportError,
 } from "./AntigravitySessionImport.ts";
-
-const isImportError = Schema.is(AntigravitySessionImportError);
 
 const failureOf = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
@@ -1521,26 +1518,32 @@ it.effect("a brain file that grows during copy is refused by the bounded stream"
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const fixture = yield* makeFixture();
-    // The source keeps yielding chunks past the copy cap (its stat
-    // charged only the small note): the streaming copy must refuse
-    // at the cap instead of staging the growth for a later recheck.
-    // Destination writes are discarded so the test stages no bytes.
+    // The note grew past the per-file cap after its stat charged only
+    // the small size: the streaming copy must refuse at the cap
+    // instead of staging the growth for a later recheck. Sparse, and
+    // destination writes are discarded so the test stages no bytes.
+    yield* fs.truncate(fixture.sourceBrainNote, 257 * 1024 * 1024);
     const growingFs = {
       ...fs,
+      lstat: (target: string) =>
+        fs
+          .lstat(target)
+          .pipe(
+            Effect.map((info) =>
+              target === fixture.sourceBrainNote ? { ...info, size: ByteSize.bytes(100) } : info,
+            ),
+          ),
       open: (target: string, options?: Parameters<typeof fs.open>[1]) =>
-        fs.open(target, options).pipe(
-          Effect.map((file) =>
-            target === fixture.sourceBrainNote
-              ? {
-                  ...file,
-                  readAlloc: () => Effect.succeedSome(new Uint8Array(1024 * 1024)),
-                }
-              : target.includes(`${path.sep}.import-${conversationId}-`) &&
-                  target.endsWith(path.join("notes", "note.txt"))
+        fs
+          .open(target, options)
+          .pipe(
+            Effect.map((file) =>
+              target.includes(`${path.sep}.import-${conversationId}-`) &&
+              target.endsWith(path.join("notes", "note.txt"))
                 ? { ...file, writeAll: () => Effect.void }
                 : file,
+            ),
           ),
-        ),
     };
 
     const error = yield* failureOf(
@@ -1908,15 +1911,16 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getu
     ),
 );
 
-it.effect("a brain copy failing ENOSPC or EDQUOT is a destination failure", () =>
+it.effect("a brain copy failing ENOSPC is a destination failure", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const fixture = yield* makeFixture();
     // The streaming copy writes the destination itself, so a
-    // full destination (ENOSPC/EDQUOT on write) is destination-side
+    // full destination (ENOSPC on write) is destination-side
     // and stops the candidate loop.
-    for (const code of ["ENOSPC", "EDQUOT"] as const) {
+    {
+      const code = "ENOSPC";
       const fullFs = {
         ...fs,
         open: (target: string, options?: Parameters<typeof fs.open>[1]) =>

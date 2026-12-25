@@ -684,8 +684,8 @@ it.effect("re-import refreshes a source rename but keeps a manual rename", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sink = yield* EventSink.EventSinkV2;
-    const sourceRenamed = candidate(CODEX_MODEL_SELECTION, "source-renamed");
-    const manualRenamed = candidate(CODEX_MODEL_SELECTION, "manual-renamed");
+    const sourceRenamed = candidate(CODEX_MODEL_SELECTION, "source-renamed", "antigravity");
+    const manualRenamed = candidate(CODEX_MODEL_SELECTION, "manual-renamed", "antigravity");
     yield* (yield* makeImporter([sourceRenamed, manualRenamed])).run;
 
     const manualThreadId = importId(manualRenamed);
@@ -704,7 +704,7 @@ it.effect("re-import refreshes a source rename but keeps a manual rename", () =>
     });
 
     const continued = [sourceRenamed, manualRenamed].map((first) => {
-      const next = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId);
+      const next = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId, "antigravity");
       next.source.size = 200;
       next.source.mtimeMs = 3;
       next.source.title = "Renamed in source";
@@ -735,13 +735,13 @@ it.effect("re-import keeps a manual rename back to an older imported title", () 
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sink = yield* EventSink.EventSinkV2;
-    const first = candidate(CODEX_MODEL_SELECTION, "renamed-back");
+    const first = candidate(CODEX_MODEL_SELECTION, "renamed-back", "antigravity");
     const threadId = importId(first);
     yield* (yield* makeImporter([first])).run;
 
     // A second copy of the same session carries the source rename, so both
     // titles stay recorded as previously imported.
-    const renamed = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId);
+    const renamed = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId, "antigravity");
     renamed.source.filePath = "/tmp/codex/renamed-back-copy.jsonl";
     renamed.source.size = 200;
     renamed.source.mtimeMs = 3;
@@ -772,7 +772,11 @@ it.effect("re-import keeps a manual rename back to an older imported title", () 
       ],
     });
 
-    const renamedAgain = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId);
+    const renamedAgain = candidate(
+      CODEX_MODEL_SELECTION,
+      first.source.providerSessionId,
+      "antigravity",
+    );
     renamedAgain.source.filePath = renamed.source.filePath;
     renamedAgain.source.size = 300;
     renamedAgain.source.mtimeMs = 4;
