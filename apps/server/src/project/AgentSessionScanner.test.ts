@@ -2900,6 +2900,72 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     }),
   );
 
+  it.effect("the newest store summary title wins, not the first store scanned", () =>
+    Effect.gen(function* () {
+      const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-newest-title-home-");
+      const summaryOnlyId = "12121212-1212-4121-8121-121212121212";
+      const copyTitleId = "34343434-3434-4343-8343-343434343434";
+      // Both titles live in the first-scanned store with an old summary
+      // database and in a later store whose database is newer. Neither
+      // summary-only copy has a transcript in its title stores; the
+      // other conversation's transcript copy carries the old title.
+      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+        [summaryOnlyId, "Old store title", JSON.stringify([workspaceUri]), null],
+        [copyTitleId, "Old copy title", JSON.stringify([workspaceUri]), null],
+      ]);
+      yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
+        [summaryOnlyId, "New store title", JSON.stringify([workspaceUri]), null],
+        [copyTitleId, "Renamed in newer store", JSON.stringify([workspaceUri]), null],
+      ]);
+      for (const [store, mtimeMs] of [
+        ["antigravity", nowMs - 3_000],
+        ["antigravity-ide", nowMs - 1_000],
+      ] as const) {
+        const seconds = mtimeMs / 1000;
+        yield* fs.utimes(
+          path.join(geminiHome, store, "conversation_summaries.db"),
+          seconds,
+          seconds,
+        );
+      }
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-cli",
+        conversationId: summaryOnlyId,
+        contents: antigravityTranscript("First prompt", "First reply"),
+        mtimeMs: nowMs - 2_000,
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: copyTitleId,
+        contents: antigravityTranscript("Copy prompt", "Copy reply"),
+        mtimeMs: nowMs - 2_000,
+      });
+      yield* writeTranscript({
+        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+        contents:
+          encodeTranscriptRecord({
+            conversationId: summaryOnlyId,
+            workspace,
+            display: "First prompt",
+          }) + "\n",
+        mtimeMs: nowMs,
+      });
+      const threads = yield* runRecentThreads({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+      expect(
+        Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
+      ).toEqual({
+        [summaryOnlyId]: "New store title",
+        [copyTitleId]: "Renamed in newer store",
+      });
+    }),
+  );
+
   it.effect("keeps the earliest CLI conversationId casing for the transcript lookup", () =>
     Effect.gen(function* () {
       const { path, nowMs, homeDir, workspace, geminiHome } = yield* makeAntigravityFixture(

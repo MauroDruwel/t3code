@@ -113,19 +113,22 @@ export function createTranscriptJsonReader(
         64 + ("value" in token && typeof token.value === "string" ? token.value.length * 2 : 0),
       ) === false
     ) {
+      const valueWasTruncated = valueTruncated;
       dropped = true;
       value = "";
       valueTruncated = true;
-      // A budget drop inside a selected top-level string value loses that
-      // field: its remaining chunks are only tracked under the dropped
-      // cap, and valueTruncated keeps the partial value unreported.
+      // A budget drop inside a selected top-level string loses that
+      // field, except at endString: selectToken already reported the
+      // complete value, unless it was truncated and never reported.
       const parent = stack[0];
       if (
         selectedValue &&
         stack.length === 1 &&
         typeof parent?.key === "string" &&
         !parent.keyTruncated &&
-        (token.name === "startString" || token.name === "stringChunk" || token.name === "endString")
+        (token.name === "startString" ||
+          token.name === "stringChunk" ||
+          (token.name === "endString" && valueWasTruncated))
       ) {
         options?.onTopLevelStringDropped?.(parent.key);
       }
