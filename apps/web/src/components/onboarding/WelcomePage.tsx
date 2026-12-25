@@ -930,7 +930,7 @@ function AgentsSection({
               offerChatGptAccount={false}
               onCreated={(_instanceId, driver) => {
                 void refreshProviders({ environmentId, input: {} });
-                // A new Claude Code, Codex, or Pi instance can bring more history to import.
+                // A new Claude Code, Codex, Pi, or Antigravity instance can bring more history to import.
                 if (isImportSource(driver)) onImportSourceEnabled();
               }}
             />

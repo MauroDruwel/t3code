@@ -301,7 +301,6 @@ interface AgentSessionTranscriptMetadata {
   readonly fallbackSessionId: string;
   readonly lastActiveAtMs: number;
   readonly initialTitle?: string | undefined;
-  readonly nativeSessionId?: string | undefined;
 }
 
 export interface AgentSessionThreadMessage {
@@ -314,7 +313,6 @@ export interface AgentSessionThread {
   readonly source: AgentSessionSource;
   readonly providerInstanceId: ProviderInstanceId;
   readonly providerSessionId: string;
-  readonly nativeSessionId?: string | undefined;
   readonly title: string;
   readonly model: string | null;
   readonly createdAt: string;
@@ -368,7 +366,6 @@ interface RawCandidate {
     readonly projectRoots?: ReadonlyArray<string> | undefined;
     readonly cwd?: string | undefined;
     readonly sessionId?: string | undefined;
-    readonly nativeSessionId?: string | undefined;
     readonly title?: string | undefined;
     readonly titleMayBeStale?: boolean | undefined;
     readonly fallbackTranscripts?: ReadonlyArray<TranscriptFallback> | undefined;
@@ -389,7 +386,6 @@ interface TranscriptCandidate {
   readonly projectRoots?: ReadonlyArray<string> | undefined;
   readonly cwd?: string | undefined;
   readonly sessionId?: string | undefined;
-  readonly nativeSessionId?: string | undefined;
   readonly title?: string | undefined;
   // The title is a CLI first-prompt fallback read while a summary database
   // scan failed or overflowed, so a /rename title may exist that this scan
@@ -1040,9 +1036,6 @@ function parseAgentSessionRecords(
     source: input.source,
     providerInstanceId: input.providerInstanceId,
     providerSessionId,
-    ...(input.source === "antigravity" && input.nativeSessionId !== undefined
-      ? { nativeSessionId: input.nativeSessionId }
-      : {}),
     title:
       claudeFields.customTitle ?? title ?? derivedTitle ?? bareCommandTitle ?? "Imported thread",
     model,
@@ -2422,7 +2415,7 @@ export const make = Effect.gen(function* () {
   // A workspace recorded in a summary database or history file is
   // untrusted input: a UNC path (\\server\share, \\?\, \\.\) would make
   // the existence checks below reach out to a network share on Windows.
-  const isUncPath = (value: string): boolean => value.startsWith("\\") || value.startsWith("//");
+  const isUncPath = (value: string): boolean => /^[\\/]{2}/.test(value);
 
   const parseFileUriPath = (uri: string): string | null => {
     const normalized = uri.trim();
@@ -2466,10 +2459,6 @@ export const make = Effect.gen(function* () {
     >();
     const transcripts: Array<TranscriptCandidate> = [];
     const seenPaths = new Map<string, number>();
-    // Transcripts whose title came from a summary database. A summary title
-    // reflects /rename, so it beats a history title for the same file.
-    const summaryTitlePaths = new Set<string>();
-
     interface AntigravityEntry {
       readonly storeDir: string;
       readonly conversationId: string;
@@ -2494,10 +2483,13 @@ export const make = Effect.gen(function* () {
         truncated = true;
         return;
       }
+      operationsRemaining -= 2;
+      const found = yield* resolveAntigravityTranscriptPath(storeDir, conversationId);
+      if (found === null) return;
       let cwd = cwdCandidates[0]!;
       if (cwdCandidates.length > 1) {
         for (const candidate of cwdCandidates) {
-          if (operationsRemaining <= 2) {
+          if (operationsRemaining <= 0) {
             // The remaining candidates went unchecked, so this workspace is a guess.
             truncated = true;
             break;
@@ -2509,9 +2501,6 @@ export const make = Effect.gen(function* () {
           }
         }
       }
-      operationsRemaining -= 2;
-      const found = yield* resolveAntigravityTranscriptPath(storeDir, conversationId);
-      if (found === null) return;
       const seenIndex = seenPaths.get(found.filePath);
       if (seenIndex !== undefined) {
         // Listed twice (summary database and history.jsonl): a summary title
@@ -2519,13 +2508,8 @@ export const make = Effect.gen(function* () {
         // missing first one when it exists.
         const existing = transcripts[seenIndex]!;
         let merged = existing;
-        if (
-          title !== undefined &&
-          (merged.title === undefined ||
-            (entry.titleFromSummary && !summaryTitlePaths.has(found.filePath)))
-        ) {
+        if (title !== undefined && (merged.title === undefined || entry.titleFromSummary)) {
           merged = { ...merged, title };
-          if (entry.titleFromSummary) summaryTitlePaths.add(found.filePath);
         }
         if (cwd !== existing.cwd) {
           if (operationsRemaining >= 2) {
@@ -2539,9 +2523,6 @@ export const make = Effect.gen(function* () {
         return;
       }
       seenPaths.set(found.filePath, transcripts.length);
-      if (title !== undefined && entry.titleFromSummary) {
-        summaryTitlePaths.add(found.filePath);
-      }
       transcripts.push({
         filePath: found.filePath,
         mtimeMs: Option.match(found.stats.mtime, {
@@ -2553,7 +2534,6 @@ export const make = Effect.gen(function* () {
         identity: transcriptIdentity(found.filePath, found.stats),
         cwd,
         sessionId: conversationId.toLowerCase(),
-        nativeSessionId: conversationId,
         ...(title ? { title } : {}),
         ...(found.fallback === undefined ? {} : { fallbackTranscripts: [found.fallback] }),
       });
@@ -2608,7 +2588,9 @@ export const make = Effect.gen(function* () {
                 "substr(workspace_uris, 1, 8192) AS workspace_uris, " +
                 "length(workspace_uris) AS workspace_uris_length, " +
                 "substr(parent_conversation_id, 1, 64) AS parent_conversation_id " +
-                "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?",
+                "FROM conversation_summaries " +
+                "WHERE parent_conversation_id IS NULL OR trim(parent_conversation_id) = '' " +
+                "ORDER BY rowid DESC LIMIT ?",
             );
             for (const row of statement.iterate(entryCap + 1)) {
               // The row past the cap only proves overflow; it is not kept.
@@ -2647,10 +2629,24 @@ export const make = Effect.gen(function* () {
         truncated = true;
         summaryScanIncomplete = true;
       }
-      const databaseMtimeMs = Option.match(dbStats.value.mtime, {
-        onNone: () => 0,
-        onSome: (mtime) => mtime.getTime(),
-      });
+      // A /rename in WAL mode lands in the -wal file until checkpoint, so
+      // the store's recency is the newer of the two mtimes. It stays a
+      // store-wide heuristic, not per-row proof of rename order.
+      const walStat = yield* statChecked(`${dbPath}-wal`);
+      const walMtimeMs =
+        !walStat.failed && Option.isSome(walStat.info)
+          ? Option.match(walStat.info.value.mtime, {
+              onNone: () => 0,
+              onSome: (mtime) => mtime.getTime(),
+            })
+          : 0;
+      const databaseMtimeMs = Math.max(
+        Option.match(dbStats.value.mtime, {
+          onNone: () => 0,
+          onSome: (mtime) => mtime.getTime(),
+        }),
+        walMtimeMs,
+      );
       const queue: Array<AntigravityEntry> = [];
       for (const rawRow of summaryRead.rows) {
         const decodedRow = decodeAntigravitySummaryRow(rawRow);
@@ -2728,7 +2724,9 @@ export const make = Effect.gen(function* () {
       const contents = yield* Effect.scoped(
         Effect.gen(function* () {
           const file = yield* fileSystem.open(historyPath, { flag: "r" });
-          const size = Number((yield* file.stat).size);
+          const openedStat = yield* file.stat;
+          if (openedStat.type !== "File") return "";
+          const size = Number(openedStat.size);
           const start = Math.max(0, size - MAX_CODEX_SESSION_INDEX_BYTES - 1);
           if (start > 0) {
             truncated = true;
@@ -2764,7 +2762,12 @@ export const make = Effect.gen(function* () {
         const cwd =
           parseFileUriPath(workspace) ??
           (workspace.toLowerCase().startsWith("file://") || isUncPath(workspace) ? "" : workspace);
-        if (conversationId.length === 0 || cwd.length === 0 || cwd.length > 8192) continue;
+        if (
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conversationId) ||
+          cwd.length === 0 ||
+          cwd.length > 8192
+        )
+          continue;
         // Slash commands are not prompts; the first real prompt titles it.
         // Trim after the grapheme cut, like summary titles, or the stored
         // trimmed title would look renamed on every scan.
@@ -2852,7 +2855,6 @@ export const make = Effect.gen(function* () {
     for (const copies of copiesByConversationId.values()) {
       const ordered = copies.toSorted(
         (left, right) =>
-          Number(right.identity.size > 0) - Number(left.identity.size > 0) ||
           right.mtimeMs - left.mtimeMs ||
           Number(path.basename(right.filePath) === "transcript_full.jsonl") -
             Number(path.basename(left.filePath) === "transcript_full.jsonl"),
@@ -2878,9 +2880,6 @@ export const make = Effect.gen(function* () {
           summaryTitleMtimeMs = candidateMtimeMs;
         }
       }
-      summaryTitle ??= ordered.find(
-        (copy) => copy.title !== undefined && summaryTitlePaths.has(copy.filePath),
-      )?.title;
       const title =
         summaryTitle ?? winner.title ?? ordered.find((copy) => copy.title !== undefined)?.title;
       // An incomplete summary scan may hide a /rename in any store, so
@@ -3709,7 +3708,6 @@ export const make = Effect.gen(function* () {
                         `${candidate.providerInstanceId}\0${transcript.sessionId.toLowerCase()}`,
                       ) ?? transcript.title)
                     : transcript.title,
-                nativeSessionId: transcript.nativeSessionId,
               },
               inheritedRecords === null
                 ? snapshot.records
@@ -3754,9 +3752,9 @@ export const make = Effect.gen(function* () {
               provider: parsedThread.source,
               providerInstanceId: parsedThread.providerInstanceId,
               providerSessionId: parsedThread.providerSessionId,
-              // The title this import carries, so a later refresh can tell
-              // a source rename from a manual rename in T3.
-              title: savedTitle ?? parsedThread.title,
+              // Antigravity only: the title this import carries, so a later
+              // refresh can tell a source rename from a manual rename in T3.
+              ...(parsedThread.source === "antigravity" ? { title: parsedThread.title } : {}),
             };
             const sessionKey = `${parsedThread.providerInstanceId}\0${parsedThread.providerSessionId}`;
             if (importedSessions.has(sessionKey)) {

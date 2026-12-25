@@ -230,8 +230,8 @@ const make = Effect.gen(function* () {
     // anything else is a manual rename in T3.
     const previousTitles = new Map<string, string>();
     for (const source of completedSources) {
-      if (source.title === undefined) continue;
-      const key = `${source.providerInstanceId}\0${source.providerSessionId}`;
+      if (source.provider !== "antigravity" || source.title === undefined) continue;
+      const key = `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`;
       previousTitles.set(key, source.title.trim() === "" ? "Untitled thread" : source.title);
     }
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
@@ -278,14 +278,8 @@ const make = Effect.gen(function* () {
           }
           const driver = ProviderDriverKind.make(thread.source);
           // Pi resumes by session file path; its session UUID only names the thread.
-          // Antigravity ids are case-insensitive: resume references use
-          // the lowercased id, like the provider session id. Others exact.
           const nativeThreadId =
-            thread.source === "pi"
-              ? source.filePath
-              : thread.source === "antigravity"
-                ? (thread.nativeSessionId ?? thread.providerSessionId).toLowerCase()
-                : (thread.nativeSessionId ?? thread.providerSessionId);
+            thread.source === "pi" ? source.filePath : thread.providerSessionId;
           const persistRuntime = runtimes.upsert({
             threadId,
             providerName: driver,
@@ -342,17 +336,18 @@ const make = Effect.gen(function* () {
                 // import gave it and no T3 run could have renamed it here.
                 // A manual rename before any run survives.
                 const importedTitle = thread.title.trim() === "" ? "Untitled thread" : thread.title;
+                const previousTitle = previousTitles.get(
+                  `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`,
+                );
                 const titleEvents: ReadonlyArray<OrchestrationV2DomainEvent> =
+                  thread.source === "antigravity" &&
                   runs.length === 0 &&
                   lockedThread.title !== importedTitle &&
-                  previousTitles.get(
-                    `${source.providerInstanceId}\0${source.providerSessionId}`,
-                  ) === lockedThread.title
+                  previousTitle === lockedThread.title
                     ? [
                         {
-                          id: EventId.make(
-                            `${IMPORT_EVENT_PREFIX}:thread:${threadId}:title-refresh`,
-                          ),
+                          // writeAllocated replaces this with an allocated id.
+                          id: EventId.make(`${IMPORT_EVENT_PREFIX}:thread:${threadId}:title`),
                           type: "thread.metadata-updated",
                           threadId,
                           providerInstanceId: thread.providerInstanceId,
@@ -361,6 +356,15 @@ const make = Effect.gen(function* () {
                         },
                       ]
                     : [];
+                // A manual rename must not advance the recorded baseline:
+                // recording the new source title would let the next source
+                // rename overwrite the manual title as if it were imported.
+                const recordedSource =
+                  thread.source === "antigravity" &&
+                  previousTitle !== undefined &&
+                  lockedThread.title !== previousTitle
+                    ? { ...source, title: previousTitle }
+                    : source;
                 const writeAllocated = Effect.fnUntraced(function* (
                   events: ReadonlyArray<OrchestrationV2DomainEvent>,
                 ) {
@@ -376,7 +380,7 @@ const make = Effect.gen(function* () {
                 if (changed.length === 0 && stored.length === thread.messages.length) {
                   if (titleEvents.length > 0) yield* writeAllocated(titleEvents);
                   yield* persistRuntime;
-                  yield* runtimes.recordImportedTranscript({ threadId, source });
+                  yield* runtimes.recordImportedTranscript({ threadId, source: recordedSource });
                   return "imported" as const;
                 }
                 if (runs.length > 0) {
@@ -412,7 +416,7 @@ const make = Effect.gen(function* () {
                 // Import event ids name a message slot, and a slot's later revisions need their own.
                 yield* writeAllocated(events);
                 yield* persistRuntime;
-                yield* runtimes.recordImportedTranscript({ threadId, source });
+                yield* runtimes.recordImportedTranscript({ threadId, source: recordedSource });
                 return "imported" as const;
               }),
             );

@@ -163,6 +163,20 @@ const runRecentThreads = (input: ScannerTestInput & { readonly workspaceRoot: st
     ),
   );
 
+const runAntigravityOutcomes = (
+  input: ScannerTestInput,
+  workspace: string,
+  homeDir: string,
+  completed: ReadonlyArray<AgentSessionImportSource>,
+) =>
+  Effect.gen(function* () {
+    const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+    return Array.from(yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect));
+  }).pipe(
+    Effect.provide(layerScannerTest(input)),
+    Effect.provideService(HostProcess.HomeDirectory, homeDir),
+  );
+
 const makeTempDir = Effect.fn("AgentSessionScanner.test.makeTempDir")(function* (prefix: string) {
   const fileSystem = yield* FileSystem.FileSystem;
   return yield* fileSystem.makeTempDirectoryScoped({ prefix });
@@ -1631,7 +1645,6 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       expect(threads).toHaveLength(1);
       expect(threads[0]).toMatchObject({
         providerSessionId: lowerId,
-        nativeSessionId: upperId,
         title: "Preserved title",
         messages: [
           { role: "user", text: "antigravity-acp" },
@@ -2079,15 +2092,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
         const input = antigravityInput(path, homeDir, geminiHome);
         const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
-          Effect.gen(function* () {
-            const scanner = yield* AgentSessionScanner.AgentSessionScanner;
-            return Array.from(
-              yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
-            );
-          }).pipe(
-            Effect.provide(layerScannerTest(input)),
-            Effect.provideService(HostProcess.HomeDirectory, homeDir),
-          );
+          runAntigravityOutcomes(input, workspace, homeDir, completed);
 
         const first = yield* runOutcomes([]);
         expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
@@ -2165,15 +2170,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
         const input = antigravityInput(path, homeDir, geminiHome);
         const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
-          Effect.gen(function* () {
-            const scanner = yield* AgentSessionScanner.AgentSessionScanner;
-            return Array.from(
-              yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
-            );
-          }).pipe(
-            Effect.provide(layerScannerTest(input)),
-            Effect.provideService(HostProcess.HomeDirectory, homeDir),
-          );
+          runAntigravityOutcomes(input, workspace, homeDir, completed);
 
         const first = yield* runOutcomes([]);
         expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Current renamed" } }]);
@@ -2477,7 +2474,6 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
       expect(scanResult.candidates.map((candidate) => candidate.path)).toEqual([workspace]);
       expect(threads.map((thread) => thread.providerSessionId)).toEqual([conversationId]);
-      expect(threads[0]?.nativeSessionId).toBe(conversationId);
     }),
   );
 
@@ -2642,15 +2638,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
         const input = antigravityInput(path, homeDir, geminiHome);
         const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
-          Effect.gen(function* () {
-            const scanner = yield* AgentSessionScanner.AgentSessionScanner;
-            return Array.from(
-              yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
-            );
-          }).pipe(
-            Effect.provide(layerScannerTest(input)),
-            Effect.provideService(HostProcess.HomeDirectory, homeDir),
-          );
+          runAntigravityOutcomes(input, workspace, homeDir, completed);
 
         const first = yield* runOutcomes([]);
         expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
@@ -2722,15 +2710,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
         const input = antigravityInput(path, homeDir, geminiHome);
         const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
-          Effect.gen(function* () {
-            const scanner = yield* AgentSessionScanner.AgentSessionScanner;
-            return Array.from(
-              yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
-            );
-          }).pipe(
-            Effect.provide(layerScannerTest(input)),
-            Effect.provideService(HostProcess.HomeDirectory, homeDir),
-          );
+          runAntigravityOutcomes(input, workspace, homeDir, completed);
 
         const first = yield* runOutcomes([]);
         expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
@@ -2784,15 +2764,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       });
       const input = antigravityInput(path, homeDir, geminiHome);
       const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
-        Effect.gen(function* () {
-          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
-          return Array.from(
-            yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
-          );
-        }).pipe(
-          Effect.provide(layerScannerTest(input)),
-          Effect.provideService(HostProcess.HomeDirectory, homeDir),
-        );
+        runAntigravityOutcomes(input, workspace, homeDir, completed);
       const first = yield* runOutcomes([]);
       expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
       const completed = first.flatMap((outcome) =>
@@ -2847,15 +2819,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       });
       const input = antigravityInput(path, homeDir, geminiHome);
       const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
-        Effect.gen(function* () {
-          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
-          return Array.from(
-            yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
-          );
-        }).pipe(
-          Effect.provide(layerScannerTest(input)),
-          Effect.provideService(HostProcess.HomeDirectory, homeDir),
-        );
+        runAntigravityOutcomes(input, workspace, homeDir, completed);
       const first = yield* runOutcomes([]);
       expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "First prompt" } }]);
       const completed = first.flatMap((outcome) =>
@@ -3054,7 +3018,6 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       expect(threads).toHaveLength(1);
       expect(threads[0]).toMatchObject({
         providerSessionId: upperId.toLowerCase(),
-        nativeSessionId: upperId,
         title: "Cased prompt",
       });
     }),
