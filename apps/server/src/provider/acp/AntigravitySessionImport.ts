@@ -25,16 +25,18 @@ const TRANSCRIPT_FILE_NAMES = new Set(["transcript.jsonl", "transcript_full.json
 const SessionMetadata = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
 const decodeSessionMetadata = Schema.decodeUnknownOption(SessionMetadata);
 const encodeSessionMetadata = Schema.encodeSync(SessionMetadata);
-// Bounds on one native copy (database, metadata, brain); over-budget refuses permanently, history
-// still imports.
+// Bounds on one native-state copy (database, metadata, brain together).
+// Over-budget state is refused permanently; history still imports.
 const ANTIGRAVITY_NATIVE_COPY_MAX_BYTES = 512 * 1024 * 1024;
 const MAX_NATIVE_COPY_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_NATIVE_COPY_ENTRIES = 10_000;
 const MAX_NATIVE_COPY_DEPTH = 32;
-// Never read/stage an unbounded .meta to rewrite its cwd.
+// The .meta sidecar is a small JSON object; never read an unbounded one
+// into memory to rewrite its cwd, and never stage one above this size.
 const MAX_METADATA_READ_BYTES = 1024 * 1024;
-// A preferred database still missing this long after its transcript changed will not appear;
-// waiting would retry a deterministic refusal forever.
+// A preferred copy whose database is still missing this long after its
+// transcript last changed will not gain one; waiting longer would retry
+// a deterministic fallback refusal forever.
 const PREFERRED_MISSING_DATABASE_WAIT_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface NativeCopyBudget {
@@ -49,7 +51,7 @@ const chargeNativeCopy = (
   budget.bytesRemaining -= input.bytes;
   budget.entriesRemaining -= input.entries ?? 0;
   if (input.bytes > MAX_NATIVE_COPY_FILE_BYTES || budget.bytesRemaining < 0) {
-    return refuseSizeBudget(input.path);
+    return refuse("Antigravity session state exceeds the native copy size budget", input.path);
   }
   if (budget.entriesRemaining < 0) {
     return refuse("Antigravity session state exceeds the native copy entry budget", input.path);
@@ -62,10 +64,13 @@ export class AntigravitySessionImportError extends Schema.TaggedError<Antigravit
   {
     detail: Schema.String,
     path: Schema.String,
-    /** True: retry later. False: deterministic refusal. */
+    /** True: leave unrecorded and retry later. False: deterministic refusal. */
     retryable: Schema.Boolean,
-    /** Which side refused; destination refusals are identical for every copy, so the candidate loop
-     * stops. */
+    /**
+     * Which side refused. A destination refusal (profile symlink,
+     * non-file destination leaf) is the same for every source copy, so
+     * the candidate loop stops instead of staging each copy into it.
+     */
     side: Schema.Literals(["source", "destination"]),
     cause: Schema.optional(Schema.Defect()),
   },
@@ -90,17 +95,13 @@ const importError = (
     ...(cause === undefined ? {} : { cause }),
   });
 
+/** Deterministic refusal unless `retryable`: history imports, copy does not retry. */
 const refuse = (
   detail: string,
   path: string,
   retryable = false,
   side: "source" | "destination" = "source",
 ) => Effect.fail(importError(detail, path, retryable, undefined, side));
-
-const refuseSizeBudget = (path: string) =>
-  refuse("Antigravity session state exceeds the native copy size budget", path);
-const refuseProfileSymlink = (path: string) =>
-  refuse("Refusing Antigravity profile symbolic link", path, false, "destination");
 
 const isImportError = Schema.is(AntigravitySessionImportError);
 
@@ -109,7 +110,9 @@ const toImportError = (cause: unknown, path: string) =>
     ? cause
     : importError("Could not copy the Antigravity session state", path, true, cause);
 
-// Tag failures by owning side so a destination failure stops the candidate loop.
+// Tag a filesystem failure with the side that owns the path, so a
+// destination failure stops the candidate loop instead of staging
+// every source copy into the same broken destination.
 const tagPlatformError =
   (side: "source" | "destination", target: string) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -121,8 +124,10 @@ const tagPlatformError =
       ),
     );
 
-// Bounded streaming copy: reads tag source, writes destination (ENOSPC/EDQUOT stops the loop); one
-// extra byte proves overflow, never written.
+// Single-pass bounded streaming copy: reads tag source-side,
+// writes destination-side (ENOSPC/EDQUOT stops the candidate
+// loop), and at most maxBytes are staged; one extra byte is
+// read only to prove overflow, never written.
 const copyFileWithSide = Effect.fnUntraced(function* (from: string, to: string, maxBytes: number) {
   const fs = yield* FileSystem.FileSystem;
   yield* Effect.scoped(
@@ -139,7 +144,10 @@ const copyFileWithSide = Effect.fnUntraced(function* (from: string, to: string, 
         if (Option.isNone(chunk) || chunk.value.byteLength === 0) break;
         copied += chunk.value.byteLength;
         if (copied > maxBytes) {
-          return yield* refuseSizeBudget(from);
+          return yield* refuse(
+            "Antigravity session state exceeds the native copy size budget",
+            from,
+          );
         }
         yield* destination.writeAll(chunk.value).pipe(tagPlatformError("destination", to));
       }
@@ -147,8 +155,9 @@ const copyFileWithSide = Effect.fnUntraced(function* (from: string, to: string, 
   );
 });
 
-// Bounded .meta read (cap+1, undefined = over): the charging stat can race a growing source. Bytes
-// stay exact.
+// Bounded .meta read: the stat that charged the sidecar can race a
+// growing source, so read at most cap+1 bytes (undefined = over) and
+// drop it instead of staging an unbounded copy. Bytes stay exact.
 const readMetadataBounded = Effect.fnUntraced(function* (source: string) {
   const fs = yield* FileSystem.FileSystem;
   return yield* Effect.scoped(
@@ -174,30 +183,33 @@ const readMetadataBounded = Effect.fnUntraced(function* (source: string) {
   ).pipe(tagPlatformError("source", source));
 });
 
-const optionalInfo = <E extends PlatformError.PlatformError>(
-  info: Effect.Effect<FileSystem.File.Info, E>,
-) =>
-  info.pipe(
+const lstatOptional = Effect.fnUntraced(function* (target: string) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* fs.lstat(target).pipe(
     Effect.asSome,
     Effect.catchIf(
       (error) => error.reason._tag === "NotFound",
       () => Effect.succeedNone,
     ),
   );
-
-const lstatOptional = Effect.fnUntraced(function* (target: string) {
-  const fs = yield* FileSystem.FileSystem;
-  return yield* optionalInfo(fs.lstat(target));
 });
 
-// Follows links: charge the file actually read, not the link.
+// Follows symbolic links: source sizes must charge the file a copy or
+// backup will actually read, not the link itself.
 const statOptional = Effect.fnUntraced(function* (target: string) {
   const fs = yield* FileSystem.FileSystem;
-  return yield* optionalInfo(fs.stat(target));
+  return yield* fs.stat(target).pipe(
+    Effect.asSome,
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeedNone,
+    ),
+  );
 });
 
-// Trust model: source is the user's profile (links followed); destination/brain refuse links.
-// Same-user races are bounded by staged rechecks.
+// Trust model: the source store is the user's own profile, so source
+// paths follow links; destination and brain entries refuse them. A
+// same-user writer racing checks is bounded by staged size rechecks.
 const existingPath = Effect.fnUntraced(function* (input: {
   readonly root: string;
   readonly segments: ReadonlyArray<string>;
@@ -220,8 +232,8 @@ const existingPath = Effect.fnUntraced(function* (input: {
   return Option.some(target);
 });
 
-// POSIX modes only; Windows ACLs are left to the profile defaults. Failures tag destination.
-const chmodPrivateFn = Effect.fn("AntigravitySessionImport.chmodPrivate")(function* (
+// POSIX modes only; Windows ACLs are left to the profile defaults.
+const chmodPrivate = Effect.fn("AntigravitySessionImport.chmodPrivate")(function* (
   target: string,
   mode: number,
 ) {
@@ -231,8 +243,6 @@ const chmodPrivateFn = Effect.fn("AntigravitySessionImport.chmodPrivate")(functi
   const info = yield* fs.lstat(target);
   if ((info.mode & 0o777) !== mode) yield* fs.chmod(target, mode);
 });
-const chmodPrivate = (target: string, mode: number) =>
-  chmodPrivateFn(target, mode).pipe(tagPlatformError("destination", target));
 
 const ensureDirectoryPath = Effect.fnUntraced(function* (input: {
   readonly root: string;
@@ -261,11 +271,16 @@ const ensureDirectoryPath = Effect.fnUntraced(function* (input: {
           "destination",
         );
       }
-      yield* chmodPrivate(current, 0o700);
+      yield* chmodPrivate(current, 0o700).pipe(tagPlatformError("destination", current));
       continue;
     }
     if (info.value.type === "SymbolicLink") {
-      return yield* refuseProfileSymlink(current);
+      return yield* refuse(
+        "Refusing Antigravity profile symbolic link",
+        current,
+        false,
+        "destination",
+      );
     }
     if (info.value.type !== "Directory") {
       return yield* refuse(
@@ -275,7 +290,8 @@ const ensureDirectoryPath = Effect.fnUntraced(function* (input: {
         "destination",
       );
     }
-    yield* chmodPrivate(current, 0o700);
+    // mkdir mode leaves existing directories unchanged; tighten them too.
+    yield* chmodPrivate(current, 0o700).pipe(tagPlatformError("destination", current));
   }
   return current;
 });
@@ -336,13 +352,14 @@ const resolveSourceStore = Effect.fnUntraced(function* (input: {
   return { storeDirectory, conversationId: sourceConversationId };
 });
 
-// Existing installable destination paths; annotations excluded (refresh keeps them, alone they are
-// partial).
+// The installable destination paths that already exist. Annotations are left out: a refresh keeps them, and their
+// presence alone is only a partial session (see below).
 const destinationSessionPaths = Effect.fnUntraced(function* (
   profileRoot: string,
   conversationIdInput: string,
 ) {
-  // Destination names are lowercased; source reads keep source casing.
+  // Destination names are always the lowercased id, whatever casing
+  // the source store or caller used; source reads keep source casing.
   const conversationId = conversationIdInput.toLowerCase();
   const paths: Array<string> = [];
   for (const suffix of CONVERSATION_DATABASE_SUFFIXES) {
@@ -364,8 +381,10 @@ const destinationSessionPaths = Effect.fnUntraced(function* (
   return paths;
 });
 
-// Resumable = non-empty database, plus brain if source has one; 0-byte is a placeholder to replace.
-// `.meta` not required (newer runtimes use database URIs).
+// Resumable = non-empty database present, plus brain when the source has
+// one. Anything less is partial and a copy must complete it: a 0-byte
+// database is a placeholder a copy must replace, not a snapshot. `.meta`
+// is not required: newer runtimes write none and use database URIs.
 const hasCompleteDestinationSession = Effect.fn(
   "AntigravitySessionImport.hasCompleteDestinationSession",
 )(function* (input: {
@@ -396,8 +415,10 @@ const hasCompleteDestinationSession = Effect.fn(
   return Option.isSome(brain);
 });
 
-// Never follow/replace through a destination link, even broken (stat reads it missing, install
-// would retry forever); checked before any completeness shortcut.
+// Destination leaves are never followed or replaced through a link,
+// including a broken one (which stat would report as missing and the
+// install would then fail on, retryably, forever). Checked before any
+// completeness shortcut can accept a linked snapshot as resumable.
 const refuseDestinationSymlinks = Effect.fnUntraced(function* (
   profileRoot: string,
   conversationIdInput: string,
@@ -413,13 +434,19 @@ const refuseDestinationSymlinks = Effect.fnUntraced(function* (
   for (const leaf of leaves) {
     const info = yield* lstatOptional(leaf).pipe(tagPlatformError("destination", leaf));
     if (Option.isSome(info) && info.value.type === "SymbolicLink") {
-      return yield* refuseProfileSymlink(leaf);
+      return yield* refuse(
+        "Refusing Antigravity profile symbolic link",
+        leaf,
+        false,
+        "destination",
+      );
     }
   }
 });
 
-// Crash recovery: restore `previous-*` only all-or-nothing, sweep superseded staging, keep the rest
-// warned. Copy lock held.
+// Crash recovery for staging left mid-install: restore `previous-*`
+// only all-or-nothing (live database, targets, sidecars absent),
+// sweep superseded staging, keep the rest with a warning. Copy lock.
 const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
   readonly acpDirectory: string;
   readonly conversationsDirectory: string;
@@ -431,8 +458,9 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
   const conversationId = input.conversationId.toLowerCase();
   const liveDatabase = path.join(input.conversationsDirectory, `${conversationId}.db`);
   const liveBrain = path.join(input.brainDirectory, conversationId);
-  // Previous names may carry an older caller's id casing; match case-insensitively, restore
-  // lowercased.
+  // Previous entries were named after the destination leaves, whose
+  // conversation id case may be an older caller's; match
+  // case-insensitively and restore to the lowercased destination.
   const destinationFor = (name: string): string | undefined => {
     const normalized = name.toLowerCase();
     if (normalized === conversationId) return liveBrain;
@@ -443,8 +471,9 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
       ? undefined
       : path.join(input.conversationsDirectory, `${conversationId}${suffix}`);
   };
-  // Staging uses the lowercased id so all casings sweep together; match older staging
-  // case-insensitively.
+  // Staging is named with the lowercased id (see the temp directory
+  // below) so every casing of the same conversation sweeps the same
+  // staging; match case-insensitively for staging left before that.
   const stagingPrefix = `.import-${conversationId}-`;
   const stale: Array<{
     readonly directory: string;
@@ -475,7 +504,9 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
       }),
     });
   }
-  // Oldest first (earliest crash holds the original); name breaks mtime ties.
+  // Oldest first: the earliest crash holds the snapshot a later
+  // staging directory's previous copy was moved aside from. Name
+  // breaks mtime ties so directory order never decides.
   stale.sort(
     (left, right) =>
       left.mtimeMs - right.mtimeMs ||
@@ -510,15 +541,16 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
         tagPlatformError("destination", liveDatabase),
       );
       if (Option.isNone(live)) {
-        // All-or-nothing: restoring beside live brain/WAL/.meta mixes snapshots; partial restore
-        // strands the rest.
+        // All-or-nothing: restoring beside a live brain, WAL, or
+        // metadata sidecar would mix two snapshots, and a partial
+        // restore would strand the rest in staging.
         const targets = previous.map(({ to }) => to);
         const sidecars = CONVERSATION_DATABASE_SUFFIXES.filter((suffix) => suffix !== ".db").map(
           (suffix) => path.join(input.conversationsDirectory, `${conversationId}${suffix}`),
         );
         let blocked = preserve || new Set(targets).size !== targets.length;
-        // A live brain blocks even with no previous brain piece: restoring beside it mixes
-        // snapshots.
+        // A live brain blocks too, even when the previous snapshot has
+        // no brain piece: restoring beside it would mix snapshots.
         for (const target of new Set([...targets, ...sidecars, liveBrain])) {
           const targetInfo = yield* lstatOptional(target).pipe(
             tagPlatformError("destination", target),
@@ -540,7 +572,9 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
               ),
             );
             if (!renamed) {
-              // Roll restored pieces back so the snapshot stays all-or-nothing; preserve staging.
+              // Roll the restored pieces back into staging so the
+              // previous snapshot stays all-or-nothing for a later
+              // sweep, and preserve the staging directory.
               preserve = true;
               for (const done of restored.toReversed()) {
                 yield* fs
@@ -560,8 +594,9 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
           }
         }
       } else {
-        // Live database supersedes previous, unless a piece is missing/empty/wrong type and
-        // previous may be the only usable copy.
+        // A live database supersedes the previous copy, unless a
+        // piece is missing, empty, or the wrong type: the previous
+        // copy may be the only usable one, so keep that staging.
         const brain = yield* lstatOptional(liveBrain).pipe(
           tagPlatformError("destination", liveBrain),
         );
@@ -600,8 +635,10 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
   }
 });
 
-// SQLITE_CORRUPT/NOTADB (low byte = primary code) never heal: refuse deterministically, history
-// imports. Busy/locked/I/O retry.
+// SQLITE_CORRUPT and SQLITE_NOTADB (extended codes: low byte is the
+// primary code) fail the same way on every retry, so a corrupt or
+// non-SQLite source database refuses deterministically and history
+// imports without native state. Busy/locked/I/O stay retryable.
 const sqliteErrcode = (cause: unknown): number | undefined =>
   cause instanceof Error && "errcode" in cause && typeof cause.errcode === "number"
     ? cause.errcode
@@ -612,8 +649,9 @@ const isDamagedDatabase = (cause: unknown): boolean => {
   return errcode !== undefined && [11, 26].includes(errcode & 0xff);
 };
 
-// Source read is forced pre-backup, so FULL/READONLY/CANTOPEN in backup name destination; only
-// write-side IOERR codes do.
+// The source read is forced before backup, so FULL, READONLY, and
+// CANTOPEN during backup name the destination. Only write-side
+// IOERR extended codes count as destination; the rest is source.
 const isDestinationBackupError = (cause: unknown): boolean => {
   const errcode = sqliteErrcode(cause);
   if (errcode === undefined) return false;
@@ -622,43 +660,47 @@ const isDestinationBackupError = (cause: unknown): boolean => {
   return primary === 10 && [778, 1034, 1290, 1546, 2570].includes(errcode);
 };
 
-const backupError = (cause: unknown, path: string, side: "source" | "destination") =>
-  importError(
-    isDamagedDatabase(cause)
-      ? "Antigravity conversation database is corrupt or not a SQLite database"
-      : "Could not back up the Antigravity conversation database",
-    path,
-    !isDamagedDatabase(cause),
-    cause,
-    side,
-  );
-
 const backupConversationDatabase = Effect.fnUntraced(function* (input: {
   readonly source: string;
   readonly destination: string;
 }) {
   yield* Effect.tryPromise({
     try: async () => {
-      // Outer finally so a failed source read cannot leak the handle.
+      // Outer finally: a failure forcing the source read below must
+      // not leak the opened database handle.
       let sourceDatabase: NodeSqlite.DatabaseSync | undefined;
       try {
-        // Opening the source is a source failure whatever its code (CANTOPEN = source file).
+        // Opening the source is a source failure whatever its code: a
+        // CANTOPEN here is the source file, not the destination.
         try {
           sourceDatabase = new NodeSqlite.DatabaseSync(input.source, { readOnly: true });
           sourceDatabase.exec("PRAGMA busy_timeout = 1000");
-          // Force source read/WAL recovery here: read-only WAL fails source-tagged, not as backup
-          // destination READONLY/CANTOPEN.
+          // Force the source read (WAL recovery included) inside this
+          // source-tagged try: a read-only WAL source fails here, not
+          // during backup where READONLY/CANTOPEN would name destination.
           sourceDatabase.prepare("SELECT count(*) FROM sqlite_master").get();
         } catch (cause) {
-          throw backupError(cause, input.source, "source");
+          throw importError(
+            isDamagedDatabase(cause)
+              ? "Antigravity conversation database is corrupt or not a SQLite database"
+              : "Could not back up the Antigravity conversation database",
+            input.source,
+            !isDamagedDatabase(cause),
+            cause,
+            "source",
+          );
         }
         try {
           await NodeSqlite.backup(sourceDatabase, input.destination);
         } catch (cause) {
           const destination = !isDamagedDatabase(cause) && isDestinationBackupError(cause);
-          throw backupError(
-            cause,
+          throw importError(
+            isDamagedDatabase(cause)
+              ? "Antigravity conversation database is corrupt or not a SQLite database"
+              : "Could not back up the Antigravity conversation database",
             destination ? input.destination : input.source,
+            !isDamagedDatabase(cause),
+            cause,
             destination ? "destination" : "source",
           );
         }
@@ -685,8 +727,9 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  // Charge directories when queued so the queue stays within budget; brain root is level 1/32,
-  // depth 32 refuses pre-queue.
+  // Charge directories when queued, not popped, so the pending queue
+  // never exceeds the entry budget. The brain root is level 1 of 32,
+  // so depth 31 fits and depth 32 refuses before queueing.
   yield* chargeNativeCopy(input.budget, { bytes: 0, entries: 1, path: input.source });
   const pending: Array<{
     readonly source: string;
@@ -698,7 +741,9 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
     yield* fs
       .makeDirectory(current.destination, { mode: 0o700 })
       .pipe(tagPlatformError("destination", current.destination));
-    yield* chmodPrivate(current.destination, 0o700);
+    yield* chmodPrivate(current.destination, 0o700).pipe(
+      tagPlatformError("destination", current.destination),
+    );
     const entries = yield* fs
       .readDirectoryEntries(current.source)
       .pipe(tagPlatformError("source", current.source));
@@ -726,31 +771,40 @@ const copyBrainDirectory = Effect.fnUntraced(function* (input: {
         yield* chargeNativeCopy(input.budget, { bytes: 0, entries: 1, path: from });
         pending.push({ source: from, destination: to, depth });
       } else if (info.type === "File") {
-        // Charge size pre-copy so over-budget trees abort into cleanup, not fill the profile.
+        // Charge the source size before copying, so an over-budget tree
+        // aborts into the staging cleanup instead of filling the profile.
         const chargedBytes = Number(info.size);
         yield* chargeNativeCopy(input.budget, {
           bytes: chargedBytes,
           entries: 1,
           path: from,
         });
-        // Cap stream at per-file limit and budget beyond the charged size.
+        // Cap the stream at the per-file limit and at what the
+        // remaining budget can still cover beyond the charged size.
         yield* copyFileWithSide(
           from,
           to,
           Math.min(MAX_NATIVE_COPY_FILE_BYTES, chargedBytes + input.budget.bytesRemaining),
         );
-        // Charge staged growth (recheck also catches post-copy changes) to stay in budget.
+        // Charge any staged growth the stream allowed (the recheck
+        // also guards a staged file changed after the copy) so the
+        // installed snapshot stays within budget.
         const stagedBytes = Number(
           (yield* fs.stat(to).pipe(tagPlatformError("destination", to))).size,
         );
-        if (stagedBytes > MAX_NATIVE_COPY_FILE_BYTES) return yield* refuseSizeBudget(from);
+        if (stagedBytes > MAX_NATIVE_COPY_FILE_BYTES) {
+          return yield* refuse(
+            "Antigravity session state exceeds the native copy size budget",
+            from,
+          );
+        }
         if (stagedBytes > chargedBytes) {
           yield* chargeNativeCopy(input.budget, {
             bytes: stagedBytes - chargedBytes,
             path: from,
           });
         }
-        yield* chmodPrivate(to, 0o600);
+        yield* chmodPrivate(to, 0o600).pipe(tagPlatformError("destination", to));
       } else {
         return yield* refuse("Refusing unsupported Antigravity session entry", from);
       }
@@ -767,8 +821,12 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
     readonly sourceFilePaths?: ReadonlyArray<string> | undefined;
     /** Resume workspace; the staged `.meta` cwd is rewritten to it. */
     readonly destinationCwd?: string | undefined;
-    /** Replace destination snapshot; only the importer sets this, only for run-less refresh, so
-     * T3-advanced state is never overwritten. */
+    /**
+     * Replace an existing destination snapshot with the source one. Only the
+     * importer sets this, and only for a thread without runs whose imported
+     * history is being refreshed, so native state that advanced through T3
+     * turns is never overwritten.
+     */
     readonly refreshExisting?: boolean | undefined;
   }) {
     const fs = yield* FileSystem.FileSystem;
@@ -776,11 +834,13 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
     if (!ANTIGRAVITY_SESSION_ID_PATTERN.test(input.conversationId)) {
       return yield* refuse("Antigravity conversation id is not a UUID", input.sourceFilePath);
     }
-    // Installed names lowercased; source reads keep source casing.
+    // Installed names are always lowercased; only source reads keep
+    // the source store's casing (candidate.conversationId below).
     const destinationId = input.conversationId.toLowerCase();
 
-    // Every store copy with a database is a candidate in preference order; an uncopyable copy must
-    // not hide a usable one.
+    // Every store copy with a native database is a candidate, in the
+    // scanner's preference order: a copy that cannot be copied must not
+    // hide a usable one in another store.
     interface SourceCandidate {
       readonly storeDirectory: string;
       readonly conversationId: string;
@@ -788,8 +848,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
     }
     const candidates: Array<SourceCandidate> = [];
     const collectionFailures: Array<AntigravitySessionImportError> = [];
-    // Only the preferred copy's missing database is worth waiting for, while recent; fallbacks must
-    // not mask a permanent refusal.
+    // Only the preferred copy's missing database is worth waiting for,
+    // and only while its transcript is recent (see the wait bound
+    // above): a fallback without one must not mask a permanent refusal.
     let preferredMissingDatabase = false;
     let preferredMissingDatabasePath: string | undefined;
     for (const [index, sourceFilePath] of (
@@ -819,8 +880,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
             transcriptStat._tag === "Success" ? transcriptStat.success.mtime : Option.none();
           const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
           if (
-            // Vanished preferred transcript gains no database: waiting masks a deterministic
-            // refusal. Other stat failures stay retryable.
+            // A vanished preferred transcript will not gain a
+            // database either: waiting on it would stay pending
+            // forever and mask a deterministic fallback refusal.
+            // Other stat failures stay retryable pending.
             (transcriptStat._tag === "Failure" &&
               transcriptStat.failure.reason._tag === "NotFound") ||
             (Option.isSome(transcriptMtimeMs) &&
@@ -885,8 +948,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       segments: [...acpSegments, "brain"],
     });
     yield* refuseDestinationSymlinks(profileRoot, destinationId);
-    // Crash recovery runs even with no copyable source (store deleted post-crash); restoring must
-    // not wait for a candidate.
+    // Crash recovery runs even when no source copy can be copied
+    // (for example the source store was deleted after a crash left
+    // the previous snapshot in staging): once the profile is
+    // resolved, restoring it must not wait for a usable candidate.
     yield* sweepStaleImportStaging({
       acpDirectory,
       conversationsDirectory,
@@ -897,7 +962,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       if (preferredMissingDatabase || collectionFailures.some((failure) => failure.retryable)) {
         return false;
       }
-      // No copy can ever copy: deterministic, importer records history only.
+      // No copy can ever be copied (layout/id mismatch in every store,
+      // or the preferred database never appeared): deterministic, so
+      // the importer records history only.
       return yield* (
         collectionFailures[0] ??
         (preferredMissingDatabasePath === undefined
@@ -913,8 +980,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
     }
 
     const attemptCopy = Effect.fnUntraced(function* (candidate: SourceCandidate) {
-      // Complete destination wins before source validation/charging/refusal; database+brain always
-      // complete, database alone only if source has no brain.
+      // A complete destination wins before the source is validated,
+      // charged, or refused (empty, over-budget, corrupt). Database
+      // plus brain is complete whatever the source has; a database
+      // alone is complete only when the source has no brain.
       if (
         input.refreshExisting !== true &&
         (yield* hasCompleteDestinationSession({
@@ -941,8 +1010,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       ) {
         return true;
       }
-      // Sidecars sit beside the real database, so a symlinked database validates/charges those.
-      // Non-file refuses; -shm checked, not charged (backup excludes it).
+      // SQLite reads sidecars beside the real database file, so a symlinked
+      // database validates and charges those, not ones beside the link.
+      // Validation only here: a non-file sidecar refuses permanently, and
+      // -shm is checked but not charged (the backup does not fold it in).
       const databasePath = yield* fs
         .realPath(candidate.databasePath)
         .pipe(tagPlatformError("source", candidate.databasePath));
@@ -958,13 +1029,15 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         segments: ["conversations", `${candidate.conversationId}.meta`],
         kind: "file",
       });
-      // Charge database (WAL/journal folded in) and stageable .meta pre-staging; brain charges as
-      // it copies.
+      // Charge the database (with WAL/journal, folded in by the backup)
+      // and a stageable metadata sidecar before staging; the brain is
+      // charged as it copies.
       const budget: NativeCopyBudget = {
         bytesRemaining: ANTIGRAVITY_NATIVE_COPY_MAX_BYTES,
         entriesRemaining: MAX_NATIVE_COPY_ENTRIES,
       };
-      // stat, not lstat: charge the file actually read.
+      // stat, not lstat: a symlinked database/metadata charges the file
+      // the backup/copy will actually read.
       const databaseFileBytes = Number(
         (yield* fs.stat(databasePath).pipe(tagPlatformError("source", databasePath))).size,
       );
@@ -975,8 +1048,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         );
         if (Option.isSome(sidecar)) databaseBytes += Number(sidecar.value.size);
       }
-      // 0-byte database: retryable refusal, never opened (SQLite would delete its WAL unread) nor
-      // grafted; retry after checkpoint.
+      // A 0-byte database is a retryable empty refusal, WAL beside
+      // it or not: never opened here (SQLite would delete that WAL
+      // unread) and never grafted/recovered in staging; a later
+      // import retries once the runtime checkpoints it.
       if (databaseFileBytes === 0) {
         return yield* refuse(
           "Antigravity conversation database is empty",
@@ -989,8 +1064,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         entries: 1,
         path: candidate.databasePath,
       });
-      // Charge only a stageable .meta: oversized is dropped and must not spend budget or trip the
-      // per-file cap.
+      // `.meta` is dispensable and only staged at or below the read
+      // cap, so charge only a stageable sidecar: an oversized one is
+      // dropped below and must not spend the budget or trip the
+      // per-file cap and kill the whole copy.
       let metadataBytes = 0;
       if (Option.isSome(sourceMetadata)) {
         metadataBytes = Number(
@@ -1009,8 +1086,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
 
       return yield* Effect.scoped(
         Effect.gen(function* () {
-          // Explicit finalizer: if rollback fails, staging must survive for the next sweep, not be
-          // cleaned up as the only copy.
+          // Explicit finalizer, not makeTempDirectoryScoped: if rolling
+          // the previous snapshot back fails, staging must survive so
+          // the next sweep can recover its `previous-*` pieces instead
+          // of the cleanup deleting the only copy.
           let preserveStaging = false;
           const stagingDirectory = yield* fs
             .makeTempDirectory({
@@ -1033,12 +1112,16 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
                   ),
                 ),
           );
-          yield* chmodPrivate(stagingDirectory, 0o700);
+          yield* chmodPrivate(stagingDirectory, 0o700).pipe(
+            tagPlatformError("destination", stagingDirectory),
+          );
           const stagedConversationsDirectory = path.join(stagingDirectory, "conversations");
           yield* fs
             .makeDirectory(stagedConversationsDirectory, { recursive: true, mode: 0o700 })
             .pipe(tagPlatformError("destination", stagedConversationsDirectory));
-          yield* chmodPrivate(stagedConversationsDirectory, 0o700);
+          yield* chmodPrivate(stagedConversationsDirectory, 0o700).pipe(
+            tagPlatformError("destination", stagedConversationsDirectory),
+          );
           const stagedDatabase = path.join(stagedConversationsDirectory, `${destinationId}.db`);
           yield* backupConversationDatabase({
             source: databasePath,
@@ -1049,8 +1132,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
               .remove(`${stagedDatabase}${suffix}`, { force: true })
               .pipe(tagPlatformError("destination", `${stagedDatabase}${suffix}`));
           }
-          // Backup can outgrow charged size (WAL checkpoint): recheck caps, charge growth/refund
-          // shrinkage before brain copies.
+          // The backup can outgrow the charged source size (a WAL checkpoint
+          // rewrites pages): recheck the caps, then charge the growth (or
+          // refund shrinkage) so the brain spends only what remains.
           const stagedDatabaseBytes = Number(
             (yield* fs.stat(stagedDatabase).pipe(tagPlatformError("destination", stagedDatabase)))
               .size,
@@ -1067,26 +1151,38 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
             stagedDatabaseBytes > MAX_NATIVE_COPY_FILE_BYTES ||
             backupGrowth > budget.bytesRemaining
           ) {
-            return yield* refuseSizeBudget(candidate.databasePath);
+            return yield* refuse(
+              "Antigravity session state exceeds the native copy size budget",
+              candidate.databasePath,
+            );
           }
           budget.bytesRemaining -= backupGrowth;
-          yield* chmodPrivate(stagedDatabase, 0o600);
+          yield* chmodPrivate(stagedDatabase, 0o600).pipe(
+            tagPlatformError("destination", stagedDatabase),
+          );
           let stagedMetadata: string | undefined;
-          // Never synthesize .meta: fabricated { cwd } shadows the database workspace check without
-          // moving its URIs.
+          // An absent or dropped `.meta` is not synthesized: a fabricated
+          // { cwd } sidecar would shadow the database workspace check
+          // without moving its recorded URIs, so a no-meta session from
+          // another workspace still cannot resume in destinationCwd.
           if (Option.isSome(sourceMetadata)) {
             const target = path.join(stagedConversationsDirectory, `${destinationId}.meta`);
             if (metadataBytes > MAX_METADATA_READ_BYTES) {
-              // Too large to stage/rewrite: drop like an unparsable sidecar; database URIs decide.
+              // Too large to stage or read for a cwd rewrite; drop it
+              // like an unparsable sidecar and let the database URIs
+              // decide.
             } else {
-              // Bounded read: source can grow post-stat; unbounded copy stages it all before the
-              // recheck can drop it.
+              // Bounded read in both branches: the source can grow
+              // after its stat, and an unbounded copy would stage it
+              // all before the size recheck below could drop it.
               const contents = yield* readMetadataBounded(sourceMetadata.value);
               if (contents !== undefined && input.destinationCwd === undefined) {
                 yield* fs.writeFile(target, contents).pipe(tagPlatformError("destination", target));
                 stagedMetadata = target;
               } else if (contents !== undefined) {
-                // Rewrite cwd, keep other fields; non-object sidecar drops, database URIs decide.
+                // Rewrite the recorded cwd, keeping other fields. A
+                // sidecar that is not a JSON object is dropped;
+                // database URIs decide instead.
                 const parsed = decodeSessionMetadata(new TextDecoder().decode(contents));
                 if (Option.isSome(parsed)) {
                   yield* fs
@@ -1102,8 +1198,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
               }
             }
             if (stagedMetadata !== undefined) {
-              // Recheck staged size: past cap drops (copied or rewritten); growth within cap
-              // charges budget.
+              // Recheck the staged size: past the read cap it is
+              // dropped, copied or cwd-rewritten alike; growth within
+              // the cap charges the budget.
               const stagedMetadataBytes = Number(
                 (yield* fs
                   .stat(stagedMetadata)
@@ -1114,8 +1211,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
                 stagedMetadataBytes > MAX_METADATA_READ_BYTES ||
                 metadataGrowth > budget.bytesRemaining
               ) {
-                // Past cap or uncoverable growth: drop the dispensable sidecar, do not refuse the
-                // copy.
+                // Past the read cap, or growth the budget cannot cover:
+                // the sidecar is dispensable, so drop it instead of
+                // refusing the whole copy for its delta.
                 yield* fs
                   .remove(stagedMetadata, { force: true })
                   .pipe(tagPlatformError("destination", stagedMetadata));
@@ -1127,18 +1225,21 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
                     path: sourceMetadata.value,
                   });
                 }
-                yield* chmodPrivate(stagedMetadata, 0o600);
+                yield* chmodPrivate(stagedMetadata, 0o600).pipe(
+                  tagPlatformError("destination", stagedMetadata),
+                );
               }
             }
           }
           let stagedBrain: string | undefined;
           if (Option.isSome(sourceBrain)) {
-            const stagedBrainDirectory = path.join(stagingDirectory, "brain");
             yield* fs
-              .makeDirectory(stagedBrainDirectory, { mode: 0o700 })
-              .pipe(tagPlatformError("destination", stagedBrainDirectory));
-            yield* chmodPrivate(stagedBrainDirectory, 0o700);
-            stagedBrain = path.join(stagedBrainDirectory, destinationId);
+              .makeDirectory(path.join(stagingDirectory, "brain"), { mode: 0o700 })
+              .pipe(tagPlatformError("destination", path.join(stagingDirectory, "brain")));
+            yield* chmodPrivate(path.join(stagingDirectory, "brain"), 0o700).pipe(
+              tagPlatformError("destination", path.join(stagingDirectory, "brain")),
+            );
+            stagedBrain = path.join(stagingDirectory, "brain", destinationId);
             yield* copyBrainDirectory({
               source: sourceBrain.value,
               destination: stagedBrain,
@@ -1146,8 +1247,8 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
             });
           }
           const existingPaths = yield* destinationSessionPaths(profileRoot, destinationId);
-          // Recheck post-staging: a complete snapshot that appeared wins; partial is completed by
-          // install.
+          // Recheck after staging: a complete snapshot that appeared while
+          // copying wins; a partial one is completed by this install.
           if (
             input.refreshExisting !== true &&
             (yield* hasCompleteDestinationSession({
@@ -1166,22 +1267,32 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
               : path.join(conversationsDirectory, `${destinationId}.meta`);
           const finalBrain =
             stagedBrain === undefined ? undefined : path.join(brainDirectory, destinationId);
-          // Move previous aside, install; failure removes partials and restores previous, success
-          // cleanup deletes it incl. stale sidecars.
+          // Rename the previous snapshot aside into staging, then install.
+          // A failed install removes its partial files and renames the
+          // previous snapshot back; on success staging cleanup deletes it,
+          // including stale sidecars the new snapshot does not replace.
           const createdPaths: Array<string> = [];
           const movedAside: Array<{ readonly from: string; readonly to: string }> = [];
           const install = Effect.uninterruptible(
             Effect.gen(function* () {
-              // Re-check all destination leaves pre-move: a link appearing during copy must refuse,
-              // not be replaced through.
+              // Re-check every destination leaf, including ones that
+              // did not exist when staging started: a link that
+              // appeared while copying must refuse the install before
+              // anything is moved aside, not be replaced through.
               yield* refuseDestinationSymlinks(profileRoot, destinationId);
-              // Check every destination path before touching any; never move/delete through a link.
+              // Never move or delete through a symbolic link; check every
+              // destination path before touching any of them.
               for (const destinationPath of existingPaths) {
                 const info = yield* fs
                   .lstat(destinationPath)
                   .pipe(tagPlatformError("destination", destinationPath));
                 if (info.type === "SymbolicLink") {
-                  return yield* refuseProfileSymlink(destinationPath);
+                  return yield* refuse(
+                    "Refusing Antigravity profile symbolic link",
+                    destinationPath,
+                    false,
+                    "destination",
+                  );
                 }
               }
               for (const [index, destinationPath] of existingPaths.entries()) {
@@ -1225,8 +1336,10 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
                   );
                 }
                 if (removeFailed) {
-                  // Partial install is live: restoring previous beside it mixes snapshots; keep it
-                  // in preserved staging.
+                  // A partial install is still live, so restoring the
+                  // previous snapshot beside it would mix snapshots.
+                  // Keep the previous copy in preserved staging for
+                  // the next sweep instead.
                   preserveStaging = true;
                   return;
                 }
@@ -1246,7 +1359,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
                   else restoreFailed = true;
                 }
                 if (restoreFailed) {
-                  // Move restored pieces back and preserve staging so previous stays recoverable.
+                  // Keep the whole previous snapshot recoverable:
+                  // move restored pieces back into staging and
+                  // preserve it for the next sweep.
                   preserveStaging = true;
                   for (const entry of restored.toReversed()) {
                     yield* fs
@@ -1263,7 +1378,8 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
                 }
               }),
             ),
-            // Keep the path the failing install rename actually named.
+            // Install renames touch only destination/staging paths;
+            // keep the path the failing rename actually named.
             Effect.catchIf(PlatformError.isPlatformError, (cause) =>
               Effect.fail(
                 importError(
@@ -1289,7 +1405,8 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       const result = yield* attemptCopy(candidate).pipe(Effect.result);
       if (result._tag === "Success") return result.success;
       const failure = toImportError(result.failure, candidate.databasePath);
-      // Destination refusal is identical per candidate; staging another copy cannot help.
+      // A destination-side refusal is identical for every candidate:
+      // staging another copy into the same destination cannot help.
       if (failure.side === "destination") return yield* failure;
       attemptFailures.push(failure);
     }
@@ -1304,16 +1421,20 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
 
 type AntigravitySessionImportInput = Parameters<typeof importAntigravitySessionStateUnlocked>[0];
 
-// Same conversation serializes, others parallel; importer thread lock (bounded) keeps turns from
-// advancing mid-install. One lock for all.
+// Concurrent imports of one conversation serialize; others copy in
+// parallel. The importer also holds its thread lock across the copy
+// (bounded above), so dispatch waits: that keeps a T3 turn from
+// advancing the snapshot mid-install. One lock for all importers.
 const nativeCopyLock = Effect.runSync(KeyedLock.make<string>());
 
 export const importAntigravitySessionState = (input: AntigravitySessionImportInput) =>
   nativeCopyLock.withLock(
     `${input.stateDir}\0${input.providerInstanceId}\0${input.conversationId.toLowerCase()}`,
     importAntigravitySessionStateUnlocked(input).pipe(
-      // Untagged filesystem failures are outside the candidate loop (profile setup): destination
-      // tag is safer, it stops the loop.
+      // Filesystem failures are transient or fixable: typed, retryable.
+      // Anything untagged reaching here is outside the candidate loop
+      // (profile resolution and setup), so destination is the safer
+      // tag: it stops instead of staging every copy into it.
       Effect.catchIf(PlatformError.isPlatformError, (cause) =>
         Effect.fail(
           importError(
