@@ -1578,9 +1578,8 @@ export const hasAntigravityDestinationSnapshot = Effect.fn("hasAntigravityDestin
         );
         if (info.state !== "ok") return "unknown" as const;
         if (Option.isNone(info.value)) continue;
-        if (info.value.value.type === "SymbolicLink") return "unknown" as const;
+        if (info.value.value.type !== "File") return "unknown" as const;
         if (suffix === ".db") {
-          if (info.value.value.type !== "File") return "unknown" as const;
           hasDatabase = Number(info.value.value.size) > 0;
         }
       }
@@ -1594,7 +1593,7 @@ export const hasAntigravityDestinationSnapshot = Effect.fn("hasAntigravityDestin
       if (sessionBrainInfo.state !== "ok") return "unknown" as const;
       if (
         Option.isSome(sessionBrainInfo.value) &&
-        sessionBrainInfo.value.value.type === "SymbolicLink"
+        sessionBrainInfo.value.value.type !== "Directory"
       ) {
         return "unknown" as const;
       }

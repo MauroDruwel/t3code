@@ -626,6 +626,20 @@ testCase(
           expect(yield* checkUnknown()).toBe("unknown");
           yield* fixture.fs.remove(linkPath, { force: true });
         }
+        for (const dirPath of [
+          fixture.destinationMetadata,
+          `${fixture.destinationDatabase}-wal`,
+        ] as const) {
+          yield* fixture.fs.remove(dirPath, { recursive: true, force: true });
+          yield* fixture.fs.makeDirectory(dirPath, { recursive: true });
+          expect(yield* checkUnknown()).toBe("unknown");
+          yield* fixture.fs.remove(dirPath, { recursive: true, force: true });
+        }
+        yield* fixture.fs.remove(fixture.destinationBrain, { recursive: true, force: true });
+        yield* fixture.fs.makeDirectory(brainDir, { recursive: true });
+        yield* fixture.fs.writeFileString(fixture.destinationBrain, "not a directory");
+        expect(yield* checkUnknown()).toBe("unknown");
+        yield* fixture.fs.remove(fixture.destinationBrain, { force: true });
         const savedBrain = fixture.path.join(fixture.root, "saved-brain-dir");
         yield* fixture.fs.rename(brainDir, savedBrain);
         yield* fixture.fs.symlink(externalBrainDir, brainDir);

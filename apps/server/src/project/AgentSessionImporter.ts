@@ -417,7 +417,6 @@ const make = Effect.gen(function* () {
               threadId,
               Effect.gen(function* () {
                 let sourceToRecord = source;
-                let copiedSourceToRecord = source;
                 let refusedSourceToRecord = source;
                 const writeAllocated = Effect.fnUntraced(function* (
                   events: ReadonlyArray<OrchestrationV2DomainEvent>,
@@ -464,10 +463,7 @@ const make = Effect.gen(function* () {
                     yield* persistRuntime;
                     if (applyTitleAndBaseline) {
                       if (titleEv.length > 0) yield* writeAllocated(titleEv);
-                      yield* recordImportedSource(
-                        threadId,
-                        copyResult === "copied" ? copiedSourceToRecord : sourceToRecord,
-                      );
+                      yield* recordImportedSource(threadId, sourceToRecord);
                     } else if (copyResult === "refused") {
                       yield* recordImportedSource(threadId, refusedSourceToRecord);
                     }
@@ -498,7 +494,7 @@ const make = Effect.gen(function* () {
                   thread.source === "antigravity" &&
                   runs.length === 0 &&
                   lockedThread.title !== importedTitle &&
-                  previousTitle === lockedThread.title &&
+                  (previousTitle === undefined || previousTitle === lockedThread.title) &&
                   previousSource?.seenTitle !== importedTitle
                     ? [
                         {
@@ -529,7 +525,6 @@ const make = Effect.gen(function* () {
                       title: titleEvents.length > 0 ? importedTitle : previousTitle,
                       seenTitle: importedTitle,
                     };
-                    copiedSourceToRecord = sourceToRecord;
                     refusedSourceToRecord = {
                       ...source,
                       title: previousTitle,
@@ -541,9 +536,15 @@ const make = Effect.gen(function* () {
                       ...sourceWithoutTitle,
                       seenTitle: importedTitle,
                     };
-                    if (previousSource !== undefined) {
-                      sourceToRecord = refusedSourceToRecord;
-                    }
+                    sourceToRecord =
+                      titleEvents.length > 0 ||
+                      (runs.length === 0 && lockedThread.title === importedTitle)
+                        ? {
+                            ...source,
+                            title: importedTitle,
+                            seenTitle: importedTitle,
+                          }
+                        : refusedSourceToRecord;
                   }
                 }
                 if (changed.length === 0 && stored.length === thread.messages.length) {

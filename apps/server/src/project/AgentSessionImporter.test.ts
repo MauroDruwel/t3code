@@ -2387,6 +2387,9 @@ it.effect(
       };
       expect(yield* fixture.runImport(recovered)).toEqual({ importedCount: 0, skippedCount: 0 });
       expect(yield* fixture.readDestinationState).toBe("recovered snapshot");
+      expect((yield* projections.getThreadRecords(fixture.threadId, [])).thread.title).toBe(
+        "Recovered title",
+      );
       const afterRecovery =
         (
           (yield* runtimeOf(fixture.threadId))?.runtimePayload as {
@@ -2394,5 +2397,113 @@ it.effect(
           }
         )?.importedTranscripts ?? [];
       expect(afterRecovery.at(-1)?.title).toBe("Recovered title");
+      expect(afterRecovery.at(-1)?.seenTitle).toBe("Recovered title");
+
+      // Subsequent renames keep working because thread title and baseline stay aligned.
+      const renamedAfterRecovery = {
+        ...recovered,
+        source: { ...recovered.source, title: "After recovery rename" },
+        thread: { ...recovered.thread, title: "After recovery rename" },
+      };
+      expect(yield* fixture.runImport(renamedAfterRecovery)).toEqual({
+        importedCount: 0,
+        skippedCount: 0,
+      });
+      expect((yield* projections.getThreadRecords(fixture.threadId, [])).thread.title).toBe(
+        "After recovery rename",
+      );
+      const afterRename =
+        (
+          (yield* runtimeOf(fixture.threadId))?.runtimePayload as {
+            importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+          }
+        )?.importedTranscripts ?? [];
+      expect(afterRename.at(-1)?.title).toBe("After recovery rename");
+      expect(afterRename.at(-1)?.seenTitle).toBe("After recovery rename");
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "a creation retry with a changed source title keeps thread title and baseline aligned",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      const copiedFixture = yield* makeAntigravityImportFixture({ withDatabase: false });
+      expect(yield* copiedFixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+      yield* copiedFixture.writeSourceState("late snapshot");
+      const retried = {
+        ...copiedFixture.antigravityCandidate,
+        source: { ...copiedFixture.antigravityCandidate.source, title: "Retried title" },
+        thread: { ...copiedFixture.antigravityCandidate.thread, title: "Retried title" },
+      };
+      expect(yield* copiedFixture.runImport(retried)).toEqual({
+        importedCount: 0,
+        skippedCount: 0,
+      });
+      expect(yield* copiedFixture.readDestinationState).toBe("late snapshot");
+      expect((yield* projections.getThreadRecords(copiedFixture.threadId, [])).thread.title).toBe(
+        "Retried title",
+      );
+      const retriedTranscripts =
+        (
+          (yield* runtimeOf(copiedFixture.threadId))?.runtimePayload as {
+            importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+          }
+        )?.importedTranscripts ?? [];
+      expect(retriedTranscripts.at(-1)).toMatchObject({
+        title: "Retried title",
+        seenTitle: "Retried title",
+      });
+
+      const renamed = {
+        ...retried,
+        source: { ...retried.source, title: "Later source title" },
+        thread: { ...retried.thread, title: "Later source title" },
+      };
+      expect(yield* copiedFixture.runImport(renamed)).toEqual({
+        importedCount: 0,
+        skippedCount: 0,
+      });
+      expect((yield* projections.getThreadRecords(copiedFixture.threadId, [])).thread.title).toBe(
+        "Later source title",
+      );
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "a refused creation retry with an absent snapshot keeps thread title and baseline aligned",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      const refusedFixture = yield* makeAntigravityImportFixture({ withDatabase: false });
+      expect(yield* refusedFixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+      yield* fs.makeDirectory(path.dirname(refusedFixture.sourceDatabase), { recursive: true });
+      yield* fs.writeFileString(refusedFixture.sourceDatabase, "not a sqlite database");
+      const refusedRetry = {
+        ...refusedFixture.antigravityCandidate,
+        source: { ...refusedFixture.antigravityCandidate.source, title: "Absent refused title" },
+        thread: { ...refusedFixture.antigravityCandidate.thread, title: "Absent refused title" },
+      };
+      expect(yield* refusedFixture.runImport(refusedRetry)).toEqual({
+        importedCount: 0,
+        skippedCount: 0,
+      });
+      expect((yield* projections.getThreadRecords(refusedFixture.threadId, [])).thread.title).toBe(
+        "Absent refused title",
+      );
+      const refusedTranscripts =
+        (
+          (yield* runtimeOf(refusedFixture.threadId))?.runtimePayload as {
+            importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+          }
+        )?.importedTranscripts ?? [];
+      expect(refusedTranscripts.at(-1)).toMatchObject({
+        title: "Absent refused title",
+        seenTitle: "Absent refused title",
+      });
     }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
