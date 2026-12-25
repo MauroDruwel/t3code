@@ -704,7 +704,24 @@ function deriveTitle(source: AgentSessionSource, text: string): string | undefin
 }
 
 // Antigravity wraps the user's prompt in `<USER_REQUEST>...</USER_REQUEST>` along with metadata.
-const ANTIGRAVITY_USER_REQUEST_OPEN = /<USER_REQUEST(?:\s[^>]*)?>/;
+// Linear scan, not a regex: repeated unclosed tags backtrack quadratically.
+const antigravityUserRequestOpen = (
+  content: string,
+): { readonly index: number; readonly length: number } | null => {
+  let from = 0;
+  for (;;) {
+    const index = content.indexOf("<USER_REQUEST", from);
+    if (index === -1) return null;
+    const after = content[index + 13];
+    if (after === ">") return { index, length: 14 };
+    if (after !== undefined && /\s/.test(after)) {
+      const close = content.indexOf(">", index + 13);
+      if (close === -1) return null;
+      return { index, length: close - index + 1 };
+    }
+    from = index + 13;
+  }
+};
 
 function antigravityVisibleText(record: DecodedTranscriptRecord): {
   readonly role: "user" | "assistant";
@@ -712,11 +729,11 @@ function antigravityVisibleText(record: DecodedTranscriptRecord): {
 } | null {
   if (typeof record.content !== "string") return null;
   if (record.type === "USER_INPUT") {
-    const open = ANTIGRAVITY_USER_REQUEST_OPEN.exec(record.content);
+    const open = antigravityUserRequestOpen(record.content);
     const close = open === null ? -1 : record.content.lastIndexOf("</USER_REQUEST>");
     const inner =
-      open !== null && close >= open.index + open[0].length
-        ? record.content.slice(open.index + open[0].length, close)
+      open !== null && close >= open.index + open.length
+        ? record.content.slice(open.index + open.length, close)
         : record.content;
     const text = trimBlankLines(inner).trim();
     return text.length > 0 ? { role: "user", text } : null;
@@ -2399,7 +2416,7 @@ export const make = Effect.gen(function* () {
   });
 
   const isExistingDirectory = (target: string) =>
-    statOption(target).pipe(
+    statOption(expandHomePath(target, homeDir)).pipe(
       Effect.map((stats) => Option.isSome(stats) && stats.value.type === "Directory"),
     );
 
@@ -2778,7 +2795,8 @@ export const make = Effect.gen(function* () {
         if (
           !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conversationId) ||
           cwd.length === 0 ||
-          cwd.length > 8192
+          cwd.length > 8192 ||
+          !(isAbsolutePath(cwd) || cwd === "~" || cwd.startsWith("~/"))
         )
           continue;
         // Slash commands are not prompts; the first real prompt titles it.
@@ -3475,7 +3493,7 @@ export const make = Effect.gen(function* () {
     // title instead of downgrading a /rename it could not see.
     const completedTitleBySession = new Map<string, string>();
     for (const source of completedSources) {
-      if (source.title !== undefined) {
+      if (source.provider === "antigravity" && source.title !== undefined) {
         completedTitleBySession.set(
           `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`,
           source.title,
@@ -3623,7 +3641,7 @@ export const make = Effect.gen(function* () {
               completedSource.title !== transcript.title &&
               completedSource.seenTitle !== transcript.title;
             if (completedSource !== undefined && !titleChanged) {
-              const sessionKey = `${completedSource.providerInstanceId}\0${completedSource.providerSessionId}`;
+              const sessionKey = `${completedSource.providerInstanceId}\0${completedSource.providerSessionId.toLowerCase()}`;
               if (importedSessions.has(sessionKey)) return Option.none<AgentSessionRecentThread>();
               importedSessions.add(sessionKey);
               return Option.some<AgentSessionRecentThread>({

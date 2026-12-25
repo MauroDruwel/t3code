@@ -403,6 +403,14 @@ const make = Effect.gen(function* () {
                     unmatched.set(key, left - 1);
                     return left > 0;
                   });
+                  // Record the seen title even with runs, or an ignored
+                  // rename re-reads the transcript on every import.
+                  if (thread.source === "antigravity" && previousTitle !== undefined) {
+                    yield* runtimes.recordImportedTranscript({
+                      threadId,
+                      source: recordedSource,
+                    });
+                  }
                   return holdsAll ? ("existing" as const) : ("thread-diverged" as const);
                 }
                 if (stored.length > thread.messages.length) return "thread-diverged" as const;
