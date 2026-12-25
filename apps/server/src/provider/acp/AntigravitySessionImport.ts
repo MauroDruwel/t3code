@@ -695,17 +695,28 @@ const sweepStaleImportStaging = Effect.fnUntraced(function* (input: {
           );
         }
       } else {
-        const brain = yield* lstatOptional(liveBrain).pipe(
-          tagPlatformError("destination", liveBrain),
+        const sqliteSidecars = new Set(
+          CONVERSATION_DATABASE_SUFFIXES.filter(
+            (suffix) => suffix !== ".db" && suffix !== ".meta",
+          ).map((suffix) => path.join(input.conversationsDirectory, `${conversationId}${suffix}`)),
         );
-        let missingPiece =
-          live.value.type !== "File" ||
-          previous.some(
-            ({ to }) =>
-              (to === liveBrain && (Option.isNone(brain) || brain.value.type !== "Directory")) ||
-              (to === liveDatabase && Number(live.value.size) === 0),
-          );
+        let missingPiece = live.value.type !== "File";
         for (const { to } of previous) {
+          if (sqliteSidecars.has(to)) {
+            if (Number(live.value.size) === 0) {
+              missingPiece = true;
+              continue;
+            }
+            const livePiece = yield* lstatOptional(to).pipe(tagPlatformError("destination", to));
+            if (Option.isSome(livePiece) && livePiece.value.type !== "File") {
+              missingPiece = true;
+            }
+            continue;
+          }
+          if (to === liveDatabase && Number(live.value.size) === 0) {
+            missingPiece = true;
+            continue;
+          }
           const livePiece = yield* lstatOptional(to).pipe(tagPlatformError("destination", to));
           const expectedType = to === liveBrain ? "Directory" : "File";
           if (Option.isNone(livePiece) || livePiece.value.type !== expectedType) {
@@ -765,7 +776,10 @@ const backupConversationDatabase = Effect.fnUntraced(function* (input: {
         let pageSize = 4096;
         try {
           try {
-            sourceDatabase = new NodeSqlite.DatabaseSync(input.source, { readOnly: true });
+            sourceDatabase = new NodeSqlite.DatabaseSync(input.source, {
+              readOnly: true,
+              allowExtension: false,
+            });
             sourceDatabase.exec("PRAGMA busy_timeout = 100");
             // Force WAL recovery inside the source-tagged try so read-only WAL failures name source.
             sourceDatabase.prepare("SELECT count(*) FROM sqlite_master").get();

@@ -1350,6 +1350,97 @@ testCase(
 );
 
 testCase(
+  "stale staging from a WAL-bearing snapshot clears after a WAL-free install without wedging",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture();
+      const staging = fixture.path.join(fixture.acpDirectory, `.import-${conversationId}-wal-old`);
+      yield* fixture.fs.makeDirectory(staging, { recursive: true });
+      yield* writeNativeState(
+        fixture.path.join(staging, `previous-0-${conversationId}.db`),
+        "old wal snapshot",
+      );
+      yield* fixture.fs.writeFileString(
+        fixture.path.join(staging, `previous-1-${conversationId}.db-wal`),
+        "old wal",
+      );
+      yield* fixture.fs.writeFileString(
+        fixture.path.join(staging, `previous-2-${conversationId}.db-shm`),
+        "old shm",
+      );
+      yield* fixture.fs.writeFileString(
+        fixture.path.join(staging, `previous-3-${conversationId}.db-journal`),
+        "old journal",
+      );
+      yield* fixture.fs.writeFileString(
+        fixture.path.join(staging, `previous-4-${conversationId}.meta`),
+        "old meta",
+      );
+      yield* fixture.fs.makeDirectory(fixture.path.join(staging, `previous-5-${conversationId}`), {
+        recursive: true,
+      });
+
+      // Even if the next source copy fails, the WAL-free live snapshot clears stale staging.
+      yield* fixture.fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
+      expect((yield* failureOf(fixture.importState(true)))?.retryable).toBe(false);
+      expect(yield* fixture.fs.exists(staging)).toBe(false);
+      expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+      expect(
+        yield* hasAntigravityDestinationSnapshot({
+          stateDir: fixture.stateDir,
+          providerInstanceId,
+          conversationId,
+        }),
+      ).toBe("present");
+
+      // A sidecar-only staging entry still preserves beside a 0-byte live DB.
+      yield* fixture.fs.makeDirectory(staging, { recursive: true });
+      yield* fixture.fs.writeFileString(
+        fixture.path.join(staging, `previous-0-${conversationId}.db-wal`),
+        "only sidecar",
+      );
+      yield* fixture.fs.writeFileString(fixture.destinationDatabase, "");
+      expect((yield* failureOf(fixture.importState(false)))?.retryable).toBe(false);
+      expect(yield* fixture.fs.exists(staging)).toBe(true);
+      expect(
+        yield* hasAntigravityDestinationSnapshot({
+          stateDir: fixture.stateDir,
+          providerInstanceId,
+          conversationId,
+        }),
+      ).toBe("unknown");
+
+      // A non-file live sidecar beside a non-empty live DB also preserves staging.
+      yield* writeNativeState(fixture.destinationDatabase, "live snapshot");
+      yield* fixture.fs.makeDirectory(`${fixture.destinationDatabase}-wal`, { recursive: true });
+      expect((yield* failureOf(fixture.importState(true)))?.retryable).toBe(false);
+      expect(yield* fixture.fs.exists(staging)).toBe(true);
+      expect(
+        yield* hasAntigravityDestinationSnapshot({
+          stateDir: fixture.stateDir,
+          providerInstanceId,
+          conversationId,
+        }),
+      ).toBe("unknown");
+
+      // Removing the bad live sidecar clears staging and restores "present".
+      yield* fixture.fs.remove(`${fixture.destinationDatabase}-wal`, {
+        recursive: true,
+        force: true,
+      });
+      expect(yield* fixture.importState(false)).toBe(true);
+      expect(yield* fixture.fs.exists(staging)).toBe(false);
+      expect(
+        yield* hasAntigravityDestinationSnapshot({
+          stateDir: fixture.stateDir,
+          providerInstanceId,
+          conversationId,
+        }),
+      ).toBe("present");
+    }),
+);
+
+testCase(
   "rollback, partial-sweep, and unremovable-partial failures preserve staging for recovery",
   () =>
     Effect.gen(function* () {

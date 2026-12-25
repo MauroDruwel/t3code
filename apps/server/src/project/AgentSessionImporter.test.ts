@@ -897,6 +897,84 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
+it.effect(
+  "re-import preserves a manual A->B->A rename with titleRenamed when source changes to C",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const first = candidate(CODEX_MODEL_SELECTION, "manual-a-b-a-source-c", "antigravity");
+      first.source.title = "Title A";
+      first.thread.title = "Title A";
+      const threadId = importId(first);
+      yield* (yield* makeImporter([first])).run;
+
+      const manualRename = (title: string, suffix: string) =>
+        projections.getThreadRecords(threadId, []).pipe(
+          Effect.flatMap(({ thread }) =>
+            sink.write({
+              events: [
+                {
+                  id: EventId.make(`${threadId}:${suffix}`),
+                  type: "thread.metadata-updated",
+                  threadId,
+                  providerInstanceId: thread.providerInstanceId,
+                  occurredAt: now,
+                  payload: { ...thread, title, titleRenamed: true },
+                },
+              ],
+            }),
+          ),
+        );
+
+      yield* manualRename("Title B", "manual-b");
+      yield* manualRename("Title A", "manual-a");
+
+      // Unchanged messages path with source title C preserves manual "Title A".
+      const sameMessagesC = candidate(
+        CODEX_MODEL_SELECTION,
+        first.source.providerSessionId,
+        "antigravity",
+      );
+      sameMessagesC.source.title = "Title C";
+      sameMessagesC.thread.title = "Title C";
+      yield* (yield* makeImporter([sameMessagesC])).run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Title A");
+      expect(
+        (
+          (yield* runtimeOf(threadId))?.runtimePayload as {
+            importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+          }
+        )?.importedTranscripts?.at(-1),
+      ).toMatchObject({ title: "Title A", seenTitle: "Title C" });
+
+      // Refreshed messages path with source title D also preserves manual "Title A".
+      const changedMessagesD = candidate(
+        CODEX_MODEL_SELECTION,
+        first.source.providerSessionId,
+        "antigravity",
+      );
+      changedMessagesD.source.size = 200;
+      changedMessagesD.source.mtimeMs = 3;
+      changedMessagesD.source.title = "Title D";
+      changedMessagesD.thread.title = "Title D";
+      changedMessagesD.thread.messages.push({
+        role: "user",
+        text: "Follow up",
+        createdAt: timestamp,
+      });
+      yield* (yield* makeImporter([changedMessagesD])).run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Title A");
+      expect(
+        (
+          (yield* runtimeOf(threadId))?.runtimePayload as {
+            importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+          }
+        )?.importedTranscripts?.at(-1),
+      ).toMatchObject({ title: "Title A", seenTitle: "Title D" });
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
 it.effect("re-import brings back a deleted import thread with its continued transcript", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;

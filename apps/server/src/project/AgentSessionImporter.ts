@@ -542,6 +542,7 @@ const make = Effect.gen(function* () {
                 const titleEvents: ReadonlyArray<OrchestrationV2DomainEvent> =
                   thread.source === "antigravity" &&
                   runs.length === 0 &&
+                  lockedThread.titleRenamed !== true &&
                   lockedThread.title !== importedTitle &&
                   titleMatchesBaseline &&
                   previousSource?.seenTitle !== importedTitle
