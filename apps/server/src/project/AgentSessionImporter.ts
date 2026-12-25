@@ -292,7 +292,11 @@ const make = Effect.gen(function* () {
           // conversation id, so resume must name that id, not the
           // source store's casing. Other providers' ids are exact.
           const nativeThreadId =
-            thread.source === "pi" ? source.filePath : thread.providerSessionId;
+            thread.source === "pi"
+              ? source.filePath
+              : thread.source === "antigravity"
+                ? thread.providerSessionId.toLowerCase()
+                : thread.providerSessionId;
           const persistRuntime = runtimes.upsert({
             threadId,
             providerName: driver,
@@ -483,7 +487,16 @@ const make = Effect.gen(function* () {
                     unmatched.set(key, left - 1);
                     return left > 0;
                   });
-                  return holdsAll ? yield* finishExisting() : ("thread-diverged" as const);
+                  if (holdsAll) return yield* finishExisting();
+                  // Record the seen title even when diverged, or an
+                  // ignored rename re-reads the transcript every import.
+                  if (thread.source === "antigravity" && previousTitle !== undefined) {
+                    yield* runtimes.recordImportedTranscript({
+                      threadId,
+                      source: sourceToRecord,
+                    });
+                  }
+                  return "thread-diverged" as const;
                 }
                 if (stored.length > thread.messages.length) return "thread-diverged" as const;
                 const events = [

@@ -1906,43 +1906,41 @@ it.effect("a brain copy failing ENOSPC is a destination failure", () =>
     // The streaming copy writes the destination itself, so a
     // full destination (ENOSPC on write) is destination-side
     // and stops the candidate loop.
-    {
-      const code = "ENOSPC";
-      const fullFs = {
-        ...fs,
-        open: (target: string, options?: Parameters<typeof fs.open>[1]) =>
-          fs.open(target, options).pipe(
-            Effect.map((file) =>
-              target.includes(`${path.sep}.import-${conversationId}-`) &&
-              target.endsWith(path.join("notes", "note.txt"))
-                ? {
-                    ...file,
-                    writeAll: () =>
-                      Effect.fail(
-                        PlatformError.systemError({
-                          _tag: "Unknown",
-                          module: "FileSystem",
-                          method: "writeAll",
-                          pathOrDescriptor: target,
-                          cause: Object.assign(new Error(`${code}: no space left on device`), {
-                            code,
-                          }),
+    const code = "ENOSPC";
+    const fullFs = {
+      ...fs,
+      open: (target: string, options?: Parameters<typeof fs.open>[1]) =>
+        fs.open(target, options).pipe(
+          Effect.map((file) =>
+            target.includes(`${path.sep}.import-${conversationId}-`) &&
+            target.endsWith(path.join("notes", "note.txt"))
+              ? {
+                  ...file,
+                  writeAll: () =>
+                    Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "Unknown",
+                        module: "FileSystem",
+                        method: "writeAll",
+                        pathOrDescriptor: target,
+                        cause: Object.assign(new Error(`${code}: no space left on device`), {
+                          code,
                         }),
-                      ),
-                  }
-                : file,
-            ),
+                      }),
+                    ),
+                }
+              : file,
           ),
-      };
-      const error = yield* failureOf(
-        fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, fullFs)),
-      );
-      expect(error?.retryable).toBe(true);
-      expect(error?.side).toBe("destination");
-      expect(error?.path).toContain(`.import-${conversationId}-`);
-      expect(error?.path.endsWith(path.join("notes", "note.txt"))).toBe(true);
-      expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-    }
+        ),
+    };
+    const error = yield* failureOf(
+      fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, fullFs)),
+    );
+    expect(error?.retryable).toBe(true);
+    expect(error?.side).toBe("destination");
+    expect(error?.path).toContain(`.import-${conversationId}-`);
+    expect(error?.path.endsWith(path.join("notes", "note.txt"))).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
   }).pipe(
     Effect.scoped,
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),

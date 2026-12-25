@@ -103,7 +103,7 @@ function candidate(
       device: 3,
       inode: 4,
       birthtimeMs: 1,
-      title: "Imported thread",
+      ...(provider === "antigravity" ? { title: "Imported thread" } : {}),
     },
     thread: {
       source: provider,

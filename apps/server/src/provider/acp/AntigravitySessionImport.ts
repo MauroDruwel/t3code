@@ -176,16 +176,17 @@ const copyFileWithSide = Effect.fnUntraced(function* (from: string, to: string, 
                     "source",
                   ),
         }),
-        (handle) => Effect.promise(() => handle.close()),
+        (handle) => Effect.promise(() => handle.close().catch(() => undefined)),
       );
       const destination = yield* fs
         .open(to, { flag: "w", mode: 0o600 })
         .pipe(tagPlatformError("destination", to));
       let copied = 0;
+      const buffer = Buffer.alloc(1024 * 1024);
       while (copied <= maxBytes) {
-        const buffer = Buffer.alloc(Math.min(1024 * 1024, maxBytes + 1 - copied));
         const { bytesRead } = yield* Effect.tryPromise({
-          try: () => source.read(buffer, 0, buffer.byteLength, null),
+          try: () =>
+            source.read(buffer, 0, Math.min(buffer.byteLength, maxBytes + 1 - copied), null),
           catch: (cause) =>
             importError(
               "Could not copy the Antigravity session state",
@@ -196,15 +197,16 @@ const copyFileWithSide = Effect.fnUntraced(function* (from: string, to: string, 
             ),
         });
         if (bytesRead === 0) break;
-        const chunk = { value: buffer.subarray(0, bytesRead) };
-        copied += chunk.value.byteLength;
+        copied += bytesRead;
         if (copied > maxBytes) {
           return yield* refuse(
             "Antigravity session state exceeds the native copy size budget",
             from,
           );
         }
-        yield* destination.writeAll(chunk.value).pipe(tagPlatformError("destination", to));
+        yield* destination
+          .writeAll(buffer.subarray(0, bytesRead))
+          .pipe(tagPlatformError("destination", to));
       }
     }),
   );
@@ -246,7 +248,7 @@ const readMetadataBounded = Effect.fnUntraced(function* (source: string) {
                   "source",
                 ),
         }),
-        (handle) => Effect.promise(() => handle.close()),
+        (handle) => Effect.promise(() => handle.close().catch(() => undefined)),
       );
       const chunks: Array<Uint8Array> = [];
       let total = 0;
@@ -782,16 +784,24 @@ const backupConversationDatabase = Effect.fnUntraced(function* (input: {
         // Outer finally: a failure forcing the source read below must
         // not leak the opened database handle.
         let sourceDatabase: NodeSqlite.DatabaseSync | undefined;
+        let pageSize = 4096;
         try {
           // Opening the source is a source failure whatever its code: a
           // CANTOPEN here is the source file, not the destination.
           try {
             sourceDatabase = new NodeSqlite.DatabaseSync(input.source, { readOnly: true });
-            sourceDatabase.exec("PRAGMA busy_timeout = 1000");
+            sourceDatabase.exec("PRAGMA busy_timeout = 100");
             // Force the source read (WAL recovery included) inside this
             // source-tagged try: a read-only WAL source fails here, not
             // during backup where READONLY/CANTOPEN would name destination.
             sourceDatabase.prepare("SELECT count(*) FROM sqlite_master").get();
+            pageSize = Number(
+              (
+                sourceDatabase.prepare("PRAGMA page_size").get() as
+                  | { page_size?: unknown }
+                  | undefined
+              )?.page_size ?? 4096,
+            );
           } catch (cause) {
             throw importError(
               isDamagedDatabase(cause)
@@ -804,13 +814,6 @@ const backupConversationDatabase = Effect.fnUntraced(function* (input: {
             );
           }
           try {
-            const pageSize = Number(
-              (
-                sourceDatabase.prepare("PRAGMA page_size").get() as
-                  | { page_size?: unknown }
-                  | undefined
-              )?.page_size ?? 4096,
-            );
             await NodeSqlite.backup(sourceDatabase, input.destination, {
               rate: 64,
               progress: ({ totalPages }) => {
@@ -1102,7 +1105,9 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
       return true;
     }
     if (candidates.length === 0) {
-      if (preferredMissingDatabase || collectionFailures.some((failure) => failure.retryable)) {
+      const retryableCollection = collectionFailures.find((failure) => failure.retryable);
+      if (retryableCollection !== undefined) return yield* retryableCollection;
+      if (preferredMissingDatabase) {
         return false;
       }
       // No copy can ever be copied (layout/id mismatch in every store,
@@ -1271,7 +1276,7 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
             destination: stagedDatabase,
             maxBytes: Math.min(MAX_NATIVE_COPY_FILE_BYTES, databaseBytes + budget.bytesRemaining),
           });
-          for (const suffix of [".db-wal", ".db-shm", ".db-journal"] as const) {
+          for (const suffix of ["-wal", "-shm", "-journal"] as const) {
             yield* fs
               .remove(`${stagedDatabase}${suffix}`, { force: true })
               .pipe(tagPlatformError("destination", `${stagedDatabase}${suffix}`));
