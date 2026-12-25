@@ -1854,6 +1854,202 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
   );
 
+  it.effect("does not fall back to an older Antigravity copy when the newest hits a limit", () =>
+    Effect.gen(function* () {
+      const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-limit-fallback-home-");
+      const limitId = "11111111-1111-4111-8111-111111111111";
+      const hugeId = "22222222-2222-4222-8222-222222222222";
+      for (const store of ["antigravity", "antigravity-ide"] as const) {
+        yield* writeAntigravitySummaries(geminiHome, store, [
+          [limitId, "Limit chat", JSON.stringify([workspaceUri]), null],
+          [hugeId, "Huge chat", JSON.stringify([workspaceUri]), null],
+        ]);
+      }
+      // Newest copy overflows the history budget on a real message; the
+      // older usable copy must not silently replace it.
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: limitId,
+        contents:
+          JSON.stringify({ content: "x".repeat(33 * 1024 * 1024), type: "USER_INPUT" }) + "\n",
+        mtimeMs: nowMs - 500,
+      });
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-ide",
+        conversationId: limitId,
+        contents: antigravityTranscript("Older prompt", "Older reply"),
+        mtimeMs: nowMs - 2_000,
+      });
+      // Newest copy past the per-transcript size cap (sparse); same rule.
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId: hugeId,
+        contents: antigravityTranscript("Huge prompt", "Huge reply"),
+        mtimeMs: nowMs - 500,
+      });
+      const hugePath = antigravityTranscriptPath(path, geminiHome, "antigravity", hugeId);
+      yield* fs.truncate(hugePath, 4 * 1024 * 1024 * 1024 + 1);
+      yield* fs.utimes(hugePath, (nowMs - 500) / 1000, (nowMs - 500) / 1000);
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity-ide",
+        conversationId: hugeId,
+        contents: antigravityTranscript("Older huge prompt", "Older huge reply"),
+        mtimeMs: nowMs - 2_000,
+      });
+
+      const outcomes = yield* runRecentThreadOutcomes({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+      expect(outcomes).toEqual([
+        { _tag: "Skipped", reason: "limit" },
+        { _tag: "Skipped", reason: "limit" },
+      ]);
+    }),
+  );
+
+  it.effect(
+    "an older store summary title does not downgrade when the newer summary scan is incomplete",
+    () =>
+      Effect.gen(function* () {
+        const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+          yield* makeAntigravityFixture("t3code-antigravity-stale-summary-home-");
+        const conversationId = "33333333-3333-4333-8333-333333333333";
+        yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+          [conversationId, "Current renamed", JSON.stringify([workspaceUri]), null],
+        ]);
+        yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
+          [conversationId, "Older title", JSON.stringify([workspaceUri]), null],
+        ]);
+        for (const [store, prompt, mtimeMs] of [
+          ["antigravity-cli", "First prompt", nowMs - 500],
+          ["antigravity", "First prompt", nowMs - 1_000],
+          ["antigravity-ide", "First prompt", nowMs - 2_000],
+        ] as const) {
+          yield* writeAntigravityTranscript({
+            geminiHome,
+            store,
+            conversationId,
+            contents: antigravityTranscript(prompt, "First reply"),
+            mtimeMs,
+          });
+        }
+        yield* writeTranscript({
+          filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+          contents:
+            encodeTranscriptRecord({ conversationId, workspace, display: "First prompt" }) + "\n",
+          mtimeMs: nowMs,
+        });
+
+        const input = antigravityInput(path, homeDir, geminiHome);
+        const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
+          Effect.gen(function* () {
+            const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+            return Array.from(
+              yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
+            );
+          }).pipe(
+            Effect.provide(layerScannerTest(input)),
+            Effect.provideService(HostProcess.HomeDirectory, homeDir),
+          );
+
+        const first = yield* runOutcomes([]);
+        expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Current renamed" } }]);
+        const completed = first.flatMap((outcome) =>
+          outcome._tag === "Importable" ? [outcome.source] : [],
+        );
+
+        // The newer store's summary database corrupts; only the older
+        // store's summary title remains visible. It is stale, not a rename.
+        yield* fs.writeFileString(
+          path.join(geminiHome, "antigravity", "conversation_summaries.db"),
+          "not a sqlite database",
+        );
+        const second = yield* runOutcomes(completed);
+        expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+
+        // A changed transcript re-imports, keeping the imported title.
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity-cli",
+          conversationId,
+          contents:
+            antigravityTranscript("First prompt", "First reply") +
+            encodeTranscriptRecord({
+              type: "USER_INPUT",
+              created_at: "2026-08-24T11:02:00.000Z",
+              content: "<USER_REQUEST>Second prompt</USER_REQUEST>",
+            }) +
+            "\n",
+          mtimeMs: nowMs - 400,
+        });
+        const third = yield* runOutcomes(completed);
+        expect(third).toMatchObject([{ _tag: "Importable", thread: { title: "Current renamed" } }]);
+      }),
+  );
+
+  it.effect("titles Antigravity CLI chats by the first non-slash history entry", () =>
+    Effect.gen(function* () {
+      const { path, nowMs, homeDir, workspace, geminiHome } = yield* makeAntigravityFixture(
+        "t3code-antigravity-cli-slash-home-",
+      );
+      const slashFirstId = "11111111-1111-4111-8111-111111111111";
+      const slashOnlyId = "22222222-2222-4222-8222-222222222222";
+      for (const [conversationId, prompt] of [
+        [slashFirstId, "Real prompt"],
+        [slashOnlyId, "Slash only prompt"],
+      ] as const) {
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity-cli",
+          conversationId,
+          contents: antigravityTranscript(prompt, `${prompt} reply`),
+          mtimeMs: nowMs - 1_000,
+        });
+      }
+      yield* writeTranscript({
+        filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+        contents:
+          [
+            encodeTranscriptRecord({ conversationId: slashFirstId, workspace, display: "/model" }),
+            encodeTranscriptRecord({
+              conversationId: slashFirstId,
+              workspace,
+              display: "  /rename something",
+            }),
+            encodeTranscriptRecord({
+              conversationId: slashFirstId,
+              workspace,
+              display: "Real prompt title",
+            }),
+            encodeTranscriptRecord({
+              conversationId: slashFirstId,
+              workspace,
+              display: "Later title",
+            }),
+            encodeTranscriptRecord({ conversationId: slashOnlyId, workspace, display: "/model" }),
+          ].join("\n") + "\n",
+        mtimeMs: nowMs,
+      });
+
+      const threads = yield* runRecentThreads({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+      expect(
+        Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
+      ).toEqual({
+        [slashFirstId]: "Real prompt title",
+        [slashOnlyId]: "Slash only prompt",
+      });
+    }),
+  );
+
   it.effect("uses the first existing Antigravity workspace URI", () =>
     Effect.gen(function* () {
       const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =

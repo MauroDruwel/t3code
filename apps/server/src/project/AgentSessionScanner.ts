@@ -722,7 +722,7 @@ function antigravityVisibleText(record: DecodedTranscriptRecord): {
     const open = ANTIGRAVITY_USER_REQUEST_OPEN.exec(record.content);
     const close = open === null ? -1 : record.content.lastIndexOf("</USER_REQUEST>");
     const inner =
-      open !== null && close > open.index
+      open !== null && close >= open.index + open[0].length
         ? record.content.slice(open.index + open[0].length, close)
         : record.content;
     const text = trimBlankLines(inner).trim();
@@ -2647,14 +2647,14 @@ export const make = Effect.gen(function* () {
           parseFileUriPath(workspace) ??
           (workspace.toLowerCase().startsWith("file://") || isUncPath(workspace) ? "" : workspace);
         if (conversationId.length === 0 || cwd.length === 0 || cwd.length > 8192) continue;
-        // Trim after the grapheme cut, like summary titles: the stored
-        // imported title is trimmed, so an untrimmed cut (trailing spaces
-        // on the first line, or the 100th grapheme landing on a space)
-        // would look like a rename on every scan and re-import forever.
-        const title = entry.value.display?.trim()
-          ? graphemePrefix(entry.value.display.trim().split("\n", 1)[0] ?? "", 100).trim() ||
-            undefined
-          : undefined;
+        // Slash commands are not prompts; the first real prompt titles it.
+        // Trim after the grapheme cut, like summary titles, or the stored
+        // trimmed title would look renamed on every scan.
+        const display = entry.value.display?.trim();
+        const title =
+          display && !display.startsWith("/")
+            ? graphemePrefix(display.split("\n", 1)[0] ?? "", 100).trim() || undefined
+            : undefined;
         const key = conversationId.toLowerCase();
         const existing = cliConversations.get(key);
         // Refresh insertion order so newest-first iteration visits
@@ -2730,10 +2730,11 @@ export const make = Effect.gen(function* () {
       )?.title;
       const title =
         summaryTitle ?? winner.title ?? ordered.find((copy) => copy.title !== undefined)?.title;
-      // Without a summary title, a CLI fallback title read while a summary
-      // scan was incomplete may hide a /rename this scan could not see.
+      // A title not from the winning copy's summary, read while a summary
+      // scan was incomplete, may hide a /rename this scan could not see:
+      // an older store's summary title must not downgrade the imported one.
       const titleMayBeStale =
-        summaryScanIncomplete && summaryTitle === undefined && title !== undefined;
+        summaryScanIncomplete && title !== undefined && !summaryTitlePaths.has(winner.filePath);
       const nativeStateSourceFilePaths = Array.from(
         new Set(ordered.flatMap((copy) => copy.nativeStateSourceFilePaths ?? [])),
       );
@@ -3463,11 +3464,16 @@ export const make = Effect.gen(function* () {
                 source: completedSource,
               });
             }
+            // A copy over the per-transcript cap is the newest state of the
+            // conversation; importing an older copy would silently drop
+            // everything past it, so this is a limit skip, not a fallback.
+            if (identity.size > MAX_IMPORTED_TRANSCRIPT_BYTES) {
+              return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
+            }
             const charge =
               attemptsRead < 2 ? Math.max(0, identity.size - chargedBytes) : identity.size;
             if (
               transcriptsRemaining === 0 ||
-              identity.size > MAX_IMPORTED_TRANSCRIPT_BYTES ||
               charge > bytesRemaining ||
               (isCompressedTranscript(attempt.filePath) && decompressionBudget.bytesRemaining === 0)
             ) {
@@ -3488,8 +3494,8 @@ export const make = Effect.gen(function* () {
               decompressionBudget,
             );
             if (snapshot === "limit") {
-              skipped = { _tag: "Skipped", reason: "limit" };
-              continue;
+              // Same as the size cap above: no older-copy fallback.
+              return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
             }
             if (snapshot === null) {
               skipped = { _tag: "Skipped", reason: "unreadable" };

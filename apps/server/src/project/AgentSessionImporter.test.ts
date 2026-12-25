@@ -74,12 +74,16 @@ const stores = Layer.mergeAll(
   ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
 ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
 const persistence = Layer.mergeAll(
-  stores,
-  EventSink.layer.pipe(Layer.provide(stores)),
-  ProviderSessionRuntime.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-  IdAllocator.layer,
-  ProjectionMaintenance.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-).pipe(Layer.provideMerge(NodeCrypto.layerSecureRandom));
+  Layer.mergeAll(
+    stores,
+    EventSink.layer.pipe(Layer.provide(stores)),
+    ProviderSessionRuntime.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+    IdAllocator.layer,
+    ProjectionMaintenance.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+  ).pipe(Layer.provideMerge(NodeCrypto.layerSecureRandom)),
+  NodeServices.layer,
+  NodeCrypto.layerDigest,
+);
 
 function candidate(
   modelSelection: typeof CODEX_MODEL_SELECTION,
@@ -556,10 +560,7 @@ it.effect(
           },
         });
       }
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect(
@@ -603,10 +604,7 @@ it.effect(
         resumeCursor: { threadId: source.source.providerSessionId },
         runtimePayload: { importedTranscripts: [source.source] },
       });
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("counts only new threads when re-importing cached and recovered transcripts", () =>
@@ -646,10 +644,7 @@ it.effect("counts only new threads when re-importing cached and recovered transc
     expect(yield* runtimeOf(importId(recovered))).toMatchObject({
       runtimePayload: { importedTranscripts: [recovered.source, duplicate] },
     });
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("re-import brings a continued transcript into an import thread with no runs", () =>
@@ -682,10 +677,7 @@ it.effect("re-import brings a continued transcript into an import thread with no
         (message) => message.text,
       ),
     ).toEqual(["Fix it", "Fixed", "Continue in the terminal", "Continued in the terminal"]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("re-import refreshes a source rename but keeps a manual rename", () =>
@@ -736,10 +728,7 @@ it.effect("re-import refreshes a source rename but keeps a manual rename", () =>
       ["Renamed in source", 3],
       ["Manual title", 3],
     ]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("re-import keeps a manual rename back to an older imported title", () =>
@@ -800,10 +789,7 @@ it.effect("re-import keeps a manual rename back to an older imported title", () 
     const { thread: after, messages } = yield* projections.getThreadRecords(threadId, ["messages"]);
     expect(after.title).toBe("Imported thread");
     expect(messages).toHaveLength(4);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("re-import brings back a deleted import thread with its continued transcript", () =>
@@ -851,10 +837,7 @@ it.effect("re-import brings back a deleted import thread with its continued tran
       deletedAt: null,
       messages: ["Fix it", "Fixed", "Continue in the terminal", "Continued in the terminal"],
     });
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("re-import brings back an import thread deleted with its previous project", () =>
@@ -985,10 +968,7 @@ it.effect("re-import leaves an import thread that has runs at its stored message
         (message) => message.text,
       ),
     ).toEqual(["Fix it", "Fixed", "Continue here", "Continued here"]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect(
@@ -1097,10 +1077,7 @@ it.effect(
         ["reasoning", null, "Check the build log"],
         ["assistant_message", null, "Fixed it"],
       ]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("releases the ACP import lock when a native session never answers", () =>
@@ -1283,10 +1260,7 @@ it.effect("skips the native history when a run starts while it loads", () =>
     expect(result.runs).toHaveLength(1);
     expect(result.thread.historyOrigin).toBeUndefined();
     expect(result.items).toEqual([]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("skips the native history when the thread is deleted while it loads", () =>
@@ -1304,10 +1278,7 @@ it.effect("skips the native history when the thread is deleted while it loads", 
     expect(result.thread.deletedAt).toEqual(now);
     expect(result.thread.historyOrigin).toBeUndefined();
     expect(result.items).toEqual([]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("imports under a policy ceiling in the project's default, kept under the ceiling", () =>
@@ -1332,10 +1303,7 @@ it.effect("imports under a policy ceiling in the project's default, kept under t
     expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
     expect((yield* projections.getThread(threadId)).runtimeMode).toBe("auto-accept-edits");
     expect((yield* runtimeOf(threadId))?.runtimeMode).toBe("auto-accept-edits");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("imports an Antigravity session end to end and dedupes a second import", () =>
@@ -1641,10 +1609,7 @@ it.effect("imports an Antigravity session end to end and dedupes a second import
         git: null,
       },
     ]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 const ANTIGRAVITY_MODEL_SELECTION = {
