@@ -1341,6 +1341,20 @@ export const make = Effect.gen(function* () {
   const statOption = (target: string) =>
     fileSystem.stat(target).pipe(Effect.asSome, Effect.orElseSucceed(Option.none));
 
+  // Like statOption, but a failure other than NotFound is reported: a
+  // missing index file is normal, an unreadable one means the scan is
+  // incomplete and must not look like a complete scan with no entries.
+  const statChecked = (target: string) =>
+    fileSystem.stat(target).pipe(
+      Effect.map((info) => ({ info: Option.some(info), failed: false })),
+      Effect.catch((error) =>
+        Effect.succeed({
+          info: Option.none<FileSystem.File.Info>(),
+          failed: error.reason._tag !== "NotFound",
+        }),
+      ),
+    );
+
   const transcriptChunkReader = Effect.fn("AgentSessionScanner.transcriptChunkReader")(function* (
     file: FileSystem.File,
     filePath: string,
@@ -1771,6 +1785,11 @@ export const make = Effect.gen(function* () {
             let cwd = Option.none<string>();
             let claudeFields = emptyClaudeFields;
             let antigravityRecordType: string | undefined;
+            // Whether the last top-level content string was skipped
+            // because an earlier duplicate type field named a non-message
+            // record. JSON.parse keeps the last duplicate key, so if the
+            // final type is a message, that content was lost, not absent.
+            let antigravityLastContentSkipped = false;
             let historyBytes = prefix?.historyBytes ?? 0;
             let recordBytes = 0;
             let recordDropped = false;
@@ -1796,20 +1815,29 @@ export const make = Effect.gen(function* () {
             const createReader = () =>
               createTranscriptJsonReader(
                 reserve,
-                (jsonPath, kind) =>
-                  selectTranscriptPath(jsonPath) &&
+                (jsonPath, kind) => {
+                  if (!selectTranscriptPath(jsonPath)) return false;
                   // content/created_at/model are Antigravity record fields;
                   // other providers' records must not assemble (or charge
                   // the history budget for) a same-named top-level value.
-                  (source === "antigravity"
-                    ? jsonPath[0] !== "content" ||
-                      (kind === "string" &&
-                        (antigravityRecordType === undefined ||
-                          antigravityRecordType === "USER_INPUT" ||
-                          antigravityRecordType === "PLANNER_RESPONSE"))
-                    : jsonPath[0] !== "content" &&
+                  if (source !== "antigravity") {
+                    return (
+                      jsonPath[0] !== "content" &&
                       jsonPath[0] !== "created_at" &&
-                      jsonPath[0] !== "model"),
+                      jsonPath[0] !== "model"
+                    );
+                  }
+                  const selected =
+                    jsonPath[0] !== "content" ||
+                    (kind === "string" &&
+                      (antigravityRecordType === undefined ||
+                        antigravityRecordType === "USER_INPUT" ||
+                        antigravityRecordType === "PLANNER_RESPONSE"));
+                  if (jsonPath.length === 1 && jsonPath[0] === "content" && kind === "string") {
+                    antigravityLastContentSkipped = !selected;
+                  }
+                  return selected;
+                },
                 {
                   onTopLevelString: (key, value) => {
                     if (source === "antigravity" && key === "type") {
@@ -1832,6 +1860,19 @@ export const make = Effect.gen(function* () {
               ) {
                 throw new TranscriptJsonLimitError({
                   message: "Transcript selected history exceeds the 32 MiB memory budget",
+                });
+              }
+              if (
+                antigravityLastContentSkipped &&
+                (antigravityRecordType === "USER_INPUT" ||
+                  antigravityRecordType === "PLANNER_RESPONSE")
+              ) {
+                // A duplicate type field after the content reclassified
+                // this record as a message, but the content was skipped
+                // under the earlier type. Importing the rest would
+                // silently drop the message.
+                throw new TranscriptJsonLimitError({
+                  message: "Transcript record content was skipped under a duplicate type field",
                 });
               }
               if (source === "pi" && Option.isNone(cwd)) {
@@ -1868,6 +1909,7 @@ export const make = Effect.gen(function* () {
               recordBytes = 0;
               recordDropped = false;
               antigravityRecordType = undefined;
+              antigravityLastContentSkipped = false;
               reader = createReader();
               decoder = new TextDecoder();
               recordStarted = false;
@@ -2494,6 +2536,10 @@ export const make = Effect.gen(function* () {
     // more entries than half the budget.
     const entryCap = Math.max(Math.ceil(operationBudget / 2), 0);
     const queues: Array<Array<AntigravityEntry>> = [];
+    // Parallel to queues: summary queues carry /rename titles, the CLI
+    // history queue does not. Unprocessed summary entries mean titles
+    // this scan never saw.
+    const queueIsSummary: Array<boolean> = [];
 
     // Every store is checked for conversation_summaries.db: its title
     // reflects /rename, while the CLI history.jsonl below only knows the
@@ -2506,7 +2552,14 @@ export const make = Effect.gen(function* () {
     ] as const) {
       const storeDir = path.join(geminiHome, storeName);
       const dbPath = path.join(storeDir, "conversation_summaries.db");
-      const dbStats = yield* statOption(dbPath);
+      const dbStat = yield* statChecked(dbPath);
+      if (dbStat.failed) {
+        // The database may hold /rename titles this scan cannot see.
+        truncated = true;
+        summaryScanIncomplete = true;
+        continue;
+      }
+      const dbStats = dbStat.info;
       if (Option.isNone(dbStats) || dbStats.value.type !== "File") continue;
       // Cap every column in SQL and iterate under a byte budget: the
       // summary database is another program's file, and one row must not
@@ -2606,12 +2659,20 @@ export const make = Effect.gen(function* () {
             : undefined;
         queue.push({ storeDir, conversationId, cwdCandidates, title, titleFromSummary: true });
       }
-      if (queue.length > 0) queues.push(queue);
+      if (queue.length > 0) {
+        queues.push(queue);
+        queueIsSummary.push(true);
+      }
     }
 
     const cliDir = path.join(geminiHome, "antigravity-cli");
     const historyPath = path.join(cliDir, "history.jsonl");
-    const historyStats = yield* statOption(historyPath);
+    const historyStat = yield* statChecked(historyPath);
+    if (historyStat.failed) {
+      // CLI-only conversations may be missing from this scan.
+      truncated = true;
+    }
+    const historyStats = historyStat.info;
     if (Option.isSome(historyStats) && historyStats.value.type === "File") {
       const contents = yield* Effect.scoped(
         Effect.gen(function* () {
@@ -2689,7 +2750,10 @@ export const make = Effect.gen(function* () {
           titleFromSummary: false,
         }));
       if (cliConversations.size > entryCap) truncated = true;
-      if (queue.length > 0) queues.push(queue);
+      if (queue.length > 0) {
+        queues.push(queue);
+        queueIsSummary.push(false);
+      }
     }
 
     const positions = queues.map(() => 0);
@@ -2704,7 +2768,18 @@ export const make = Effect.gen(function* () {
         yield* addTranscript(entry);
       }
     }
-    if (pending > 0) truncated = true;
+    if (pending > 0) {
+      truncated = true;
+      // Summary entries the budget never reached may hold /rename titles
+      // for conversations that were reached through another store.
+      if (
+        queues.some(
+          (queue, index) => queueIsSummary[index] === true && positions[index]! < queue.length,
+        )
+      ) {
+        summaryScanIncomplete = true;
+      }
+    }
 
     // The same conversation can live in several stores. The newest nonempty
     // copy is preferred; the rest stay as fallbacks for import, in the same
@@ -2733,11 +2808,11 @@ export const make = Effect.gen(function* () {
       )?.title;
       const title =
         summaryTitle ?? winner.title ?? ordered.find((copy) => copy.title !== undefined)?.title;
-      // A title not from the winning copy's summary, read while a summary
-      // scan was incomplete, may hide a /rename this scan could not see:
-      // an older store's summary title must not downgrade the imported one.
-      const titleMayBeStale =
-        summaryScanIncomplete && title !== undefined && !summaryTitlePaths.has(winner.filePath);
+      // An incomplete summary scan may hide a /rename, and which store
+      // was incomplete cannot be told apart here. Conservative even for
+      // the winning copy's summary title: it only delays a rename
+      // refresh until a complete scan, never downgrades the title.
+      const titleMayBeStale = summaryScanIncomplete && title !== undefined;
       const nativeStateSourceFilePaths = Array.from(
         new Set(ordered.flatMap((copy) => copy.nativeStateSourceFilePaths ?? [])),
       );
@@ -3480,9 +3555,11 @@ export const make = Effect.gen(function* () {
               charge > bytesRemaining ||
               (isCompressedTranscript(attempt.filePath) && decompressionBudget.bytesRemaining === 0)
             ) {
-              // A smaller fallback copy may still fit the remaining budget.
-              skipped = { _tag: "Skipped", reason: "limit" };
-              continue;
+              // The newest copy does not fit the remaining budget.
+              // Importing an older, smaller copy instead would silently
+              // drop everything past it, so this is a limit skip, never
+              // a fallback, exactly like the per-transcript size cap.
+              return Option.some<AgentSessionRecentThread>({ _tag: "Skipped", reason: "limit" });
             }
             bytesRemaining -= charge;
             chargedBytes =

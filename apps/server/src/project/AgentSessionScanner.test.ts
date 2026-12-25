@@ -1913,6 +1913,200 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     }),
   );
 
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+    "does not fall back to a smaller Antigravity copy when the newest exceeds the remaining import budget",
+    () =>
+      Effect.gen(function* () {
+        const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+          yield* makeAntigravityFixture("t3code-antigravity-budget-fallback-home-");
+        const fillerId = "11111111-1111-4111-8111-111111111111";
+        const targetId = "22222222-2222-4222-8222-222222222222";
+        for (const store of ["antigravity", "antigravity-ide"] as const) {
+          yield* writeAntigravitySummaries(geminiHome, store, [
+            [fillerId, "Filler chat", JSON.stringify([workspaceUri]), null],
+            [targetId, "Target chat", JSON.stringify([workspaceUri]), null],
+          ]);
+        }
+        // The newest conversation charges almost the whole import budget
+        // and then cannot be read, leaving about 8 MiB. It is sparse and
+        // unreadable, so charging it does not read gigabytes.
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity",
+          conversationId: fillerId,
+          contents: antigravityTranscript("Filler prompt", "Filler reply"),
+          mtimeMs: nowMs - 100,
+        });
+        const fillerPath = antigravityTranscriptPath(path, geminiHome, "antigravity", fillerId);
+        yield* fs.truncate(fillerPath, 4 * 1024 * 1024 * 1024 - 8 * 1024 * 1024);
+        yield* fs.utimes(fillerPath, (nowMs - 100) / 1000, (nowMs - 100) / 1000);
+        yield* fs.chmod(fillerPath, 0o000);
+        yield* Effect.addFinalizer(() => fs.chmod(fillerPath, 0o600).pipe(Effect.ignore));
+        // The target's newest copy is over the remaining budget; its
+        // older copy would fit. Importing the older copy would silently
+        // drop the newest state, so this is a limit skip only.
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity",
+          conversationId: targetId,
+          contents: antigravityTranscript(
+            "Newest prompt",
+            "Newest reply",
+            "x".repeat(16 * 1024 * 1024),
+          ),
+          mtimeMs: nowMs - 500,
+        });
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity-ide",
+          conversationId: targetId,
+          contents: antigravityTranscript("Older prompt", "Older reply"),
+          mtimeMs: nowMs - 2_000,
+        });
+
+        const outcomes = yield* runRecentThreadOutcomes({
+          ...antigravityInput(path, homeDir, geminiHome),
+          workspaceRoot: workspace,
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+        expect(outcomes).toEqual([
+          { _tag: "Skipped", reason: "unreadable" },
+          { _tag: "Skipped", reason: "limit" },
+        ]);
+      }),
+  );
+
+  it.effect("does not silently drop a message reclassified by a duplicate type field", () =>
+    Effect.gen(function* () {
+      const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+        yield* makeAntigravityFixture("t3code-antigravity-duplicate-type-home-");
+      const conversationId = "33333333-3333-4333-8333-333333333333";
+      yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+        [conversationId, "Duplicate type chat", JSON.stringify([workspaceUri]), null],
+      ]);
+      // Duplicate keys keep the last value, so this record is a user
+      // message, but its content was skipped while the first type field
+      // named a tool call. Importing around it would drop the message.
+      yield* writeAntigravityTranscript({
+        geminiHome,
+        store: "antigravity",
+        conversationId,
+        contents:
+          [
+            encodeTranscriptRecord({
+              type: "USER_INPUT",
+              created_at: "2026-08-24T11:00:00.000Z",
+              content: "<USER_REQUEST>Prompt</USER_REQUEST>",
+            }),
+            '{"type":"TOOL_CALL","content":"<USER_REQUEST>Hidden</USER_REQUEST>","type":"USER_INPUT"}',
+            encodeTranscriptRecord({
+              type: "PLANNER_RESPONSE",
+              created_at: "2026-08-24T11:01:00.000Z",
+              content: "Reply",
+            }),
+          ].join("\n") + "\n",
+        mtimeMs: nowMs - 1_000,
+      });
+
+      const outcomes = yield* runRecentThreadOutcomes({
+        ...antigravityInput(path, homeDir, geminiHome),
+        workspaceRoot: workspace,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+      expect(outcomes).toEqual([{ _tag: "Skipped", reason: "limit" }]);
+    }),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "a summary or history stat failure truncates instead of looking absent",
+    () =>
+      Effect.gen(function* () {
+        const { path, fs, nowMs, homeDir, geminiHome, workspaceUri } =
+          yield* makeAntigravityFixture("t3code-antigravity-stat-failure-home-");
+        const ideId = "11111111-1111-4111-8111-111111111111";
+        yield* writeAntigravitySummaries(geminiHome, "antigravity-ide", [
+          [ideId, "IDE chat", JSON.stringify([workspaceUri]), null],
+        ]);
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity-ide",
+          conversationId: ideId,
+          contents: antigravityTranscript("IDE prompt", "IDE reply"),
+          mtimeMs: nowMs - 1_000,
+        });
+        // Self-referential symlinks: stat fails with ELOOP, which is not
+        // NotFound. Neither index may be treated as simply absent.
+        for (const indexPath of [
+          path.join(geminiHome, "antigravity", "conversation_summaries.db"),
+          path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+        ]) {
+          yield* fs.makeDirectory(path.dirname(indexPath), { recursive: true });
+          yield* fs.symlink(indexPath, indexPath);
+        }
+
+        const result = yield* runScan(antigravityInput(path, homeDir, geminiHome)).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, homeDir),
+        );
+        expect(result.truncated).toBe(true);
+        expect(result.candidates.map((candidate) => candidate.threadCount)).toEqual([1]);
+      }),
+  );
+
+  it.effect(
+    "an incomplete summary scan in another store delays a rename refresh instead of downgrading",
+    () =>
+      Effect.gen(function* () {
+        const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+          yield* makeAntigravityFixture("t3code-antigravity-stale-winner-home-");
+        const conversationId = "44444444-4444-4444-8444-444444444444";
+        yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+          [conversationId, "Renamed chat", JSON.stringify([workspaceUri]), null],
+        ]);
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity",
+          conversationId,
+          contents: antigravityTranscript("First prompt", "First reply"),
+          mtimeMs: nowMs - 1_000,
+        });
+
+        const input = antigravityInput(path, homeDir, geminiHome);
+        const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
+          Effect.gen(function* () {
+            const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+            return Array.from(
+              yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
+            );
+          }).pipe(
+            Effect.provide(layerScannerTest(input)),
+            Effect.provideService(HostProcess.HomeDirectory, homeDir),
+          );
+
+        const first = yield* runOutcomes([]);
+        expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
+        const completed = first.flatMap((outcome) =>
+          outcome._tag === "Importable" ? [outcome.source] : [],
+        );
+
+        // The winning copy's summary now says "Renamed again", but
+        // another store's summary database is corrupt. The scan cannot
+        // tell which store was incomplete, so the title is conservatively
+        // stale: the refresh is delayed, never downgraded.
+        yield* fs.remove(path.join(geminiHome, "antigravity", "conversation_summaries.db"));
+        yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+          [conversationId, "Renamed again", JSON.stringify([workspaceUri]), null],
+        ]);
+        const corruptPath = path.join(geminiHome, "antigravity-ide", "conversation_summaries.db");
+        yield* fs.makeDirectory(path.dirname(corruptPath), { recursive: true });
+        yield* fs.writeFileString(corruptPath, "not a sqlite database");
+        const second = yield* runOutcomes(completed);
+        expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+
+        // A later complete scan picks the rename up.
+        yield* fs.remove(corruptPath);
+        const third = yield* runOutcomes(completed);
+        expect(third).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed again" } }]);
+      }),
+  );
+
   it.effect(
     "an older store summary title does not downgrade when the newer summary scan is incomplete",
     () =>

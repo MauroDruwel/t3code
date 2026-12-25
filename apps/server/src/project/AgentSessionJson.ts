@@ -90,8 +90,16 @@ export function createTranscriptJsonReader(
         value = "";
         valueTruncated = false;
       } else if (token.name === "stringChunk") {
-        if (value.length + token.value.length > MAX_DROPPED_VALUE_CHARS) valueTruncated = true;
-        else value += token.value;
+        // Once truncated the value is never reported, so stop appending:
+        // a later chunk must not rebuild a suffix that looks complete.
+        if (valueTruncated) {
+          // Already past the cap; retain nothing more.
+        } else if (value.length + token.value.length > MAX_DROPPED_VALUE_CHARS) {
+          valueTruncated = true;
+          value = "";
+        } else {
+          value += token.value;
+        }
       }
       return;
     }
