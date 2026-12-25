@@ -1764,18 +1764,25 @@ export const make = Effect.gen(function* () {
             let antigravityRecordType: string | undefined;
             let historyBytes = prefix?.historyBytes ?? 0;
             let recordBytes = 0;
+            let recordDropped = false;
             let bytesRead = 0;
             const reserve = (bytes: number) => {
-              recordBytes += bytes;
-              // A record whose type is not known yet (Antigravity puts
-              // content before type) is assembled speculatively and may be
-              // dropped, but it still shares the one history budget: peak
-              // retained-plus-speculative bytes stay within the cap.
-              if (historyBytes + recordBytes > MAX_IMPORT_HISTORY_BYTES) {
+              if (recordDropped) return false;
+              // Antigravity puts content before type, so an untyped record
+              // is assembled speculatively against the history budget.
+              // Overflowing it drops just this record: a huge tool call
+              // must not hide the visible conversation around it.
+              if (historyBytes + recordBytes + bytes > MAX_IMPORT_HISTORY_BYTES) {
+                if (source === "antigravity" && antigravityRecordType === undefined) {
+                  recordDropped = true;
+                  return false;
+                }
                 throw new TranscriptJsonLimitError({
                   message: "Transcript selected history exceeds the 32 MiB memory budget",
                 });
               }
+              recordBytes += bytes;
+              return true;
             };
             const createReader = () =>
               createTranscriptJsonReader(
@@ -1849,6 +1856,7 @@ export const make = Effect.gen(function* () {
                 }
               }
               recordBytes = 0;
+              recordDropped = false;
               antigravityRecordType = undefined;
               reader = createReader();
               decoder = new TextDecoder();
@@ -2615,8 +2623,13 @@ export const make = Effect.gen(function* () {
           parseFileUriPath(workspace) ??
           (workspace.toLowerCase().startsWith("file://") || isUncPath(workspace) ? "" : workspace);
         if (conversationId.length === 0 || cwd.length === 0 || cwd.length > 8192) continue;
+        // Trim after the grapheme cut, like summary titles: the stored
+        // imported title is trimmed, so an untrimmed cut (trailing spaces
+        // on the first line, or the 100th grapheme landing on a space)
+        // would look like a rename on every scan and re-import forever.
         const title = entry.value.display?.trim()
-          ? graphemePrefix(entry.value.display.trim().split("\n", 1)[0] ?? "", 100)
+          ? graphemePrefix(entry.value.display.trim().split("\n", 1)[0] ?? "", 100).trim() ||
+            undefined
           : undefined;
         const key = conversationId.toLowerCase();
         const existing = cliConversations.get(key);

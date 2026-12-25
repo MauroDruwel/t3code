@@ -48,7 +48,9 @@ export class TranscriptJsonLimitError extends Schema.TaggedError<TranscriptJsonL
 ) {}
 
 export function createTranscriptJsonReader(
-  reserve: (bytes: number) => void,
+  // Returning false drops the record being assembled: the reader stops
+  // tokenizing it, ignores the rest of its input, and finish() is undefined.
+  reserve: (bytes: number) => boolean | void,
   selectPath: (path: JsonPath, kind: JsonValueKind) => boolean,
   options?: {
     readonly maxDepth?: number;
@@ -70,11 +72,18 @@ export function createTranscriptJsonReader(
   let depth = 0;
   let complete = false;
   let malformed = false;
+  let dropped = false;
 
   const assemble = (token: Token) => {
-    reserve(
-      64 + ("value" in token && typeof token.value === "string" ? token.value.length * 2 : 0),
-    );
+    if (
+      reserve(
+        64 + ("value" in token && typeof token.value === "string" ? token.value.length * 2 : 0),
+      ) === false
+    ) {
+      dropped = true;
+      value = "";
+      return;
+    }
     switch (token.name) {
       case "startString":
       case "startNumber":
@@ -159,11 +168,12 @@ export function createTranscriptJsonReader(
     }
   };
   const consume = (input: string | typeof none) => {
-    if (malformed) return;
+    if (malformed || dropped) return;
     try {
       const tokens = tokenize(input);
       if (tokens === none) return;
       for (const token of tokens.values) {
+        if (dropped) return;
         if (token.name === "startObject" || token.name === "startArray") {
           if (++depth > (options?.maxDepth ?? 128))
             throw new TranscriptJsonLimitError({
@@ -177,7 +187,11 @@ export function createTranscriptJsonReader(
           keySelected = stack.at(-1)?.selected !== false;
         } else if (token.name === "stringChunk" && key !== null) {
           if (keySelected) {
-            reserve(token.value.length * 2);
+            if (reserve(token.value.length * 2) === false) {
+              dropped = true;
+              key = null;
+              return;
+            }
             key += token.value;
           }
         } else if (token.name === "endKey") {
@@ -200,7 +214,7 @@ export function createTranscriptJsonReader(
     write: (chunk: string) => consume(chunk),
     finish: (): unknown => {
       consume(none);
-      if (malformed || !complete) return undefined;
+      if (malformed || dropped || !complete) return undefined;
       selectToken(none);
       return assembler.done ? assembler.current : undefined;
     },

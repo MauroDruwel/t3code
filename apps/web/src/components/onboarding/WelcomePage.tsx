@@ -2052,6 +2052,7 @@ function ImportRepositoryGroup({
           <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground transition-transform group-data-panel-open:rotate-90" />
           <span className="truncate text-sm font-medium">{group.label}</span>
           <ImportRowMeta
+            environmentId={group.candidates[0]!.environmentId}
             sources={[...new Set(group.candidates.flatMap((c) => c.sources))]}
             threadCount={group.threadCount}
             lastActiveAt={group.lastActiveAt}
@@ -2127,6 +2128,7 @@ function ImportCandidateRow({
         ) : null}
       </SharedTooltipTrigger>
       <ImportRowMeta
+        environmentId={candidate.environmentId}
         sources={nested ? null : candidate.sources}
         threadCount={candidate.threadCount}
         lastActiveAt={candidate.lastActiveAt}
@@ -2149,6 +2151,7 @@ function useImportSourcesLabel(environmentId: EnvironmentId) {
   );
   return {
     count: sources.length,
+    sources,
     label: new Intl.ListFormat(useLocale(), { type: "conjunction" }).format(
       sources.map((source) => IMPORT_SOURCE_NAMES[source]),
     ),
@@ -2156,19 +2159,34 @@ function useImportSourcesLabel(environmentId: EnvironmentId) {
 }
 
 function ImportRowMeta({
+  environmentId,
   sources,
   threadCount,
   lastActiveAt,
 }: {
+  readonly environmentId: EnvironmentId;
   readonly sources: ReadonlyArray<AgentSessionSource> | null;
   readonly threadCount: number;
   readonly lastActiveAt: string | null;
 }) {
   const messages = useMessages();
+  const { sources: enabledSources } = useImportSourcesLabel(environmentId);
   const age = lastActiveAt === null ? "" : formatCompactRelativeTime(lastActiveAt, messages);
+  // The Antigravity column only takes width when Antigravity is turned on;
+  // the other source columns keep the width they always had.
+  const columns = AgentSessionSource.literals.filter(
+    (source) => source !== "antigravity" || enabledSources.includes(source),
+  );
   return (
-    <span className="ml-auto grid shrink-0 grid-cols-[1rem_1rem_1rem_1rem_2.5rem_2.25rem] items-center gap-x-1 text-xs text-muted-foreground tabular-nums">
-      {AgentSessionSource.literals.map((source) => (
+    <span
+      className={cn(
+        "ml-auto grid shrink-0 items-center gap-x-1 text-xs text-muted-foreground tabular-nums",
+        columns.length === 4
+          ? "grid-cols-[1rem_1rem_1rem_1rem_2.5rem_2.25rem]"
+          : "grid-cols-[1rem_1rem_1rem_2.5rem_2.25rem]",
+      )}
+    >
+      {columns.map((source) => (
         <span key={source} className="flex size-4 items-center justify-center">
           {sources?.includes(source) ? (
             <span role="img" aria-label={IMPORT_SOURCE_NAMES[source]}>
