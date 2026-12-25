@@ -40,6 +40,7 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
 import {
+  hasAntigravityDestinationSnapshot,
   importAntigravitySessionState,
   isAntigravitySessionImportError,
 } from "../provider/acp/AntigravitySessionImport.ts";
@@ -330,11 +331,12 @@ const make = Effect.gen(function* () {
                 : { threadId: nativeThreadId },
             runtimePayload: { cwd: outcome.worktree?.path ?? project.workspaceRoot },
           });
-          // False = copy may succeed later; leave unrecorded and retry.
-          // Deterministic refusals record as history only.
+          // "retry" = copy may succeed later; leave unrecorded.
+          // "refused" = deterministic; history only, and a refresh
+          // must not advance title/baseline over a stale snapshot.
           const copyAntigravityState = (refreshExisting: boolean) =>
             thread.source !== "antigravity"
-              ? Effect.succeed(true)
+              ? Effect.succeed("copied" as const)
               : importAntigravitySessionState(
                   {
                     stateDir: serverConfig.stateDir,
@@ -347,6 +349,7 @@ const make = Effect.gen(function* () {
                   },
                   nativeCopyLock,
                 ).pipe(
+                  Effect.map((ok) => (ok ? ("copied" as const) : ("retry" as const))),
                   Effect.catch((cause) =>
                     Effect.logWarning(
                       "Could not copy Antigravity session state for native resume; imported history only.",
@@ -355,7 +358,13 @@ const make = Effect.gen(function* () {
                         sessionId: thread.providerSessionId,
                         cause,
                       },
-                    ).pipe(Effect.as(isAntigravitySessionImportError(cause) && !cause.retryable)),
+                    ).pipe(
+                      Effect.as(
+                        isAntigravitySessionImportError(cause) && !cause.retryable
+                          ? ("refused" as const)
+                          : ("retry" as const),
+                      ),
+                    ),
                   ),
                 );
           const existing = yield* Effect.option(orchestrator.getThreadRecords(threadId, []));
@@ -417,7 +426,15 @@ const make = Effect.gen(function* () {
                     // History lands even if the copy fails retryably;
                     // only the title and recorded baseline wait for the
                     // copy, so they cannot desync from the snapshot.
-                    copied = yield* copyAntigravityState(true);
+                    const copyResult = yield* copyAntigravityState(true);
+                    copied =
+                      copyResult === "copied" ||
+                      (copyResult === "refused" &&
+                        !(yield* hasAntigravityDestinationSnapshot({
+                          stateDir: serverConfig.stateDir,
+                          providerInstanceId: thread.providerInstanceId,
+                          conversationId: thread.nativeSessionId ?? thread.providerSessionId,
+                        })));
                     if (messageEvents.length > 0) yield* writeAllocated(messageEvents);
                     yield* persistRuntime;
                     if (copied) {
@@ -497,7 +514,8 @@ const make = Effect.gen(function* () {
                     (completed) =>
                       completed.provider === thread.source &&
                       completed.providerInstanceId === source.providerInstanceId &&
-                      completed.providerSessionId === source.providerSessionId &&
+                      completed.providerSessionId.toLowerCase() ===
+                        source.providerSessionId.toLowerCase() &&
                       AgentSessionScanner.sameTranscriptIdentity(completed, source),
                   );
                   return yield* runs.length > 0 || recorded
@@ -518,7 +536,11 @@ const make = Effect.gen(function* () {
                     unmatched.set(key, left - 1);
                     return left > 0;
                   });
-                  if (holdsAll) return yield* finishExisting();
+                  if (holdsAll) {
+                    return thread.source === "antigravity"
+                      ? yield* finishExisting()
+                      : ("existing" as const);
+                  }
                   if (seenOnlySource !== undefined) {
                     yield* runtimes.recordImportedTranscript({
                       threadId,
@@ -701,7 +723,7 @@ const make = Effect.gen(function* () {
               }
               if (committed === null) return "thread-deleting" as const;
               if (committed.length === 0) return "existing" as const;
-              copied = yield* copyAntigravityState(false);
+              copied = (yield* copyAntigravityState(false)) !== "retry";
               yield* persistRuntime;
               if (copied) {
                 yield* runtimes.recordImportedTranscript({ threadId, source });

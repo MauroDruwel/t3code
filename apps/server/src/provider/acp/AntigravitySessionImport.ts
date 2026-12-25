@@ -227,12 +227,11 @@ const readMetadataBounded = Effect.fnUntraced(function* (source: string) {
       // O_NONBLOCK + isFile: a FIFO swapped in after stat must not
       // hang the copy. Source links still follow (own profile).
       const file = yield* openRegularFile(source, false);
-      const chunks: Array<Uint8Array> = [];
+      const buffer = Buffer.alloc(MAX_METADATA_READ_BYTES + 1);
       let total = 0;
       while (total <= MAX_METADATA_READ_BYTES) {
-        const buffer = Buffer.alloc(MAX_METADATA_READ_BYTES + 1 - total);
         const { bytesRead } = yield* Effect.tryPromise({
-          try: () => file.read(buffer, 0, buffer.byteLength, null),
+          try: () => file.read(buffer, total, buffer.byteLength - total, null),
           catch: (cause) =>
             importError(
               "Could not copy the Antigravity session state",
@@ -243,17 +242,10 @@ const readMetadataBounded = Effect.fnUntraced(function* (source: string) {
             ),
         });
         if (bytesRead === 0) break;
-        chunks.push(buffer.subarray(0, bytesRead));
         total += bytesRead;
       }
       if (total > MAX_METADATA_READ_BYTES) return undefined;
-      const bytes = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return bytes;
+      return buffer.subarray(0, total);
     }),
   );
 });
@@ -340,7 +332,7 @@ const ensureDirectoryPath = Effect.fnUntraced(function* (input: {
     current = path.join(current, segment);
     const info = yield* lstatOptional(current).pipe(tagPlatformError("destination", current));
     if (Option.isNone(info)) {
-      yield* fs.makeDirectory(current, { mode: 0o700 }).pipe(
+      yield* fs.makeDirectory(current, tighten ? { mode: 0o700 } : undefined).pipe(
         Effect.catchIf(
           (error) => error.reason._tag === "AlreadyExists",
           () => Effect.void,
@@ -1426,11 +1418,15 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
           // copying wins; a partial one is completed by this install.
           if (
             input.refreshExisting !== true &&
-            (yield* hasCompleteDestinationSession({
-              profileRoot,
-              conversationId: destinationId,
-              sourceHasBrain: Option.isSome(sourceBrain),
-            }))
+            (yield* refuseDestinationSymlinks(profileRoot, destinationId).pipe(
+              Effect.andThen(
+                hasCompleteDestinationSession({
+                  profileRoot,
+                  conversationId: destinationId,
+                  sourceHasBrain: Option.isSome(sourceBrain),
+                }),
+              ),
+            ))
           ) {
             return true;
           }
@@ -1603,6 +1599,32 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
 );
 
 type AntigravitySessionImportInput = Parameters<typeof importAntigravitySessionStateUnlocked>[0];
+
+// Whether a native snapshot is already installed for this conversation.
+// A deterministic refresh refusal only desyncs history from a snapshot
+// when one exists; with none, history/title may advance freely.
+export const hasAntigravityDestinationSnapshot = Effect.fn("hasAntigravityDestinationSnapshot")(
+  function* (input: {
+    readonly stateDir: string;
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly conversationId: string;
+  }) {
+    const path = yield* Path.Path;
+    const directories = yield* resolveAntigravityInstanceDirectories(
+      input.stateDir,
+      input.providerInstanceId,
+    );
+    const destinationId = input.conversationId.toLowerCase();
+    const database = path.join(
+      directories.profile,
+      "antigravity-acp",
+      "conversations",
+      `${destinationId}.db`,
+    );
+    const info = yield* lstatOptional(database).pipe(Effect.catch(() => Effect.succeedNone));
+    return Option.isSome(info) && info.value.type === "File" && Number(info.value.size) > 0;
+  },
+);
 
 // Concurrent imports of one conversation serialize; others copy in
 // parallel. The importer owns the lock and also holds its thread lock
