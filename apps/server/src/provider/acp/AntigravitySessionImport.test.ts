@@ -439,34 +439,69 @@ testCase("symlink refusals cover brain entries, destination leaves, and staging 
   }),
 );
 
-testCase("hasAntigravityDestinationSnapshot refuses symlinked parent directories", () =>
-  Effect.gen(function* () {
-    const fixture = yield* makeFixture();
-    const external = fixture.path.join(fixture.root, "external-conversations");
-    yield* fixture.fs.makeDirectory(external, { recursive: true });
-    const conversationsDir = fixture.path.join(fixture.acpDirectory, "conversations");
-    yield* fixture.fs.rename(
-      fixture.destinationDatabase,
-      fixture.path.join(external, `${conversationId}.db`),
-    );
-    yield* fixture.fs.remove(conversationsDir, { recursive: true, force: true });
-    yield* fixture.fs.symlink(external, conversationsDir);
+testCase(
+  "hasAntigravityDestinationSnapshot distinguishes present, absent, and unknown states",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture();
+      expect(
+        yield* hasAntigravityDestinationSnapshot({
+          stateDir: fixture.stateDir,
+          providerInstanceId,
+          conversationId,
+        }),
+      ).toBe("present");
 
-    expect(
-      yield* hasAntigravityDestinationSnapshot({
-        stateDir: fixture.stateDir,
-        providerInstanceId,
-        conversationId,
-      }),
-    ).toBe(false);
-    expect(
-      yield* hasAntigravityDestinationSnapshot({
-        stateDir: fixture.stateDir,
-        providerInstanceId,
-        conversationId: "../escape",
-      }),
-    ).toBe(false);
-  }),
+      const unreadableFs = {
+        ...fixture.fs,
+        lstat: (target: string) =>
+          target === fixture.destinationDatabase
+            ? Effect.fail(denied("lstat", target, "PermissionDenied"))
+            : fixture.fs.lstat(target),
+      };
+      expect(
+        yield* hasAntigravityDestinationSnapshot({
+          stateDir: fixture.stateDir,
+          providerInstanceId,
+          conversationId,
+        }).pipe(Effect.provideService(FileSystem.FileSystem, unreadableFs)),
+      ).toBe("unknown");
+
+      const external = fixture.path.join(fixture.root, "external-conversations");
+      yield* fixture.fs.makeDirectory(external, { recursive: true });
+      const conversationsDir = fixture.path.join(fixture.acpDirectory, "conversations");
+      yield* fixture.fs.rename(
+        fixture.destinationDatabase,
+        fixture.path.join(external, `${conversationId}.db`),
+      );
+      yield* fixture.fs.remove(conversationsDir, { recursive: true, force: true });
+      yield* fixture.fs.symlink(external, conversationsDir);
+
+      expect(
+        yield* hasAntigravityDestinationSnapshot({
+          stateDir: fixture.stateDir,
+          providerInstanceId,
+          conversationId,
+        }),
+      ).toBe("unknown");
+      expect(
+        yield* hasAntigravityDestinationSnapshot({
+          stateDir: fixture.stateDir,
+          providerInstanceId,
+          conversationId: "../escape",
+        }),
+      ).toBe("unknown");
+
+      yield* fixture.fs.remove(conversationsDir, { force: true });
+      yield* fixture.fs.makeDirectory(conversationsDir, { recursive: true });
+      expect(
+        yield* hasAntigravityDestinationSnapshot({
+          stateDir: fixture.stateDir,
+          providerInstanceId,
+          conversationId,
+        }),
+      ).toBe("absent");
+    }),
 );
 
 testCase("refresh removes stale destination sidecars the source no longer has", () =>
@@ -563,6 +598,25 @@ testCase("empty DB retries even with WAL beside it; layout mismatch and corrupt 
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
     expect(yield* readNote(fixture)).toBe("previous brain");
     yield* expectNoStaging(fixture);
+  }),
+);
+
+testCase("aged 0-byte DB refuses deterministically after the wait bound", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeFixture();
+    yield* fixture.fs.truncate(fixture.sourceDatabase, 0);
+    const dbMtimeMs = Option.match((yield* fixture.fs.stat(fixture.sourceDatabase)).mtime, {
+      onNone: () => 0,
+      onSome: (mtime) => mtime.getTime(),
+    });
+    yield* TestClock.setTime(dbMtimeMs);
+    expect((yield* failureOf(fixture.importState(true)))?.retryable).toBe(true);
+
+    const oldSeconds = (dbMtimeMs - 8 * 24 * 60 * 60 * 1000) / 1000;
+    yield* fixture.fs.utimes(fixture.sourceDatabase, oldSeconds, oldSeconds);
+    const aged = yield* failureOf(fixture.importState(true));
+    expect(aged?.retryable).toBe(false);
+    expect(aged?.detail).toContain("database is empty");
   }),
 );
 

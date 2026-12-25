@@ -1071,22 +1071,39 @@ const importAntigravitySessionStateUnlocked = Effect.fn("importAntigravitySessio
         bytesRemaining: ANTIGRAVITY_NATIVE_COPY_MAX_BYTES,
         entriesRemaining: MAX_NATIVE_COPY_ENTRIES,
       };
-      const databaseFileBytes = Number(
-        (yield* fs.stat(databasePath).pipe(tagPlatformError("source", databasePath))).size,
-      );
+      const databaseStat = yield* fs
+        .stat(databasePath)
+        .pipe(tagPlatformError("source", databasePath));
+      const databaseFileBytes = Number(databaseStat.size);
       let databaseBytes = databaseFileBytes;
+      let latestDatabaseMtimeMs = Option.match(databaseStat.mtime, {
+        onNone: () => 0,
+        onSome: (mtime) => mtime.getTime(),
+      });
       for (const suffix of ["-wal", "-journal"] as const) {
         const sidecar = yield* statOptional(`${databasePath}${suffix}`).pipe(
           tagPlatformError("source", `${databasePath}${suffix}`),
         );
-        if (Option.isSome(sidecar)) databaseBytes += Number(sidecar.value.size);
+        if (Option.isSome(sidecar)) {
+          databaseBytes += Number(sidecar.value.size);
+          const sidecarMtimeMs = Option.match(sidecar.value.mtime, {
+            onNone: () => 0,
+            onSome: (mtime) => mtime.getTime(),
+          });
+          latestDatabaseMtimeMs = Math.max(latestDatabaseMtimeMs, sidecarMtimeMs);
+        }
       }
       // Never open a 0-byte database: SQLite would delete a WAL beside it unread.
+      // Stop retrying once the empty DB and its sidecars have not changed past the wait bound.
       if (databaseFileBytes === 0) {
+        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        const retryable =
+          latestDatabaseMtimeMs > 0 &&
+          nowMs - latestDatabaseMtimeMs <= PREFERRED_MISSING_DATABASE_WAIT_MS;
         return yield* refuse(
           "Antigravity conversation database is empty",
           candidate.databasePath,
-          true,
+          retryable,
         );
       }
       yield* chargeNativeCopy(budget, {
@@ -1409,32 +1426,51 @@ export const hasAntigravityDestinationSnapshot = Effect.fn("hasAntigravityDestin
     readonly providerInstanceId: ProviderInstanceId;
     readonly conversationId: string;
   }) {
-    if (!ANTIGRAVITY_SESSION_ID_PATTERN.test(input.conversationId)) return false;
+    if (!ANTIGRAVITY_SESSION_ID_PATTERN.test(input.conversationId)) return "unknown" as const;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const profileSegments = yield* resolveProfileSegments(
       input.stateDir,
       input.providerInstanceId,
     ).pipe(Effect.orElseSucceed(() => undefined));
-    if (profileSegments === undefined) return false;
-    const root = yield* fs.realPath(input.stateDir).pipe(Effect.orElseSucceed(() => undefined));
-    if (root === undefined) return false;
+    if (profileSegments === undefined) return "unknown" as const;
+    const root = yield* fs.realPath(input.stateDir).pipe(
+      Effect.map((value) => ({ state: "ok" as const, value })),
+      Effect.catch((cause) =>
+        Effect.succeed({
+          state:
+            PlatformError.isPlatformError(cause) && cause.reason._tag === "NotFound"
+              ? ("absent" as const)
+              : ("unknown" as const),
+        }),
+      ),
+    );
+    if (root.state !== "ok") return root.state;
     const segments = [
       ...profileSegments,
       "antigravity-acp",
       "conversations",
       `${input.conversationId.toLowerCase()}.db`,
     ];
-    let current = root;
+    let current = root.value;
     for (const [index, segment] of segments.entries()) {
       current = path.join(current, segment);
-      const info = yield* lstatOptional(current).pipe(Effect.catch(() => Effect.succeedNone));
-      if (Option.isNone(info) || info.value.type === "SymbolicLink") return false;
+      const info = yield* lstatOptional(current).pipe(
+        Effect.map((value) => ({ state: "ok" as const, value })),
+        Effect.orElseSucceed(() => ({ state: "unknown" as const })),
+      );
+      if (info.state !== "ok") return "unknown" as const;
+      if (Option.isNone(info.value)) return "absent" as const;
+      if (info.value.value.type === "SymbolicLink") return "unknown" as const;
       const isLast = index === segments.length - 1;
-      if (!isLast && info.value.type !== "Directory") return false;
-      if (isLast) return info.value.type === "File" && Number(info.value.size) > 0;
+      if (!isLast) {
+        if (info.value.value.type !== "Directory") return "unknown" as const;
+        continue;
+      }
+      if (info.value.value.type !== "File") return "unknown" as const;
+      return Number(info.value.value.size) > 0 ? ("present" as const) : ("absent" as const);
     }
-    return false;
+    return "absent" as const;
   },
 );
 

@@ -244,9 +244,12 @@ const make = Effect.gen(function* () {
       readonly providerSessionId: string;
     }) => `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`;
     const rememberPreviousSource = (source: (typeof completedSources)[number]) => {
-      if (source.provider !== "antigravity" || source.title === undefined) return;
+      if (source.provider !== "antigravity") return;
+      if (source.title === undefined && source.seenTitle === undefined) return;
       const key = antigravityKey(source);
-      previousTitles.set(key, source.title.trim() === "" ? "Untitled thread" : source.title);
+      if (source.title !== undefined) {
+        previousTitles.set(key, source.title.trim() === "" ? "Untitled thread" : source.title);
+      }
       previousSources.set(key, source);
     };
     const recordImportedSource = (threadId: ThreadId, source: (typeof completedSources)[number]) =>
@@ -284,19 +287,29 @@ const make = Effect.gen(function* () {
         }
         if (outcome._tag === "Duplicate") {
           if (importedThreadIds.has(threadId)) {
-            // A duplicate copy must not overwrite the title baseline
-            // manual-rename protection relies on.
-            const key = antigravityKey(source);
-            const previousTitle = previousTitles.get(key);
-            const previousSource = previousSources.get(key);
-            const recorded =
-              source.provider === "antigravity" && previousTitle !== undefined
-                ? {
-                    ...source,
-                    title: previousTitle,
-                    seenTitle: previousSource?.seenTitle ?? previousTitle,
-                  }
-                : source;
+            // A duplicate copy must not overwrite the title or refusal
+            // baseline manual-rename protection relies on.
+            let recorded = source;
+            if (source.provider === "antigravity") {
+              const key = antigravityKey(source);
+              const previousTitle = previousTitles.get(key);
+              const previousSource = previousSources.get(key);
+              if (previousTitle !== undefined) {
+                recorded = {
+                  ...source,
+                  title: previousTitle,
+                  seenTitle: previousSource?.seenTitle ?? previousTitle,
+                };
+              } else if (previousSource !== undefined) {
+                const { title: _ignoredTitle, ...sourceWithoutTitle } = source;
+                recorded = {
+                  ...sourceWithoutTitle,
+                  ...(previousSource.seenTitle === undefined
+                    ? {}
+                    : { seenTitle: previousSource.seenTitle }),
+                };
+              }
+            }
             yield* runtimes
               .recordImportedTranscript({ threadId, source: recorded })
               .pipe(Effect.ignore);
@@ -440,11 +453,11 @@ const make = Effect.gen(function* () {
                     const applyTitleAndBaseline =
                       copyResult === "copied" ||
                       (copyResult === "refused" &&
-                        !(yield* hasAntigravityDestinationSnapshot({
+                        (yield* hasAntigravityDestinationSnapshot({
                           stateDir: serverConfig.stateDir,
                           providerInstanceId: thread.providerInstanceId,
                           conversationId: thread.nativeSessionId ?? thread.providerSessionId,
-                        })));
+                        })) === "absent");
                     copied = copyResult !== "retry";
                     if (messageEvents.length > 0) yield* writeAllocated(messageEvents);
                     yield* persistRuntime;
@@ -495,9 +508,9 @@ const make = Effect.gen(function* () {
                         },
                       ]
                     : [];
-                // Keep manual renames from advancing the title baseline. Diverged
-                // transcripts keep their old recorded identity and only advance
-                // seenTitle so an ignored rename does not re-read every import.
+                // A manual rename must not advance the recorded baseline.
+                // Diverged transcripts keep their old recorded identity and
+                // advance only seenTitle so divergence stays visible.
                 const seenOnlySource =
                   thread.source === "antigravity" &&
                   previousTitle !== undefined &&
@@ -523,6 +536,9 @@ const make = Effect.gen(function* () {
                       ...sourceWithoutTitle,
                       seenTitle: importedTitle,
                     };
+                    if (previousSource !== undefined) {
+                      sourceToRecord = refusedSourceToRecord;
+                    }
                   }
                 }
                 if (changed.length === 0 && stored.length === thread.messages.length) {

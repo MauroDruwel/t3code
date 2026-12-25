@@ -684,8 +684,16 @@ it.effect("re-import refreshes a source rename but keeps a manual rename", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sink = yield* EventSink.EventSinkV2;
-    const sourceRenamed = candidate(CODEX_MODEL_SELECTION, "source-renamed", "antigravity");
-    const manualRenamed = candidate(CODEX_MODEL_SELECTION, "manual-renamed", "antigravity");
+    const sourceRenamed = candidate(
+      CODEX_MODEL_SELECTION,
+      "11111111-1111-4111-8111-111111111111",
+      "antigravity",
+    );
+    const manualRenamed = candidate(
+      CODEX_MODEL_SELECTION,
+      "22222222-2222-4222-8222-222222222222",
+      "antigravity",
+    );
     yield* (yield* makeImporter([sourceRenamed, manualRenamed])).run;
 
     const manualThreadId = importId(manualRenamed);
@@ -749,7 +757,11 @@ it.effect("re-import keeps a manual rename back to an older imported title", () 
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sink = yield* EventSink.EventSinkV2;
-    const first = candidate(CODEX_MODEL_SELECTION, "renamed-back", "antigravity");
+    const first = candidate(
+      CODEX_MODEL_SELECTION,
+      "33333333-3333-4333-8333-333333333333",
+      "antigravity",
+    );
     const threadId = importId(first);
     yield* (yield* makeImporter([first])).run;
 
@@ -808,6 +820,80 @@ it.effect("re-import keeps a manual rename back to an older imported title", () 
     expect(after.title).toBe("Imported thread");
     expect(messages).toHaveLength(4);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "re-import does not reapply an ignored rename after manual rename back to the baseline",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const first = candidate(
+        CODEX_MODEL_SELECTION,
+        "44444444-4444-4444-8444-444444444444",
+        "antigravity",
+      );
+      first.source.title = "Title A";
+      first.thread.title = "Title A";
+      const threadId = importId(first);
+      yield* (yield* makeImporter([first])).run;
+
+      const manualRename = (title: string, suffix: string) =>
+        projections.getThreadRecords(threadId, []).pipe(
+          Effect.flatMap(({ thread }) =>
+            sink.write({
+              events: [
+                {
+                  id: EventId.make(`${threadId}:${suffix}`),
+                  type: "thread.metadata-updated",
+                  threadId,
+                  providerInstanceId: thread.providerInstanceId,
+                  occurredAt: now,
+                  payload: { ...thread, title },
+                },
+              ],
+            }),
+          ),
+        );
+      yield* manualRename("Manual title", "manual-1");
+
+      const makeRevision = (size: number, mtimeMs: number, title: string, extras: number) => {
+        const next = candidate(
+          CODEX_MODEL_SELECTION,
+          first.source.providerSessionId,
+          "antigravity",
+        );
+        next.source.size = size;
+        next.source.mtimeMs = mtimeMs;
+        next.source.title = title;
+        next.thread.title = title;
+        for (let i = 0; i < extras; i += 1) {
+          next.thread.messages.push({
+            role: "user" as const,
+            text: `Revision ${i + 1}`,
+            createdAt: timestamp,
+          });
+        }
+        return next;
+      };
+
+      yield* (yield* makeImporter([makeRevision(200, 3, "Title B", 1)])).run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Manual title");
+
+      yield* manualRename("Title A", "manual-back-to-a");
+      yield* (yield* makeImporter([makeRevision(300, 4, "Title B", 2)])).run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Title A");
+      expect(
+        (
+          (yield* runtimeOf(threadId))?.runtimePayload as {
+            importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+          }
+        )?.importedTranscripts?.at(-1),
+      ).toMatchObject({ title: "Title A", seenTitle: "Title B" });
+
+      yield* (yield* makeImporter([makeRevision(400, 5, "Title C", 3)])).run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Title C");
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("re-import brings back a deleted import thread with its continued transcript", () =>
@@ -2092,4 +2178,135 @@ it.effect("a duplicate copy is not recorded while the native copy is still pendi
         ?.importedTranscripts,
     ).toHaveLength(2);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("a symlinked destination refusal on refresh does not advance the title or baseline", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const fixture = yield* makeAntigravityImportFixture({ withDatabase: true });
+    expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+
+    const conversationsDir = path.dirname(fixture.destinationDatabase);
+    const external = path.join(fixture.root, "external-conversations");
+    yield* fs.makeDirectory(external, { recursive: true });
+    yield* fs.rename(
+      fixture.destinationDatabase,
+      path.join(external, `${fixture.conversationId}.db`),
+    );
+    yield* fs.remove(conversationsDir, { recursive: true, force: true });
+    yield* fs.symlink(external, conversationsDir);
+
+    const continued = {
+      ...fixture.antigravityCandidate,
+      source: {
+        ...fixture.antigravityCandidate.source,
+        size: 101,
+        mtimeMs: 3,
+        title: "Refused title",
+      },
+      thread: {
+        ...fixture.antigravityCandidate.thread,
+        title: "Refused title",
+        messages: [
+          { role: "user" as const, text: "Fix it", createdAt: timestamp },
+          { role: "assistant" as const, text: "Fixed, continued", createdAt: timestamp },
+        ],
+      },
+    };
+    expect(yield* fixture.runImport(continued)).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect((yield* projections.getThreadRecords(fixture.threadId, [])).thread.title).toBe(
+      "Imported thread",
+    );
+    expect(
+      (
+        (yield* runtimeOf(fixture.threadId))?.runtimePayload as {
+          importedTranscripts?: ReadonlyArray<unknown>;
+        }
+      )?.importedTranscripts,
+    ).toEqual([
+      expect.objectContaining({
+        size: 101,
+        mtimeMs: 3,
+        title: "Imported thread",
+        seenTitle: "Refused title",
+      }),
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "a duplicate after a refused refresh with no previous title does not record the refused title",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sql = yield* SqlClient.SqlClient;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const fixture = yield* makeAntigravityImportFixture({ withDatabase: true });
+      expect(yield* fixture.runImport()).toEqual({ importedCount: 1, skippedCount: 0 });
+
+      // Simulate a legacy recorded transcript that had no baseline title.
+      const { title: _dropped, ...legacySource } = fixture.antigravityCandidate.source;
+      yield* sql`
+        UPDATE provider_session_runtime
+        SET runtime_payload_json = ${JSON.stringify({
+          cwd: fixture.root,
+          importedTranscripts: [legacySource],
+        })}
+        WHERE thread_id = ${fixture.threadId}
+      `;
+
+      const continued = {
+        ...fixture.antigravityCandidate,
+        source: {
+          ...fixture.antigravityCandidate.source,
+          size: 101,
+          mtimeMs: 3,
+          title: "Refused title",
+        },
+        thread: {
+          ...fixture.antigravityCandidate.thread,
+          title: "Refused title",
+          messages: [
+            { role: "user" as const, text: "Fix it", createdAt: timestamp },
+            { role: "assistant" as const, text: "Fixed, continued", createdAt: timestamp },
+          ],
+        },
+      };
+      const duplicate = {
+        _tag: "Duplicate" as const,
+        source: { ...continued.source, filePath: "/tmp/refused-duplicate.jsonl" },
+      };
+      yield* fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
+      expect(yield* fixture.runImport([continued, duplicate])).toEqual({
+        importedCount: 0,
+        skippedCount: 0,
+      });
+      expect((yield* projections.getThreadRecords(fixture.threadId, [])).thread.title).toBe(
+        "Imported thread",
+      );
+      const transcripts =
+        (
+          (yield* runtimeOf(fixture.threadId))?.runtimePayload as {
+            importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+          }
+        )?.importedTranscripts ?? [];
+      expect(transcripts).toHaveLength(2);
+      for (const entry of transcripts) {
+        expect(entry.title).toBeUndefined();
+        expect(entry.seenTitle).toBe("Refused title");
+      }
+
+      // A later pass with no message changes must preserve the omitted title baseline too.
+      expect(yield* fixture.runImport(continued)).toEqual({ importedCount: 0, skippedCount: 0 });
+      const afterSecondPass =
+        (
+          (yield* runtimeOf(fixture.threadId))?.runtimePayload as {
+            importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+          }
+        )?.importedTranscripts ?? [];
+      expect(afterSecondPass.at(-1)?.title).toBeUndefined();
+      expect(afterSecondPass.at(-1)?.seenTitle).toBe("Refused title");
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
 );

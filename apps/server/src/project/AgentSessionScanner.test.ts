@@ -2094,6 +2094,50 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     }),
   );
 
+  it.effect("redistributes unused Antigravity summary byte budget across stores", () =>
+    Effect.gen(function* () {
+      const ag = yield* makeAntigravityFixture("t3code-antigravity-summary-redistribute-home-");
+      const oldestId = "00000000-0000-4000-8000-000000000000";
+      const ideId = "66666666-6666-4666-8666-666666666666";
+      // Keep every row within the SQL substr caps so only byte-budget redistribution matters.
+      const padLen = Math.max(0, 8000 - ag.workspaceUri.length - 10);
+      const boundedUri = JSON.stringify([ag.workspaceUri, "x".repeat(padLen)]);
+      const boundedTitle = "t".repeat(1000);
+      // ~295 * 18 KiB ≈ 5.1 MiB in store 1 (exceeds its 4 MiB equal share) + ~4 KiB in store 2.
+      yield* ag.summaries(
+        "antigravity",
+        Array.from({ length: 295 }, (_, index) => [
+          `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+          index === 0 ? "Oldest store row survives" : boundedTitle,
+          index === 0 ? ag.uri : boundedUri,
+          null,
+        ]),
+      );
+      yield* ag.summaries("antigravity-ide", [
+        [ideId, "IDE small summary", JSON.stringify([ag.workspaceUri, "y".repeat(1900)]), null],
+      ]);
+      yield* ag.transcript(
+        "antigravity",
+        oldestId,
+        antigravityTranscript("Oldest prompt", "Oldest reply"),
+        ag.nowMs - 2_000,
+      );
+      yield* ag.transcript(
+        "antigravity-ide",
+        ideId,
+        antigravityTranscript("IDE prompt", "IDE reply"),
+        ag.nowMs - 1_000,
+      );
+
+      const result = yield* ag.scan();
+      expect(result.truncated).toBeUndefined();
+      expect((yield* ag.threads()).map((t) => [t.providerSessionId, t.title])).toEqual([
+        [ideId, "IDE small summary"],
+        [oldestId, "Oldest store row survives"],
+      ]);
+    }),
+  );
+
   it.effect("matches configured GEMINI_HOME names without case on Windows", () =>
     Effect.gen(function* () {
       const ag = yield* makeAntigravityFixture("t3code-antigravity-windows-home-", "gemini_home");
