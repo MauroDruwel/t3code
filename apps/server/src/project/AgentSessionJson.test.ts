@@ -75,6 +75,44 @@ describe("transcript JSON projection", () => {
     expect(reported).toEqual([["type", "TOOL_CALL"]]);
   });
 
+  it("never reports a key truncated by the reserve budget or the dropped cap", () => {
+    const reportedWithLimit = (limit: number, writes: ReadonlyArray<string>) => {
+      let used = 0;
+      const reported: Array<readonly [string, string]> = [];
+      const reader = createTranscriptJsonReader(
+        (bytes) => {
+          used += bytes;
+          return used <= limit;
+        },
+        () => true,
+        { onTopLevelString: (key, value) => reported.push([key, value]) },
+      );
+      for (const write of writes) reader.write(write);
+      expect(reader.finish()).toBeUndefined();
+      return reported;
+    };
+    // The budget runs out inside a key ending in "type": the remaining
+    // chunk must not pose as the whole key, while a later real type
+    // field is still reported.
+    expect(reportedWithLimit(65, ['{"x', 'type":"TOOL_CALL","type":"USER_INPUT"}'])).toEqual([
+      ["type", "USER_INPUT"],
+    ]);
+    // A real "type" key split across the budget boundary is incomplete
+    // once reserve fails, so it is not reported either.
+    expect(reportedWithLimit(70, ['{"ty', 'pe":"TOOL_CALL","type":"USER_INPUT"}'])).toEqual([
+      ["type", "USER_INPUT"],
+    ]);
+    // A giant key in an already dropped record exceeds the key cap; its
+    // trailing "type" chunk must not pose as the whole key.
+    expect(
+      reportedWithLimit(100, [
+        `{"content":"${"x".repeat(5000)}`,
+        `","${"x".repeat(5000)}`,
+        'type":"TOOL_CALL","type":"USER_INPUT"}',
+      ]),
+    ).toEqual([["type", "USER_INPUT"]]);
+  });
+
   it("does not charge keys in unselected objects", () => {
     const unselected = Object.fromEntries(
       Array.from({ length: 80 }, (_, index) => [`key-${index}-${"x".repeat(80)}`, null]),
