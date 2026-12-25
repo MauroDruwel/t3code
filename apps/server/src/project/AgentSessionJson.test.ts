@@ -55,19 +55,24 @@ describe("transcript JSON projection", () => {
     );
   });
 
-  it("drops the record when reserve returns false", () => {
+  it("drops the record when reserve returns false but still reports a later type", () => {
     let used = 0;
+    const reported: Array<readonly [string, string]> = [];
     const reader = createTranscriptJsonReader(
       (bytes) => {
         used += bytes;
         return used <= 100;
       },
       () => true,
+      { onTopLevelString: (key, value) => reported.push([key, value]) },
     );
-    reader.write(`{"content":"${"x".repeat(200)}`);
-    // The rest of the dropped record is ignored, however it is chunked.
+    reader.write(`{"content":"${"x".repeat(5000)}`);
+    // The dropped record is not assembled, however it is chunked, but a
+    // top-level type after the oversized value is still reported so the
+    // caller can tell a tool call from a real message.
     reader.write('","type":"TOOL_CALL"}');
     expect(reader.finish()).toBeUndefined();
+    expect(reported).toEqual([["type", "TOOL_CALL"]]);
   });
 
   it("does not charge keys in unselected objects", () => {

@@ -186,6 +186,7 @@ const AntigravitySummaryRow = Schema.Struct({
   conversation_id: Schema.optional(Schema.NullOr(Schema.String)),
   title: Schema.optional(Schema.NullOr(Schema.String)),
   workspace_uris: Schema.optional(Schema.NullOr(Schema.String)),
+  workspace_uris_length: Schema.optional(Schema.NullOr(Schema.Number)),
   parent_conversation_id: Schema.optional(Schema.NullOr(Schema.String)),
 });
 const AntigravityWorkspaceUris = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
@@ -371,6 +372,7 @@ interface RawCandidate {
     readonly nativeSessionId?: string | undefined;
     readonly nativeStateSourceFilePaths?: ReadonlyArray<string> | undefined;
     readonly title?: string | undefined;
+    readonly titleMayBeStale?: boolean | undefined;
     readonly fallbackTranscripts?: ReadonlyArray<TranscriptFallback> | undefined;
   }>;
 }
@@ -392,6 +394,10 @@ interface TranscriptCandidate {
   readonly nativeSessionId?: string | undefined;
   readonly nativeStateSourceFilePaths?: ReadonlyArray<string> | undefined;
   readonly title?: string | undefined;
+  // The title is a CLI first-prompt fallback read while a summary database
+  // scan failed or overflowed, so a /rename title may exist that this scan
+  // could not see. It must not overwrite a previously imported title.
+  readonly titleMayBeStale?: boolean | undefined;
   // Other copies of the same conversation, in preference order. Import tries
   // them when the preferred copy is unreadable or holds no user message.
   readonly fallbackTranscripts?: ReadonlyArray<TranscriptFallback> | undefined;
@@ -1769,9 +1775,9 @@ export const make = Effect.gen(function* () {
             const reserve = (bytes: number) => {
               if (recordDropped) return false;
               // Antigravity puts content before type, so an untyped record
-              // is assembled speculatively against the history budget.
-              // Overflowing it drops just this record: a huge tool call
-              // must not hide the visible conversation around it.
+              // is assembled speculatively. Overflowing drops just it, but
+              // finishRecord makes it a limit error if its type, scanned
+              // after the drop, turns out to be a real message.
               if (historyBytes + recordBytes + bytes > MAX_IMPORT_HISTORY_BYTES) {
                 if (source === "antigravity" && antigravityRecordType === undefined) {
                   recordDropped = true;
@@ -1816,6 +1822,15 @@ export const make = Effect.gen(function* () {
             const finishRecord = () => {
               reader.write(decoder.decode());
               const value = reader.finish();
+              if (
+                recordDropped &&
+                (antigravityRecordType === "USER_INPUT" ||
+                  antigravityRecordType === "PLANNER_RESPONSE")
+              ) {
+                throw new TranscriptJsonLimitError({
+                  message: "Transcript selected history exceeds the 32 MiB memory budget",
+                });
+              }
               if (source === "pi" && Option.isNone(cwd)) {
                 cwd = Option.fromNullOr(extractCwd(value, source) || null);
               }
@@ -1842,14 +1857,6 @@ export const make = Effect.gen(function* () {
                     const { message: _message, ...links } = decoded.value;
                     records.push(links);
                   } else {
-                    if (
-                      source === "antigravity" &&
-                      historyBytes + recordBytes > MAX_IMPORT_HISTORY_BYTES
-                    ) {
-                      throw new TranscriptJsonLimitError({
-                        message: "Transcript selected history exceeds the 32 MiB memory budget",
-                      });
-                    }
                     records.push(decoded.value);
                     historyBytes += recordBytes;
                   }
@@ -2379,6 +2386,9 @@ export const make = Effect.gen(function* () {
   ) {
     let operationsRemaining = operationBudget;
     let truncated = false;
+    // A summary database that could not be read in full may hold /rename
+    // titles this scan never saw; CLI fallback titles are then stale.
+    let summaryScanIncomplete = false;
     const transcripts: Array<TranscriptCandidate> = [];
     const seenPaths = new Map<string, number>();
     // Transcripts whose title came from a summary database. A summary title
@@ -2510,11 +2520,13 @@ export const make = Effect.gen(function* () {
               "SELECT substr(conversation_id, 1, 64) AS conversation_id, " +
                 "substr(title, 1, 1024) AS title, " +
                 "substr(workspace_uris, 1, 8192) AS workspace_uris, " +
+                "length(workspace_uris) AS workspace_uris_length, " +
                 "substr(parent_conversation_id, 1, 64) AS parent_conversation_id " +
                 "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?",
             );
             for (const row of statement.iterate(entryCap + 1)) {
-              if (rows.length > entryCap) {
+              // The row past the cap only proves overflow; it is not kept.
+              if (rows.length >= entryCap) {
                 overflow = true;
                 break;
               }
@@ -2538,13 +2550,17 @@ export const make = Effect.gen(function* () {
       }).pipe(
         Effect.catch((cause) => {
           truncated = true;
+          summaryScanIncomplete = true;
           return Effect.logWarning("Could not read Antigravity conversation summaries", {
             databasePath: dbPath,
             cause,
           }).pipe(Effect.as({ rows: [] as Array<unknown>, overflow: false }));
         }),
       );
-      if (summaryRead.overflow || summaryRead.rows.length > entryCap) truncated = true;
+      if (summaryRead.overflow || summaryRead.rows.length > entryCap) {
+        truncated = true;
+        summaryScanIncomplete = true;
+      }
       const queue: Array<AntigravityEntry> = [];
       for (const rawRow of summaryRead.rows) {
         const decodedRow = decodeAntigravitySummaryRow(rawRow);
@@ -2555,6 +2571,9 @@ export const make = Effect.gen(function* () {
         }
         const conversationId = row.conversation_id?.trim() ?? "";
         if (conversationId.length === 0) continue;
+        // The SQL substr cap cut this value, so its workspace list may be
+        // incomplete or unparseable; say so instead of skipping silently.
+        if ((row.workspace_uris_length ?? 0) > 8192) truncated = true;
         let cwdCandidates: Array<string> = [];
         if (row.workspace_uris?.trim()) {
           const uris = decodeAntigravityWorkspaceUrisJson(row.workspace_uris);
@@ -2701,11 +2720,15 @@ export const make = Effect.gen(function* () {
       const winner = ordered[0]!;
       // A summary title reflects /rename, so it beats the CLI history's
       // first-prompt title even when the CLI copy is the newest transcript.
+      const summaryTitle = ordered.find(
+        (copy) => copy.title !== undefined && summaryTitlePaths.has(copy.filePath),
+      )?.title;
       const title =
-        ordered.find((copy) => copy.title !== undefined && summaryTitlePaths.has(copy.filePath))
-          ?.title ??
-        winner.title ??
-        ordered.find((copy) => copy.title !== undefined)?.title;
+        summaryTitle ?? winner.title ?? ordered.find((copy) => copy.title !== undefined)?.title;
+      // Without a summary title, a CLI fallback title read while a summary
+      // scan was incomplete may hide a /rename this scan could not see.
+      const titleMayBeStale =
+        summaryScanIncomplete && summaryTitle === undefined && title !== undefined;
       const nativeStateSourceFilePaths = Array.from(
         new Set(ordered.flatMap((copy) => copy.nativeStateSourceFilePaths ?? [])),
       );
@@ -2745,6 +2768,7 @@ export const make = Effect.gen(function* () {
         ...(cwd === undefined ? {} : { cwd }),
         title,
         nativeStateSourceFilePaths,
+        ...(titleMayBeStale ? { titleMayBeStale } : {}),
         ...(fallbackTranscripts.length === 0 ? {} : { fallbackTranscripts }),
       });
     }
@@ -3275,6 +3299,18 @@ export const make = Effect.gen(function* () {
       completedSources,
       (source) => `${source.providerInstanceId}\0${source.filePath}`,
     );
+    // The title a previous import carried per session, most recent last.
+    // A stale CLI fallback title (summary scan incomplete) keeps this
+    // title instead of downgrading a /rename it could not see.
+    const completedTitleBySession = new Map<string, string>();
+    for (const source of completedSources) {
+      if (source.title !== undefined) {
+        completedTitleBySession.set(
+          `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`,
+          source.title,
+        );
+      }
+    }
     const importedSessions = new Set<string>();
     const codexThreadNamesByHome = new Map<string, ReadonlyMap<string, string>>();
     let bytesRemaining = MAX_IMPORT_BYTES;
@@ -3380,9 +3416,11 @@ export const make = Effect.gen(function* () {
             ...(transcript.fallbackTranscripts ?? []),
           ];
           let skipped: AgentSessionRecentThread | undefined;
-          // Fallback copies of one conversation charge the import budget
-          // once, at the largest copy tried, not once per attempt.
+          // The first two copies charge the import budget once, at the
+          // largest copy tried. Further attempts charge in full, so many
+          // large copies cannot amplify reads past the budget.
           let chargedBytes = 0;
+          let attemptsRead = 0;
           for (const attempt of attempts) {
             const completed = completedByFile.get(
               `${candidate.providerInstanceId}\0${attempt.filePath}`,
@@ -3403,12 +3441,13 @@ export const make = Effect.gen(function* () {
               (source) =>
                 source.provider === candidate.source && sameTranscriptIdentity(source, identity),
             );
-            // An Antigravity rename changes only the summary index, not the
-            // transcript: an index title that differs from the imported one
-            // re-imports for the refresh.
+            // An Antigravity rename changes only the summary index, so a
+            // differing index title re-imports for the refresh. A stale
+            // CLI fallback title never counts as a rename.
             const titleChanged =
               candidate.source === "antigravity" &&
               transcript.title !== undefined &&
+              transcript.titleMayBeStale !== true &&
               completedSource?.title !== transcript.title;
             if (completedSource !== undefined && !titleChanged) {
               const sessionKey = `${completedSource.providerInstanceId}\0${completedSource.providerSessionId}`;
@@ -3419,18 +3458,24 @@ export const make = Effect.gen(function* () {
                 source: completedSource,
               });
             }
+            const charge =
+              attemptsRead < 2 ? Math.max(0, identity.size - chargedBytes) : identity.size;
             if (
               transcriptsRemaining === 0 ||
               identity.size > MAX_IMPORTED_TRANSCRIPT_BYTES ||
-              identity.size - chargedBytes > bytesRemaining ||
+              charge > bytesRemaining ||
               (isCompressedTranscript(attempt.filePath) && decompressionBudget.bytesRemaining === 0)
             ) {
               // A smaller fallback copy may still fit the remaining budget.
               skipped = { _tag: "Skipped", reason: "limit" };
               continue;
             }
-            bytesRemaining -= Math.max(0, identity.size - chargedBytes);
-            chargedBytes = Math.max(chargedBytes, identity.size);
+            bytesRemaining -= charge;
+            chargedBytes =
+              attemptsRead < 2
+                ? Math.max(chargedBytes, identity.size)
+                : chargedBytes + identity.size;
+            attemptsRead += 1;
             const snapshot = yield* readTranscript(
               attempt.filePath,
               identity,
@@ -3495,7 +3540,12 @@ export const make = Effect.gen(function* () {
                       : ".jsonl",
                   ),
                 lastActiveAtMs: attempt.mtimeMs,
-                initialTitle: transcript.title,
+                initialTitle:
+                  transcript.titleMayBeStale === true && transcript.sessionId !== undefined
+                    ? (completedTitleBySession.get(
+                        `${candidate.providerInstanceId}\0${transcript.sessionId.toLowerCase()}`,
+                      ) ?? transcript.title)
+                    : transcript.title,
                 nativeSessionId: transcript.nativeSessionId,
                 nativeStateSourceFilePaths: transcript.nativeStateSourceFilePaths,
               },

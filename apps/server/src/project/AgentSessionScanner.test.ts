@@ -1812,6 +1812,48 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
     }),
   );
 
+  it.effect(
+    "does not silently drop an oversized Antigravity message with content before type",
+    () =>
+      Effect.gen(function* () {
+        const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+          yield* makeAntigravityFixture("t3code-antigravity-oversized-message-home-");
+        const conversationId = "77777777-7777-4777-8777-777777777777";
+        yield* writeAntigravitySummaries(geminiHome, "antigravity", [
+          [conversationId, "Oversized message chat", JSON.stringify([workspaceUri]), null],
+        ]);
+        // Same shape as the speculative tool-call drop, but the record that
+        // overflows the history budget is a real user message: importing the
+        // rest would silently lose it, so the copy is a limit skip instead.
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity",
+          conversationId,
+          contents:
+            [
+              encodeTranscriptRecord({
+                type: "USER_INPUT",
+                created_at: "2026-08-24T11:00:00.000Z",
+                content: "<USER_REQUEST>Prompt</USER_REQUEST>",
+              }),
+              JSON.stringify({ content: "x".repeat(33 * 1024 * 1024), type: "USER_INPUT" }),
+              encodeTranscriptRecord({
+                type: "PLANNER_RESPONSE",
+                created_at: "2026-08-24T11:01:00.000Z",
+                content: "Reply",
+              }),
+            ].join("\n") + "\n",
+          mtimeMs: nowMs - 1_000,
+        });
+
+        const outcomes = yield* runRecentThreadOutcomes({
+          ...antigravityInput(path, homeDir, geminiHome),
+          workspaceRoot: workspace,
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+        expect(outcomes).toEqual([{ _tag: "Skipped", reason: "limit" }]);
+      }),
+  );
+
   it.effect("uses the first existing Antigravity workspace URI", () =>
     Effect.gen(function* () {
       const { path, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
@@ -2160,6 +2202,86 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
       ).toEqual({ [ideId]: "IDE chat", [cliId]: "CLI chat" });
     }),
+  );
+
+  it.effect(
+    "a corrupt summaries database does not downgrade a renamed title to the CLI prompt",
+    () =>
+      Effect.gen(function* () {
+        const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+          yield* makeAntigravityFixture("t3code-antigravity-corrupt-title-home-");
+        const conversationId = "33333333-3333-4333-8333-333333333333";
+
+        yield* writeAntigravitySummaries(geminiHome, "antigravity-cli", [
+          [conversationId, "Renamed chat", JSON.stringify([workspaceUri]), null],
+        ]);
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity-cli",
+          conversationId,
+          contents: antigravityTranscript("First prompt", "First reply"),
+          mtimeMs: nowMs - 1_000,
+        });
+        yield* writeTranscript({
+          filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+          contents:
+            encodeTranscriptRecord({ conversationId, workspace, display: "First prompt" }) + "\n",
+          mtimeMs: nowMs,
+        });
+
+        const input = antigravityInput(path, homeDir, geminiHome);
+        const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
+          Effect.gen(function* () {
+            const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+            return Array.from(
+              yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
+            );
+          }).pipe(
+            Effect.provide(layerScannerTest(input)),
+            Effect.provideService(HostProcess.HomeDirectory, homeDir),
+          );
+
+        const first = yield* runOutcomes([]);
+        expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
+        const completed = first.flatMap((outcome) =>
+          outcome._tag === "Importable" ? [outcome.source] : [],
+        );
+
+        // The summary database corrupts after the import. The CLI history
+        // only knows the first prompt, which must not look like a rename
+        // back and overwrite the /rename title.
+        yield* fs.writeFileString(
+          path.join(geminiHome, "antigravity-cli", "conversation_summaries.db"),
+          "not a sqlite database",
+        );
+        const second = yield* runOutcomes(completed);
+        expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+
+        // Even when the transcript itself changed and re-imports, the stale
+        // CLI title keeps the previously imported title.
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity-cli",
+          conversationId,
+          contents:
+            antigravityTranscript("First prompt", "First reply") +
+            encodeTranscriptRecord({
+              type: "USER_INPUT",
+              created_at: "2026-08-24T11:02:00.000Z",
+              content: "<USER_REQUEST>Second prompt</USER_REQUEST>",
+            }) +
+            "\n",
+          mtimeMs: nowMs - 500,
+        });
+        const third = yield* runOutcomes(completed);
+        expect(third).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
+        const thirdThread = third[0]?._tag === "Importable" ? third[0].thread : undefined;
+        expect(thirdThread?.messages.map((message) => message.text)).toEqual([
+          "First prompt",
+          "First reply",
+          "Second prompt",
+        ]);
+      }),
   );
 
   describe("recentThreads", () => {

@@ -232,15 +232,14 @@ const make = Effect.gen(function* () {
         }
       }
     }
-    // Titles previous imports carried, per session. A title refresh may
-    // only replace one of these; anything else is a manual rename in T3.
-    const previousTitles = new Map<string, Set<string>>();
+    // The most recent imported title per session (recorded sources are
+    // appended in import order). A refresh may only replace that title;
+    // anything else is a manual rename in T3.
+    const previousTitles = new Map<string, string>();
     for (const source of completedSources) {
       if (source.title === undefined) continue;
       const key = `${source.providerInstanceId}\0${source.providerSessionId}`;
-      const titles = previousTitles.get(key) ?? new Set<string>();
-      titles.add(source.title.trim() === "" ? "Untitled thread" : source.title);
-      previousTitles.set(key, titles);
+      previousTitles.set(key, source.title.trim() === "" ? "Untitled thread" : source.title);
     }
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
     const importedThreadIds = new Set<ThreadId>();
@@ -389,10 +388,9 @@ const make = Effect.gen(function* () {
                 const titleEvents: ReadonlyArray<OrchestrationV2DomainEvent> =
                   runs.length === 0 &&
                   lockedThread.title !== importedTitle &&
-                  (previousTitles
-                    .get(`${source.providerInstanceId}\0${source.providerSessionId}`)
-                    ?.has(lockedThread.title) ??
-                    false)
+                  previousTitles.get(
+                    `${source.providerInstanceId}\0${source.providerSessionId}`,
+                  ) === lockedThread.title
                     ? [
                         {
                           id: EventId.make(
