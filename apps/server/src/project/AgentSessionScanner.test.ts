@@ -2971,11 +2971,13 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         ...antigravityInput(path, homeDir, geminiHome),
         workspaceRoot: workspace,
       }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+      // A transcriptless store cannot outscore the copy-owning store:
+      // unrelated activity there bumps its database mtime.
       expect(
         Object.fromEntries(threads.map((thread) => [thread.providerSessionId, thread.title])),
       ).toEqual({
         [summaryOnlyId]: "New store title",
-        [copyTitleId]: "Renamed in newer store",
+        [copyTitleId]: "Old copy title",
         [renameId]: "Renamed after transcript",
       });
     }),

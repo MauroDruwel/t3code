@@ -229,10 +229,12 @@ const make = Effect.gen(function* () {
     // appended in import order). A refresh may only replace that title;
     // anything else is a manual rename in T3.
     const previousTitles = new Map<string, string>();
+    const previousSources = new Map<string, (typeof completedSources)[number]>();
     for (const source of completedSources) {
       if (source.provider !== "antigravity" || source.title === undefined) continue;
       const key = `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`;
       previousTitles.set(key, source.title.trim() === "" ? "Untitled thread" : source.title);
+      previousSources.set(key, source);
     }
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
     const importedThreadIds = new Set<ThreadId>();
@@ -359,6 +361,18 @@ const make = Effect.gen(function* () {
                 // A manual rename must not advance the recorded baseline:
                 // recording the new source title would let the next source
                 // rename overwrite the manual title as if it were imported.
+                const previousSource = previousSources.get(
+                  `${source.providerInstanceId}\0${source.providerSessionId.toLowerCase()}`,
+                );
+                // Diverged transcripts keep their old recorded identity:
+                // only the seen title advances, so divergence stays
+                // visible without re-reading for an ignored rename.
+                const seenOnlySource =
+                  thread.source === "antigravity" &&
+                  previousTitle !== undefined &&
+                  previousSource !== undefined
+                    ? { ...previousSource, title: previousTitle, seenTitle: importedTitle }
+                    : undefined;
                 const recordedSource =
                   thread.source === "antigravity" && previousTitle !== undefined
                     ? {
@@ -403,17 +417,32 @@ const make = Effect.gen(function* () {
                     unmatched.set(key, left - 1);
                     return left > 0;
                   });
-                  // Record the seen title even with runs, or an ignored
-                  // rename re-reads the transcript on every import.
-                  if (thread.source === "antigravity" && previousTitle !== undefined) {
+                  if (holdsAll) {
+                    if (thread.source === "antigravity" && previousTitle !== undefined) {
+                      yield* runtimes.recordImportedTranscript({
+                        threadId,
+                        source: recordedSource,
+                      });
+                    }
+                    return "existing" as const;
+                  }
+                  if (seenOnlySource !== undefined) {
                     yield* runtimes.recordImportedTranscript({
                       threadId,
-                      source: recordedSource,
+                      source: seenOnlySource,
                     });
                   }
-                  return holdsAll ? ("existing" as const) : ("thread-diverged" as const);
+                  return "thread-diverged" as const;
                 }
-                if (stored.length > thread.messages.length) return "thread-diverged" as const;
+                if (stored.length > thread.messages.length) {
+                  if (seenOnlySource !== undefined) {
+                    yield* runtimes.recordImportedTranscript({
+                      threadId,
+                      source: seenOnlySource,
+                    });
+                  }
+                  return "thread-diverged" as const;
+                }
                 const events = [
                   ...titleEvents,
                   ...(thread.omittedMessageCount > 0

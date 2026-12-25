@@ -2600,7 +2600,10 @@ export const make = Effect.gen(function* () {
       // be able to allocate unbounded title/workspace strings.
       const summaryRead = yield* Effect.try({
         try: () => {
-          const database = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+          const database = new NodeSqlite.DatabaseSync(dbPath, {
+            readOnly: true,
+            allowExtension: false,
+          });
           try {
             database.exec("PRAGMA busy_timeout = 100");
             const rows: Array<unknown> = [];
@@ -2901,10 +2904,20 @@ export const make = Effect.gen(function* () {
         winner.sessionId === undefined
           ? []
           : (summaryTitlesByConversationId.get(winner.sessionId.toLowerCase()) ?? []);
-      for (const candidate of summaryTitleCandidates) {
-        const storeCopyMtimeMs = ordered
+      const scoredCandidates = summaryTitleCandidates.map((candidate) => ({
+        candidate,
+        storeCopyMtimeMs: ordered
           .filter((copy) => copy.filePath.startsWith(candidate.storeDir + path.sep))
-          .reduce((newest, copy) => Math.max(newest, copy.mtimeMs), Number.NEGATIVE_INFINITY);
+          .reduce((newest, copy) => Math.max(newest, copy.mtimeMs), Number.NEGATIVE_INFINITY),
+      }));
+      // A store without a transcript copy must not outscore the owning
+      // store through unrelated activity bumping its database mtime.
+      const owningCandidates = scoredCandidates.filter(
+        ({ storeCopyMtimeMs }) => storeCopyMtimeMs !== Number.NEGATIVE_INFINITY,
+      );
+      for (const { candidate, storeCopyMtimeMs } of owningCandidates.length > 0
+        ? owningCandidates
+        : scoredCandidates) {
         const candidateMtimeMs = Math.max(storeCopyMtimeMs, candidate.databaseMtimeMs);
         if (candidateMtimeMs > summaryTitleMtimeMs) {
           summaryTitle = candidate.title;
@@ -3641,7 +3654,11 @@ export const make = Effect.gen(function* () {
               completedSource.title !== transcript.title &&
               completedSource.seenTitle !== transcript.title;
             if (completedSource !== undefined && !titleChanged) {
-              const sessionKey = `${completedSource.providerInstanceId}\0${completedSource.providerSessionId.toLowerCase()}`;
+              const sessionKey = `${completedSource.providerInstanceId}\0${
+                completedSource.provider === "antigravity"
+                  ? completedSource.providerSessionId.toLowerCase()
+                  : completedSource.providerSessionId
+              }`;
               if (importedSessions.has(sessionKey)) return Option.none<AgentSessionRecentThread>();
               importedSessions.add(sessionKey);
               return Option.some<AgentSessionRecentThread>({
