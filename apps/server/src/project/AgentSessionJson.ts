@@ -47,9 +47,14 @@ export class TranscriptJsonLimitError extends Schema.TaggedError<TranscriptJsonL
   { message: Schema.String },
 ) {}
 
+// A dropped record is still tokenized so onTopLevelString can report a
+// type field that follows the oversized value, but nothing is assembled
+// and reported values are capped: a longer value is not reported at all.
+const MAX_DROPPED_VALUE_CHARS = 4096;
+
 export function createTranscriptJsonReader(
   // Returning false drops the record being assembled: the reader stops
-  // tokenizing it, ignores the rest of its input, and finish() is undefined.
+  // assembling it and finish() is undefined.
   reserve: (bytes: number) => boolean | void,
   selectPath: (path: JsonPath, kind: JsonValueKind) => boolean,
   options?: {
@@ -69,12 +74,24 @@ export function createTranscriptJsonReader(
   let key: string | null = null;
   let keySelected = false;
   let value = "";
+  let valueTruncated = false;
   let depth = 0;
   let complete = false;
   let malformed = false;
   let dropped = false;
 
   const assemble = (token: Token) => {
+    if (dropped) {
+      // Track only the current string value, capped, for onTopLevelString.
+      if (token.name === "startString") {
+        value = "";
+        valueTruncated = false;
+      } else if (token.name === "stringChunk") {
+        if (value.length + token.value.length > MAX_DROPPED_VALUE_CHARS) valueTruncated = true;
+        else value += token.value;
+      }
+      return;
+    }
     if (
       reserve(
         64 + ("value" in token && typeof token.value === "string" ? token.value.length * 2 : 0),
@@ -82,12 +99,14 @@ export function createTranscriptJsonReader(
     ) {
       dropped = true;
       value = "";
+      valueTruncated = true;
       return;
     }
     switch (token.name) {
       case "startString":
       case "startNumber":
         value = "";
+        valueTruncated = false;
         break;
       case "stringChunk":
       case "numberChunk":
@@ -150,7 +169,12 @@ export function createTranscriptJsonReader(
       case "endNumber":
         if (selectedValue) {
           const parent = stack[0];
-          if (token.name === "endString" && stack.length === 1 && typeof parent?.key === "string") {
+          if (
+            token.name === "endString" &&
+            stack.length === 1 &&
+            typeof parent?.key === "string" &&
+            !valueTruncated
+          ) {
             options?.onTopLevelString?.(parent.key, value);
           }
           assemble(token);
@@ -168,12 +192,11 @@ export function createTranscriptJsonReader(
     }
   };
   const consume = (input: string | typeof none) => {
-    if (malformed || dropped) return;
+    if (malformed) return;
     try {
       const tokens = tokenize(input);
       if (tokens === none) return;
       for (const token of tokens.values) {
-        if (dropped) return;
         if (token.name === "startObject" || token.name === "startArray") {
           if (++depth > (options?.maxDepth ?? 128))
             throw new TranscriptJsonLimitError({
@@ -187,12 +210,16 @@ export function createTranscriptJsonReader(
           keySelected = stack.at(-1)?.selected !== false;
         } else if (token.name === "stringChunk" && key !== null) {
           if (keySelected) {
-            if (reserve(token.value.length * 2) === false) {
+            if (dropped) {
+              // A capped key cannot equal a short field name like "type".
+              if (key.length + token.value.length <= MAX_DROPPED_VALUE_CHARS) key += token.value;
+            } else if (reserve(token.value.length * 2) === false) {
+              // Keep scanning for a later top-level type field.
               dropped = true;
-              key = null;
-              return;
+              key = "";
+            } else {
+              key += token.value;
             }
-            key += token.value;
           }
         } else if (token.name === "endKey") {
           selectToken({ name: "keyValue", value: key ?? "" });

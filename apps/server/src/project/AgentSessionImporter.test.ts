@@ -740,6 +740,70 @@ it.effect("re-import refreshes a source rename but keeps a manual rename", () =>
   ),
 );
 
+it.effect("re-import keeps a manual rename back to an older imported title", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const first = candidate(CODEX_MODEL_SELECTION, "renamed-back");
+    const threadId = importId(first);
+    yield* (yield* makeImporter([first])).run;
+
+    // A second copy of the same session carries the source rename, so both
+    // titles stay recorded as previously imported.
+    const renamed = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId);
+    renamed.source.filePath = "/tmp/codex/renamed-back-copy.jsonl";
+    renamed.source.size = 200;
+    renamed.source.mtimeMs = 3;
+    renamed.source.title = "Renamed in source";
+    renamed.thread.title = "Renamed in source";
+    renamed.thread.messages.push({
+      role: "user" as const,
+      text: "Continue in the terminal",
+      createdAt: timestamp,
+    });
+    yield* (yield* makeImporter([renamed])).run;
+    expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe(
+      "Renamed in source",
+    );
+
+    // The user renames the thread back to the older imported title by hand.
+    const { thread } = yield* projections.getThreadRecords(threadId, []);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${threadId}:manual-rename-back`),
+          type: "thread.metadata-updated",
+          threadId,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: { ...thread, title: "Imported thread" },
+        },
+      ],
+    });
+
+    const renamedAgain = candidate(CODEX_MODEL_SELECTION, first.source.providerSessionId);
+    renamedAgain.source.filePath = renamed.source.filePath;
+    renamedAgain.source.size = 300;
+    renamedAgain.source.mtimeMs = 4;
+    renamedAgain.source.title = "Renamed again in source";
+    renamedAgain.thread.title = "Renamed again in source";
+    renamedAgain.thread.messages.push(
+      { role: "user" as const, text: "Continue in the terminal", createdAt: timestamp },
+      { role: "assistant" as const, text: "Continued again", createdAt: timestamp },
+    );
+    yield* (yield* makeImporter([renamedAgain])).run;
+
+    // Only the most recent imported title may be refreshed; the manual
+    // rename back to the older title survives.
+    const { thread: after, messages } = yield* projections.getThreadRecords(threadId, ["messages"]);
+    expect(after.title).toBe("Imported thread");
+    expect(messages).toHaveLength(4);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(persistence, NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
+);
+
 it.effect("re-import brings back a deleted import thread with its continued transcript", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
