@@ -181,6 +181,33 @@ it.layer(NodeServices.layer)("antigravitySessionBelongsToOtherWorkspace", (it) =
 
       expect(yield* belongsElsewhere(checkout)).toBe(false);
       expect(yield* belongsElsewhere(worktree)).toBe(true);
+
+      // Metadata inside a copied database keeps the source casing
+      // while the installed name and caller use the lowercased id,
+      // and the reverse: either casing must still match.
+      const upperMetadata = yield* makeNativeSessionFixture({
+        workspacePaths: [checkout],
+        metadataSessionId: SESSION_ID.toUpperCase(),
+      });
+      expect(
+        yield* antigravitySessionBelongsToOtherWorkspace({
+          profileDirectory: upperMetadata.profileDirectory,
+          sessionId: SESSION_ID,
+          cwd: worktree,
+        }),
+      ).toBe(true);
+      const upperCaller = yield* makeNativeSessionFixture({
+        sessionId: SESSION_ID.toUpperCase(),
+        workspacePaths: [checkout],
+        metadataSessionId: SESSION_ID,
+      });
+      expect(
+        yield* antigravitySessionBelongsToOtherWorkspace({
+          profileDirectory: upperCaller.profileDirectory,
+          sessionId: SESSION_ID.toUpperCase(),
+          cwd: worktree,
+        }),
+      ).toBe(true);
     }),
   );
 });

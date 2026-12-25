@@ -467,7 +467,7 @@ it.effect("a later store copy is tried when the first database cannot be copied"
   ),
 );
 
-it.effect("an empty database retries and a layout mismatch refuses permanently", () =>
+it.effect("an empty database retries, a WAL-only database recovers, layout refuses", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -490,6 +490,34 @@ it.effect("an empty database retries and a layout mismatch refuses permanently",
     const empty = yield* failureOf(fixture.importState(true));
     expect(empty?.retryable).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+
+    // A nonempty but unrecoverable WAL beside the 0-byte database
+    // still retries, and the source WAL is left untouched: opening
+    // the source would make SQLite delete it unread.
+    yield* fs.writeFileString(`${fixture.sourceDatabase}-wal`, "not a wal");
+    const garbageWal = yield* failureOf(fixture.importState(true));
+    expect(garbageWal?.retryable).toBe(true);
+    expect(yield* fs.readFileString(`${fixture.sourceDatabase}-wal`)).toBe("not a wal");
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+
+    // A clean WAL holding the whole conversation recovers in
+    // staging and installs, source files still untouched.
+    const walSource = path.join(fixture.root, "wal-source.db");
+    let walDatabase: NodeSqlite.DatabaseSync | undefined;
+    yield* Effect.sync(() => {
+      walDatabase = new NodeSqlite.DatabaseSync(walSource);
+      walDatabase.exec(
+        "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; " +
+          "CREATE TABLE native_state (value TEXT NOT NULL); " +
+          "INSERT INTO native_state VALUES ('wal snapshot');",
+      );
+    });
+    yield* fs.copyFile(`${walSource}-wal`, `${fixture.sourceDatabase}-wal`);
+    yield* Effect.sync(() => walDatabase?.close());
+    expect(yield* fixture.importState(true)).toBe(true);
+    expect(yield* readNativeState(fixture.destinationDatabase)).toBe("wal snapshot");
+    expect(Number((yield* fs.stat(fixture.sourceDatabase)).size)).toBe(0);
+    expect(Number((yield* fs.stat(`${fixture.sourceDatabase}-wal`)).size)).toBeGreaterThan(0);
   }).pipe(
     Effect.scoped,
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
@@ -1814,6 +1842,46 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getu
       Effect.scoped,
       Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
     ),
+);
+
+it.effect("a brain copy failing ENOSPC or EDQUOT is a destination failure", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* makeFixture();
+    // copyFile names the source path even when the destination
+    // filesystem is full or over quota, so the side must come from
+    // the error code, not the path it names.
+    for (const code of ["ENOSPC", "EDQUOT"] as const) {
+      const fullFs = {
+        ...fs,
+        copyFile: (from: string, to: string) =>
+          to.includes(`${path.sep}.import-${conversationId}-`) &&
+          to.endsWith(path.join("notes", "note.txt"))
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "FileSystem",
+                  method: "copyFile",
+                  pathOrDescriptor: from,
+                  cause: Object.assign(new Error(`${code}: no space left on device`), { code }),
+                }),
+              )
+            : fs.copyFile(from, to),
+      };
+      const error = yield* failureOf(
+        fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, fullFs)),
+      );
+      expect(error?.retryable).toBe(true);
+      expect(error?.side).toBe("destination");
+      expect(error?.path).toContain(`.import-${conversationId}-`);
+      expect(error?.path.endsWith(path.join("notes", "note.txt"))).toBe(true);
+      expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
+    }
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  ),
 );
 
 it.effect("crash recovery breaks staging mtime ties by name", () =>

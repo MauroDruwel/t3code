@@ -89,7 +89,10 @@ async function readDatabaseWorkspacePaths(
     if (
       metadata === undefined ||
       metadata.workspaceUris.length === 0 ||
-      (metadata.sessionId !== undefined && metadata.sessionId !== sessionId)
+      // Conversation ids are case-insensitive: the metadata inside a
+      // copied database keeps the source casing, the caller may not.
+      (metadata.sessionId !== undefined &&
+        metadata.sessionId.toLowerCase() !== sessionId.toLowerCase())
     ) {
       return undefined;
     }
