@@ -367,11 +367,13 @@ const make = Effect.gen(function* () {
                 // A manual rename before any run survives.
                 const importedTitle = thread.title.trim() === "" ? "Untitled thread" : thread.title;
                 const previousTitle = previousTitles.get(antigravityKey(source));
+                const previousSource = previousSources.get(antigravityKey(source));
                 const titleEvents: ReadonlyArray<OrchestrationV2DomainEvent> =
                   thread.source === "antigravity" &&
                   runs.length === 0 &&
                   lockedThread.title !== importedTitle &&
-                  previousTitle === lockedThread.title
+                  previousTitle === lockedThread.title &&
+                  previousSource?.seenTitle !== importedTitle
                     ? [
                         {
                           // writeAllocated replaces this with an allocated id.
@@ -384,13 +386,9 @@ const make = Effect.gen(function* () {
                         },
                       ]
                     : [];
-                // A manual rename must not advance the recorded baseline:
-                // recording the new source title would let the next source
-                // rename overwrite the manual title as if it were imported.
-                const previousSource = previousSources.get(antigravityKey(source));
-                // Diverged transcripts keep their old recorded identity:
-                // only the seen title advances, so divergence stays
-                // visible without re-reading for an ignored rename.
+                // A manual rename must not advance the recorded baseline.
+                // Diverged transcripts keep their old recorded identity and
+                // advance only seenTitle so divergence stays visible.
                 const seenOnlySource =
                   thread.source === "antigravity" &&
                   previousTitle !== undefined &&

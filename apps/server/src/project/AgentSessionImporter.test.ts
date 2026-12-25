@@ -808,6 +808,76 @@ it.effect("re-import keeps a manual rename back to an older imported title", () 
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
+it.effect(
+  "re-import does not reapply an ignored rename after manual rename back to the baseline",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const first = candidate(CODEX_MODEL_SELECTION, "ignored-rename-back", "antigravity");
+      first.source.title = "Title A";
+      first.thread.title = "Title A";
+      const threadId = importId(first);
+      yield* (yield* makeImporter([first])).run;
+
+      const manualRename = (title: string, suffix: string) =>
+        projections.getThreadRecords(threadId, []).pipe(
+          Effect.flatMap(({ thread }) =>
+            sink.write({
+              events: [
+                {
+                  id: EventId.make(`${threadId}:${suffix}`),
+                  type: "thread.metadata-updated",
+                  threadId,
+                  providerInstanceId: thread.providerInstanceId,
+                  occurredAt: now,
+                  payload: { ...thread, title },
+                },
+              ],
+            }),
+          ),
+        );
+      yield* manualRename("Manual title", "manual-1");
+
+      const makeRevision = (size: number, mtimeMs: number, title: string, extras: number) => {
+        const next = candidate(
+          CODEX_MODEL_SELECTION,
+          first.source.providerSessionId,
+          "antigravity",
+        );
+        next.source.size = size;
+        next.source.mtimeMs = mtimeMs;
+        next.source.title = title;
+        next.thread.title = title;
+        for (let i = 0; i < extras; i += 1) {
+          next.thread.messages.push({
+            role: "user" as const,
+            text: `Revision ${i + 1}`,
+            createdAt: timestamp,
+          });
+        }
+        return next;
+      };
+
+      yield* (yield* makeImporter([makeRevision(200, 3, "Title B", 1)])).run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Manual title");
+
+      yield* manualRename("Title A", "manual-back-to-a");
+      yield* (yield* makeImporter([makeRevision(300, 4, "Title B", 2)])).run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Title A");
+      expect(
+        (
+          (yield* runtimeOf(threadId))?.runtimePayload as {
+            importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+          }
+        )?.importedTranscripts?.at(-1),
+      ).toMatchObject({ title: "Title A", seenTitle: "Title B" });
+
+      yield* (yield* makeImporter([makeRevision(400, 5, "Title C", 3)])).run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Title C");
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
 it.effect("re-import brings back a deleted import thread with its continued transcript", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;

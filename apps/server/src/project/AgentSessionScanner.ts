@@ -2606,15 +2606,11 @@ export const make = Effect.gen(function* () {
       });
       summaryStores.push({ storeDir, dbPath, dbMtimeMs });
     }
-    // Partition the summary byte budget per present store so one oversized
-    // database cannot starve later stores' summaries or /rename titles.
-    const summaryShares = splitOperationBudget(SUMMARY_BYTES_BUDGET, summaryStores.length);
-    for (const [storeIndex, { storeDir, dbPath, dbMtimeMs }] of summaryStores.entries()) {
-      const storeByteBudget = summaryShares[storeIndex] ?? 0;
+    const readSummaryStore = (dbPath: string, storeByteBudget: number) =>
       // Cap every column in SQL and iterate under a byte budget: the
       // summary database is another program's file, and one row must not
       // be able to allocate unbounded title/workspace strings.
-      const summaryRead = yield* Effect.try({
+      Effect.try({
         try: () => {
           const database = new NodeSqlite.DatabaseSync(dbPath, {
             readOnly: true,
@@ -2625,6 +2621,8 @@ export const make = Effect.gen(function* () {
             const rows: Array<unknown> = [];
             let bytesUsed = 0;
             let overflow = false;
+            let byteOverflow = false;
+            let nextRowBytes = 0;
             const statement = database.prepare(
               "SELECT substr(conversation_id, 1, 64) AS conversation_id, " +
                 "substr(title, 1, 1024) AS title, " +
@@ -2650,12 +2648,14 @@ export const make = Effect.gen(function* () {
               }
               if (bytesUsed + rowBytes > storeByteBudget) {
                 overflow = true;
+                byteOverflow = true;
+                nextRowBytes = rowBytes;
                 break;
               }
               bytesUsed += rowBytes;
               rows.push(row);
             }
-            return { rows, overflow };
+            return { rows, bytesUsed, overflow, byteOverflow, nextRowBytes, failed: false };
           } finally {
             database.close();
           }
@@ -2668,10 +2668,73 @@ export const make = Effect.gen(function* () {
           return Effect.logWarning("Could not read Antigravity conversation summaries", {
             databasePath: dbPath,
             cause,
-          }).pipe(Effect.as({ rows: [] as Array<unknown>, overflow: false }));
+          }).pipe(
+            Effect.as({
+              rows: [] as Array<unknown>,
+              bytesUsed: 0,
+              overflow: false,
+              byteOverflow: false,
+              nextRowBytes: 0,
+              failed: true,
+            }),
+          );
         }),
       );
-      if (summaryRead.overflow) {
+    // Partition the summary byte budget per present store so one oversized
+    // database cannot starve later stores, then redistribute unused bytes.
+    const summaryShares = splitOperationBudget(SUMMARY_BYTES_BUDGET, summaryStores.length);
+    const summaryStates: Array<{
+      readonly storeDir: string;
+      readonly dbPath: string;
+      readonly dbMtimeMs: number;
+      rows: Array<unknown>;
+      bytesUsed: number;
+      overflow: boolean;
+      byteOverflow: boolean;
+      nextRowBytes: number;
+    }> = [];
+    for (const [storeIndex, store] of summaryStores.entries()) {
+      const read = yield* readSummaryStore(store.dbPath, summaryShares[storeIndex] ?? 0);
+      summaryStates.push({ ...store, ...read });
+    }
+    let remainingSummaryBytes =
+      SUMMARY_BYTES_BUDGET - summaryStates.reduce((total, state) => total + state.bytesUsed, 0);
+    while (remainingSummaryBytes > 0) {
+      const overflowing = summaryStates.filter((state) => state.byteOverflow);
+      if (overflowing.length === 0) break;
+      const extraShares = splitOperationBudget(remainingSummaryBytes, overflowing.length);
+      const active = overflowing.filter(
+        (state, index) => state.nextRowBytes <= (extraShares[index] ?? 0),
+      );
+      if (active.length === 0) break;
+      const activeShares = splitOperationBudget(remainingSummaryBytes, active.length);
+      let progressed = false;
+      for (const [index, state] of active.entries()) {
+        const previousBytesUsed = state.bytesUsed;
+        const reread = yield* readSummaryStore(
+          state.dbPath,
+          previousBytesUsed + (activeShares[index] ?? 0),
+        );
+        if (reread.failed) {
+          state.overflow = true;
+          state.byteOverflow = false;
+          continue;
+        }
+        if (reread.bytesUsed > previousBytesUsed || !reread.byteOverflow) {
+          progressed = true;
+        }
+        state.rows = reread.rows;
+        state.bytesUsed = reread.bytesUsed;
+        state.overflow = reread.overflow;
+        state.byteOverflow = reread.byteOverflow;
+        state.nextRowBytes = reread.nextRowBytes;
+      }
+      if (!progressed) break;
+      remainingSummaryBytes =
+        SUMMARY_BYTES_BUDGET - summaryStates.reduce((total, state) => total + state.bytesUsed, 0);
+    }
+    for (const { storeDir, dbPath, dbMtimeMs, rows, overflow } of summaryStates) {
+      if (overflow) {
         truncated = true;
         summaryScanIncomplete = true;
       }
@@ -2690,7 +2753,7 @@ export const make = Effect.gen(function* () {
           : 0;
       const databaseMtimeMs = Math.max(dbMtimeMs, walMtimeMs);
       const queue: Array<AntigravityEntry> = [];
-      for (const rawRow of summaryRead.rows) {
+      for (const rawRow of rows) {
         const decodedRow = decodeAntigravitySummaryRow(rawRow);
         if (Option.isNone(decodedRow)) continue;
         const row = decodedRow.value;
