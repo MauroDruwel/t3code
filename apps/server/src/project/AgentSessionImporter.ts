@@ -278,10 +278,14 @@ const make = Effect.gen(function* () {
           }
           const driver = ProviderDriverKind.make(thread.source);
           // Pi resumes by session file path; its session UUID only names the thread.
+          // Antigravity ids are case-insensitive: resume references use
+          // the lowercased id, like the provider session id. Others exact.
           const nativeThreadId =
             thread.source === "pi"
               ? source.filePath
-              : (thread.nativeSessionId ?? thread.providerSessionId);
+              : thread.source === "antigravity"
+                ? (thread.nativeSessionId ?? thread.providerSessionId).toLowerCase()
+                : (thread.nativeSessionId ?? thread.providerSessionId);
           const persistRuntime = runtimes.upsert({
             threadId,
             providerName: driver,

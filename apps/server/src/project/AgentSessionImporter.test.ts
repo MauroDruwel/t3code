@@ -1316,7 +1316,10 @@ it.effect("imports an Antigravity session end to end and dedupes a second import
     const workspace = path.join(homeDir, "my project");
     const geminiHome = path.join(homeDir, ".gemini");
     const serverBaseDir = path.join(homeDir, "server");
-    const conversationId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    // The source store names the conversation in upper case; the
+    // imported thread and every resume reference use the lowercased id.
+    const conversationId = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+    const importedId = conversationId.toLowerCase();
     const storeDir = path.join(geminiHome, "antigravity");
     yield* fs.makeDirectory(workspace, { recursive: true });
 
@@ -1428,7 +1431,7 @@ it.effect("imports an Antigravity session end to end and dedupes a second import
     });
     expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
 
-    const threadId = ThreadId.make(`import:antigravity:${conversationId}`);
+    const threadId = ThreadId.make(`import:antigravity:${importedId}`);
     const records = yield* projections.getThreadRecords(threadId, ["messages", "providerThreads"]);
     expect(records.thread).toMatchObject({
       projectId,
@@ -1445,13 +1448,13 @@ it.effect("imports an Antigravity session end to end and dedupes a second import
     expect(records.providerThreads).toHaveLength(1);
     expect(records.providerThreads[0]).toMatchObject({
       driver: ProviderDriverKind.make("antigravity"),
-      nativeThreadRef: { nativeId: conversationId, strength: "strong" },
+      nativeThreadRef: { nativeId: importedId, strength: "strong" },
       status: "not_loaded",
     });
     const runtime = yield* runtimeOf(threadId);
     expect(runtime).toMatchObject({
       providerInstanceId: ProviderInstanceId.make("antigravity"),
-      resumeCursor: { threadId: conversationId },
+      resumeCursor: { threadId: importedId },
       runtimePayload: { cwd: workspace },
     });
     expect(
