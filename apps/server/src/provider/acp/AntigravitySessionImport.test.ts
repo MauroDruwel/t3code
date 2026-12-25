@@ -63,57 +63,137 @@ const readNativeState = (databasePath: string) =>
     }
   });
 
+const provideTestLayers = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+  );
+
+const permissionDenied = (method: string, pathOrDescriptor: string) =>
+  PlatformError.systemError({
+    _tag: "PermissionDenied",
+    module: "FileSystem",
+    method,
+    pathOrDescriptor,
+  });
+
+const entriesWithPrefix = (fs: FileSystem.FileSystem, directory: string, prefix: string) =>
+  fs
+    .readDirectory(directory)
+    .pipe(Effect.map((entries) => entries.filter((entry) => entry.startsWith(prefix))));
+
+// Report the metadata sidecar at a small size, as if it grew after
+// being charged: the bounded read must drop it past the cap.
+const smallMetadataStatFs = (fs: FileSystem.FileSystem, sourceMetadata: string) => ({
+  ...fs,
+  stat: (target: string) =>
+    fs
+      .stat(target)
+      .pipe(
+        Effect.map((info) =>
+          target === sourceMetadata ? { ...info, size: ByteSize.bytes(100) } : info,
+        ),
+      ),
+});
+
+// Keep a staged directory read-only (chmodPrivate would tighten it
+// back to 0700), so writes into it fail with EACCES.
+const readOnlyStagingFs = (fs: FileSystem.FileSystem, path: Path.Path, suffix: string) => {
+  const isStaged = (target: string) =>
+    target.includes(`${path.sep}.import-${conversationId}-`) && target.endsWith(suffix);
+  return {
+    ...fs,
+    chmod: (target: string, mode: number) =>
+      isStaged(target) ? fs.chmod(target, 0o500) : fs.chmod(target, mode),
+    makeDirectory: (target: string, options?: Parameters<typeof fs.makeDirectory>[1]) =>
+      fs
+        .makeDirectory(target, options)
+        .pipe(Effect.andThen(isStaged(target) ? fs.chmod(target, 0o500) : Effect.void)),
+  };
+};
+
+const storePaths = (path: Path.Path, store: string, id: string = conversationId) => ({
+  brain: path.join(store, "brain", id),
+  database: path.join(store, "conversations", `${id}.db`),
+  metadata: path.join(store, "conversations", `${id}.meta`),
+  note: path.join(store, "brain", id, "notes", "note.txt"),
+  transcript: path.join(store, "brain", id, ".system_generated", "logs", "transcript.jsonl"),
+});
+
+const writeNestedFile = (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  file: string,
+  contents: string,
+) =>
+  fs
+    .makeDirectory(path.dirname(file), { recursive: true })
+    .pipe(Effect.andThen(fs.writeFileString(file, contents)));
+
+const writeStoreDatabase = (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  database: string,
+  value: string,
+) =>
+  fs
+    .makeDirectory(path.dirname(database), { recursive: true })
+    .pipe(Effect.andThen(writeNativeState(database, value)));
+
 const makeFixture = Effect.fn(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-import-" }));
   const sourceStore = path.join(root, "source");
-  const transcriptPath = path.join(
-    sourceStore,
-    "brain",
-    conversationId,
-    ".system_generated",
-    "logs",
-    "transcript.jsonl",
-  );
-  const sourceDatabase = path.join(sourceStore, "conversations", `${conversationId}.db`);
-  yield* fs.makeDirectory(path.dirname(transcriptPath), { recursive: true });
-  yield* fs.writeFileString(transcriptPath, "{}\n");
-  yield* fs.makeDirectory(path.dirname(sourceDatabase), { recursive: true });
-  yield* writeNativeState(sourceDatabase, "previous snapshot");
-  const sourceMetadata = path.join(sourceStore, "conversations", `${conversationId}.meta`);
+  const source = storePaths(path, sourceStore);
+  yield* writeNestedFile(fs, path, source.transcript, "{}\n");
+  yield* writeStoreDatabase(fs, path, source.database, "previous snapshot");
   yield* fs.writeFileString(
-    sourceMetadata,
+    source.metadata,
     JSON.stringify({ cwd: path.join(root, "workspace", "subdir"), title: "kept" }),
   );
-  const sourceBrainNote = path.join(sourceStore, "brain", conversationId, "notes", "note.txt");
-  yield* fs.makeDirectory(path.dirname(sourceBrainNote), { recursive: true });
-  yield* fs.writeFileString(sourceBrainNote, "previous brain");
+  yield* writeNestedFile(fs, path, source.note, "previous brain");
 
   const stateDir = path.join(root, "state");
   yield* fs.makeDirectory(stateDir, { recursive: true });
   const directories = yield* resolveAntigravityInstanceDirectories(stateDir, providerInstanceId);
   const acpDirectory = path.join(directories.profile, "antigravity-acp");
-  const destinationDatabase = path.join(acpDirectory, "conversations", `${conversationId}.db`);
-  const destinationBrain = path.join(acpDirectory, "brain", conversationId);
-  const destinationMetadata = path.join(acpDirectory, "conversations", `${conversationId}.meta`);
+  const destination = storePaths(path, acpDirectory);
   const destinationCwd = path.join(root, "workspace");
   const importState = (refreshExisting: boolean) =>
     importAntigravitySessionState({
       stateDir,
       providerInstanceId,
       conversationId,
-      sourceFilePath: transcriptPath,
+      sourceFilePath: source.transcript,
       destinationCwd,
+      refreshExisting,
+    });
+  const importFrom = (sourceFilePaths: ReadonlyArray<string>, refreshExisting: boolean) =>
+    importAntigravitySessionState({
+      stateDir,
+      providerInstanceId,
+      conversationId,
+      sourceFilePath: sourceFilePaths[0]!,
+      sourceFilePaths,
+      destinationCwd,
+      refreshExisting,
+    });
+  const importWithoutCwd = (refreshExisting: boolean) =>
+    importAntigravitySessionState({
+      stateDir,
+      providerInstanceId,
+      conversationId,
+      sourceFilePath: source.transcript,
       refreshExisting,
     });
 
   expect(yield* importState(false)).toBe(true);
-  expect(yield* readNativeState(destinationDatabase)).toBe("previous snapshot");
-  yield* writeNativeState(sourceDatabase, "refreshed snapshot");
-  yield* fs.writeFileString(sourceBrainNote, "refreshed brain");
+  expect(yield* readNativeState(destination.database)).toBe("previous snapshot");
+  yield* writeNativeState(source.database, "refreshed snapshot");
+  yield* fs.writeFileString(source.note, "refreshed brain");
   yield* fs.writeFileString(
-    sourceMetadata,
+    source.metadata,
     JSON.stringify({ cwd: path.join(root, "workspace", "subdir"), title: "refreshed" }),
   );
 
@@ -121,41 +201,68 @@ const makeFixture = Effect.fn(function* () {
     root,
     sourceStore,
     acpDirectory,
-    destinationBrain,
+    destinationBrain: destination.brain,
     destinationCwd,
-    destinationDatabase,
-    destinationMetadata,
+    destinationDatabase: destination.database,
+    destinationMetadata: destination.metadata,
+    destinationNote: destination.note,
+    importFrom,
     importState,
-    sourceBrainNote,
-    sourceDatabase,
-    sourceMetadata,
+    importWithoutCwd,
+    sourceBrainNote: source.note,
+    sourceDatabase: source.database,
+    sourceMetadata: source.metadata,
     stateDir,
-    transcriptPath,
+    transcriptPath: source.transcript,
   };
 });
 
+type Fixture = {
+  readonly destinationBrain: string;
+  readonly destinationDatabase: string;
+  readonly destinationMetadata: string;
+};
+
+const setup = Effect.fn(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const fixture = yield* makeFixture();
+  return { fs, path, fixture };
+});
+
+// Move the live snapshot into staging as previous-0/1/2, as a crash
+// mid-install would leave it.
+const movePreviousToStaging = (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  fixture: Fixture,
+  staging: string,
+  options?: { readonly brain?: boolean },
+) =>
+  Effect.gen(function* () {
+    const previous = (index: number, name: string) =>
+      path.join(staging, `previous-${index}-${name}`);
+    yield* fs.makeDirectory(staging, { recursive: true });
+    yield* fs.rename(fixture.destinationDatabase, previous(0, `${conversationId}.db`));
+    yield* fs.rename(fixture.destinationMetadata, previous(1, `${conversationId}.meta`));
+    if (options?.brain !== false) {
+      yield* fs.rename(fixture.destinationBrain, previous(2, conversationId));
+    }
+  });
+
 it.effect("refresh replaces the snapshot and leaves no previous copy behind", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const fixture = yield* makeFixture();
+    const { fs, fixture } = yield* setup();
 
     expect(yield* fixture.importState(true)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
-    expect(leftovers).toEqual([]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* entriesWithPrefix(fs, fixture.acpDirectory, ".import-")).toEqual([]);
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a failed install restores the previous snapshot and a retry copies again", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
 
     // Fail installing the brain, after the database and metadata renames:
     // the partial install is removed, the previous snapshot is renamed
@@ -171,62 +278,37 @@ it.effect("a failed install restores the previous snapshot and a retry copies ag
           to === fixture.destinationBrain;
         if (installBrain && failBrainInstall) {
           failBrainInstall = false;
-          return Effect.fail(
-            PlatformError.systemError({
-              _tag: "PermissionDenied",
-              module: "FileSystem",
-              method: "rename",
-              pathOrDescriptor: from,
-            }),
-          );
+          return Effect.fail(permissionDenied("rename", from));
         }
         return fs.rename(from, to);
       },
     };
-    const exit = yield* fixture
-      .importState(true)
-      .pipe(Effect.provideService(FileSystem.FileSystem, failingFs), Effect.exit);
-    expect(exit._tag).toBe("Failure");
-    if (exit._tag !== "Failure") return;
-    const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
-    expect(isImportError(error)).toBe(true);
-    if (isImportError(error)) {
-      expect(error.retryable).toBe(true);
-      expect(error.side).toBe("destination");
-      // The failing rename named the staged brain, not the database.
-      expect(error.path).toContain(`.import-${conversationId}-`);
-      expect(error.path.endsWith(path.join("brain", conversationId))).toBe(true);
-    }
+    const error = yield* failureOf(
+      fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, failingFs)),
+    );
+    expect(error?.retryable).toBe(true);
+    expect(error?.side).toBe("destination");
+    // The failing rename named the staged brain, not the database.
+    expect(error?.path).toContain(`.import-${conversationId}-`);
+    expect(error?.path.endsWith(path.join("brain", conversationId))).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
     expect(JSON.parse(yield* fs.readFileString(fixture.destinationMetadata))).toEqual({
       cwd: fixture.destinationCwd,
       title: "kept",
     });
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "previous brain",
-    );
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
-    expect(leftovers).toEqual([]);
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("previous brain");
+    expect(yield* entriesWithPrefix(fs, fixture.acpDirectory, ".import-")).toEqual([]);
 
     // The source store is untouched, so the retry installs the refresh.
     expect(yield* fixture.importState(true)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "refreshed brain",
-    );
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("refreshed brain");
+  }).pipe(provideTestLayers),
 );
 
 it.effect("refresh rewrites the metadata cwd and replaces brain contents", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
 
     // The source recorded a subdirectory of the destination workspace;
     // resume matching compares the sidecar cwd exactly, so the staged
@@ -235,44 +317,32 @@ it.effect("refresh rewrites the metadata cwd and replaces brain contents", () =>
       cwd: fixture.destinationCwd,
       title: "kept",
     });
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "previous brain",
-    );
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("previous brain");
 
     expect(yield* fixture.importState(true)).toBe(true);
     expect(JSON.parse(yield* fs.readFileString(fixture.destinationMetadata))).toEqual({
       cwd: fixture.destinationCwd,
       title: "refreshed",
     });
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "refreshed brain",
-    );
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("refreshed brain");
     if (path.sep !== "\\") {
       expect((yield* fs.lstat(fixture.destinationDatabase)).mode & 0o777).toBe(0o600);
       expect((yield* fs.lstat(fixture.destinationMetadata)).mode & 0o777).toBe(0o600);
-      expect(
-        (yield* fs.lstat(path.join(fixture.destinationBrain, "notes", "note.txt"))).mode & 0o777,
-      ).toBe(0o600);
+      expect((yield* fs.lstat(fixture.destinationNote)).mode & 0o777).toBe(0o600);
       expect((yield* fs.lstat(fixture.destinationBrain)).mode & 0o777).toBe(0o700);
       expect((yield* fs.lstat(fixture.acpDirectory)).mode & 0o777).toBe(0o700);
     }
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a partial destination is completed instead of kept as existing", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
 
     // Annotation, metadata, and brain without a database: not resumable.
     yield* fs.remove(fixture.destinationDatabase, { force: true });
     const annotation = path.join(fixture.acpDirectory, "annotations", `${conversationId}.pbtxt`);
-    yield* fs.makeDirectory(path.dirname(annotation), { recursive: true });
-    yield* fs.writeFileString(annotation, "kept annotation");
+    yield* writeNestedFile(fs, path, annotation, "kept annotation");
     expect(yield* fixture.importState(false)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
     expect(yield* fs.readFileString(annotation)).toBe("kept annotation");
@@ -282,52 +352,34 @@ it.effect("a partial destination is completed instead of kept as existing", () =
     yield* writeNativeState(fixture.destinationDatabase, "partial snapshot");
     expect(yield* fixture.importState(false)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "refreshed brain",
-    );
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("refreshed brain");
 
     // Complete now: a non-refresh import keeps it.
     yield* writeNativeState(fixture.destinationDatabase, "advanced snapshot");
     expect(yield* fixture.importState(false)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("advanced snapshot");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("an over-budget brain aborts the copy and cleans up staging", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     const huge = path.join(path.dirname(fixture.sourceBrainNote), "huge.bin");
     yield* fs.writeFileString(huge, "");
     // Sparse: the size check must refuse before any bytes are copied.
     yield* fs.truncate(huge, 600 * 1024 * 1024);
 
-    const exit = yield* fixture.importState(true).pipe(Effect.exit);
-    expect(exit._tag).toBe("Failure");
-    if (exit._tag !== "Failure") return;
-    const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
-    expect(isImportError(error)).toBe(true);
-    if (isImportError(error)) expect(error.retryable).toBe(false);
+    const error = yield* failureOf(fixture.importState(true));
+    expect(error?.retryable).toBe(false);
     // Previous snapshot untouched, no staging left behind.
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
-    expect(leftovers).toEqual([]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* entriesWithPrefix(fs, fixture.acpDirectory, ".import-")).toEqual([]);
+  }).pipe(provideTestLayers),
 );
 
 it.effect("concurrent imports of one conversation serialize", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const fixture = yield* makeFixture();
+    const { fs, fixture } = yield* setup();
     yield* fs.remove(fixture.destinationDatabase, { force: true });
     yield* fs.remove(fixture.destinationBrain, { recursive: true, force: true });
     yield* fs.remove(fixture.destinationMetadata, { force: true });
@@ -337,43 +389,26 @@ it.effect("concurrent imports of one conversation serialize", () =>
     });
     expect(results).toEqual([true, true]);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
-    expect(leftovers).toEqual([]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* entriesWithPrefix(fs, fixture.acpDirectory, ".import-")).toEqual([]);
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a symlinked brain entry is a permanent refusal", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     yield* fs.symlink(
       fixture.sourceDatabase,
       path.join(path.dirname(fixture.sourceBrainNote), "linked.db"),
     );
 
-    const exit = yield* fixture.importState(true).pipe(Effect.exit);
-    expect(exit._tag).toBe("Failure");
-    if (exit._tag !== "Failure") return;
-    const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
-    expect(isImportError(error)).toBe(true);
-    if (isImportError(error)) expect(error.retryable).toBe(false);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    const error = yield* failureOf(fixture.importState(true));
+    expect(error?.retryable).toBe(false);
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a destination symlink is refused before completeness, stale sidecars untouched", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
 
     // Broken link: stat reports it missing, but installing over it would
     // fail retryably forever. It is a deterministic refusal instead.
@@ -391,19 +426,13 @@ it.effect("a destination symlink is refused before completeness, stale sidecars 
     const linked = yield* failureOf(fixture.importState(false));
     expect(linked?.retryable).toBe(false);
     expect(yield* readNativeState(fixture.sourceDatabase)).toBe("refreshed snapshot");
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "previous brain",
-    );
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("previous brain");
+  }).pipe(provideTestLayers),
 );
 
 it.effect("refresh removes stale destination sidecars the source no longer has", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const fixture = yield* makeFixture();
+    const { fs, fixture } = yield* setup();
     for (const suffix of ["-wal", "-shm", "-journal"] as const) {
       yield* fs.writeFileString(`${fixture.destinationDatabase}${suffix}`, "stale");
     }
@@ -415,63 +444,28 @@ it.effect("refresh removes stale destination sidecars the source no longer has",
       expect(yield* fs.exists(`${fixture.destinationDatabase}${suffix}`)).toBe(false);
     }
     expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a later store copy is tried when the first database cannot be copied", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     yield* fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
 
-    const secondStore = path.join(fixture.root, "second-store");
-    const secondTranscript = path.join(
-      secondStore,
-      "brain",
-      conversationId,
-      ".system_generated",
-      "logs",
-      "transcript.jsonl",
-    );
-    yield* fs.makeDirectory(path.dirname(secondTranscript), { recursive: true });
-    yield* fs.writeFileString(secondTranscript, "{}\n");
-    const secondDatabase = path.join(secondStore, "conversations", `${conversationId}.db`);
-    yield* fs.makeDirectory(path.dirname(secondDatabase), { recursive: true });
-    yield* writeNativeState(secondDatabase, "second snapshot");
-    const secondNote = path.join(secondStore, "brain", conversationId, "notes", "note.txt");
-    yield* fs.makeDirectory(path.dirname(secondNote), { recursive: true });
-    yield* fs.writeFileString(secondNote, "second brain");
+    const second = storePaths(path, path.join(fixture.root, "second-store"));
+    yield* writeNestedFile(fs, path, second.transcript, "{}\n");
+    yield* writeStoreDatabase(fs, path, second.database, "second snapshot");
+    yield* writeNestedFile(fs, path, second.note, "second brain");
 
-    expect(
-      yield* importAntigravitySessionState({
-        stateDir: fixture.stateDir,
-        providerInstanceId,
-        conversationId,
-        sourceFilePath: fixture.transcriptPath,
-        sourceFilePaths: [fixture.transcriptPath, secondTranscript],
-        destinationCwd: fixture.destinationCwd,
-        refreshExisting: true,
-      }),
-    ).toBe(true);
+    expect(yield* fixture.importFrom([fixture.transcriptPath, second.transcript], true)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("second snapshot");
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "second brain",
-    );
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("second brain");
+  }).pipe(provideTestLayers),
 );
 
 it.effect("an empty database retries even with a WAL beside it, layout refuses", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
 
     const layout = yield* failureOf(
       importAntigravitySessionState({
@@ -522,17 +516,12 @@ it.effect("an empty database retries even with a WAL beside it, layout refuses",
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
     expect(Number((yield* fs.stat(fixture.sourceDatabase)).size)).toBe(0);
     expect(Number((yield* fs.stat(`${fixture.sourceDatabase}-wal`)).size)).toBeGreaterThan(0);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a symlinked source database charges the target size", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     const huge = path.join(fixture.root, "huge.db");
     yield* fs.writeFileString(huge, "");
     yield* fs.truncate(huge, 300 * 1024 * 1024);
@@ -542,16 +531,12 @@ it.effect("a symlinked source database charges the target size", () =>
     const error = yield* failureOf(fixture.importState(true));
     expect(error?.retryable).toBe(false);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("an oversized metadata sidecar is dropped instead of charged or read", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const fixture = yield* makeFixture();
+    const { fs, fixture } = yield* setup();
     // Sparse 300 MiB: over the per-file copy cap, so charging the
     // dispensable sidecar would refuse the whole copy before the
     // staging drop could discard it.
@@ -564,28 +549,15 @@ it.effect("an oversized metadata sidecar is dropped instead of charged or read",
 
     // Without a destination cwd the sidecar is dropped too, never
     // copied verbatim past the staging cap.
-    expect(
-      yield* importAntigravitySessionState({
-        stateDir: fixture.stateDir,
-        providerInstanceId,
-        conversationId,
-        sourceFilePath: fixture.transcriptPath,
-        refreshExisting: true,
-      }),
-    ).toBe(true);
+    expect(yield* fixture.importWithoutCwd(true)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
     expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("backup growth is charged against the budget the brain copy spends", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // Two brain files that fit the 512 MiB budget on their own, but not
     // once a backup that grew to 250 MiB is charged for its growth.
     for (const name of ["a.bin", "b.bin"]) {
@@ -614,26 +586,17 @@ it.effect("backup growth is charged against the budget the brain copy spends", (
     );
     expect(error?.retryable).toBe(false);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
-    expect(leftovers).toEqual([]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* entriesWithPrefix(fs, fixture.acpDirectory, ".import-")).toEqual([]);
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a symlinked source database charges its real sidecars", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // SQLite reads the WAL beside the real database, not beside the link,
     // so that is the sidecar the copy budget must charge.
     const realDatabase = path.join(fixture.root, "real", `${conversationId}.db`);
-    yield* fs.makeDirectory(path.dirname(realDatabase), { recursive: true });
-    yield* writeNativeState(realDatabase, "linked snapshot");
+    yield* writeStoreDatabase(fs, path, realDatabase, "linked snapshot");
     yield* fs.writeFileString(`${realDatabase}-wal`, "");
     yield* fs.truncate(`${realDatabase}-wal`, 300 * 1024 * 1024);
     yield* fs.remove(fixture.sourceDatabase, { force: true });
@@ -642,60 +605,38 @@ it.effect("a symlinked source database charges its real sidecars", () =>
     const error = yield* failureOf(fixture.importState(true));
     expect(error?.retryable).toBe(false);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a missing fallback database does not mask a permanent refusal", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
-    const secondStore = path.join(fixture.root, "second-store");
-    const secondTranscript = path.join(
-      secondStore,
-      "brain",
-      conversationId,
-      ".system_generated",
-      "logs",
-      "transcript.jsonl",
-    );
-    yield* fs.makeDirectory(path.dirname(secondTranscript), { recursive: true });
-    yield* fs.writeFileString(secondTranscript, "{}\n");
-    const importFrom = (sourceFilePaths: ReadonlyArray<string>) =>
-      importAntigravitySessionState({
-        stateDir: fixture.stateDir,
-        providerInstanceId,
-        conversationId,
-        sourceFilePath: sourceFilePaths[0]!,
-        sourceFilePaths,
-        destinationCwd: fixture.destinationCwd,
-        refreshExisting: true,
-      });
+    const { fs, path, fixture } = yield* setup();
+    const second = storePaths(path, path.join(fixture.root, "second-store"));
+    yield* writeNestedFile(fs, path, second.transcript, "{}\n");
 
     // Preferred copy refuses permanently (brain symlink); the fallback
     // store has no database. Waiting for it would retry forever.
     const linked = path.join(path.dirname(fixture.sourceBrainNote), "linked.db");
     yield* fs.symlink(fixture.sourceDatabase, linked);
-    const refused = yield* failureOf(importFrom([fixture.transcriptPath, secondTranscript]));
+    const refused = yield* failureOf(
+      fixture.importFrom([fixture.transcriptPath, second.transcript], true),
+    );
     expect(refused?.retryable).toBe(false);
 
     // Reversed: the preferred copy has no database yet, so its later
     // appearance is still worth retrying for.
     yield* fs.remove(linked, { force: true });
     yield* fs.remove(fixture.sourceDatabase, { force: true });
-    const secondDatabase = path.join(secondStore, "conversations", `${conversationId}.db`);
-    yield* fs.makeDirectory(path.dirname(secondDatabase), { recursive: true });
-    yield* writeNativeState(secondDatabase, "second snapshot");
-    yield* fs.symlink(secondDatabase, path.join(secondStore, "brain", conversationId, "linked.db"));
+    yield* writeStoreDatabase(fs, path, second.database, "second snapshot");
+    yield* fs.symlink(second.database, path.join(second.brain, "linked.db"));
     const transcriptMtimeMs = Option.match((yield* fs.stat(fixture.transcriptPath)).mtime, {
       onNone: () => 0,
       onSome: (mtime) => mtime.getTime(),
     });
     yield* TestClock.setTime(transcriptMtimeMs);
-    expect(yield* importFrom([fixture.transcriptPath, secondTranscript])).toBe(false);
+    expect(yield* fixture.importFrom([fixture.transcriptPath, second.transcript], true)).toBe(
+      false,
+    );
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
 
     // Once the preferred transcript is older than the wait bound, its
@@ -703,31 +644,27 @@ it.effect("a missing fallback database does not mask a permanent refusal", () =>
     // refusal surfaces instead of retrying behind it forever.
     const oldSeconds = (transcriptMtimeMs - 8 * 24 * 60 * 60 * 1000) / 1000;
     yield* fs.utimes(fixture.transcriptPath, oldSeconds, oldSeconds);
-    const aged = yield* failureOf(importFrom([fixture.transcriptPath, secondTranscript]));
+    const aged = yield* failureOf(
+      fixture.importFrom([fixture.transcriptPath, second.transcript], true),
+    );
     expect(aged?.retryable).toBe(false);
     expect(aged?.detail).toContain("symbolic link");
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
 
     // With no fallback candidate either, the aged missing database is
     // itself the deterministic refusal.
-    yield* fs.remove(path.join(secondStore, "brain", conversationId, "linked.db"), {
-      force: true,
-    });
-    yield* fs.remove(secondDatabase, { force: true });
-    const missing = yield* failureOf(importFrom([fixture.transcriptPath]));
+    yield* fs.remove(path.join(second.brain, "linked.db"), { force: true });
+    yield* fs.remove(second.database, { force: true });
+    const missing = yield* failureOf(fixture.importFrom([fixture.transcriptPath], true));
     expect(missing?.retryable).toBe(false);
     expect(missing?.detail).toContain("database is missing");
     expect(missing?.path).toBe(fixture.sourceDatabase);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a vanished preferred transcript does not stay pending forever", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const fixture = yield* makeFixture();
+    const { fs, fixture } = yield* setup();
     yield* fs.remove(fixture.sourceDatabase, { force: true });
     // The transcript exists when its store resolves, then vanishes
     // before the missing-database wait checks it: that copy will
@@ -760,17 +697,12 @@ it.effect("a vanished preferred transcript does not stay pending forever", () =>
     expect(error?.detail).toContain("database is missing");
     expect(error?.path).toBe(fixture.sourceDatabase);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a complete destination wins before corrupt, empty, or over-budget source refusals", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, fixture } = yield* setup();
 
     // The destination snapshot is already resumable, so a source copy
     // that can no longer be copied must not un-record or replace it.
@@ -786,40 +718,26 @@ it.effect("a complete destination wins before corrupt, empty, or over-budget sou
     yield* fs.truncate(fixture.sourceDatabase, 300 * 1024 * 1024);
     expect(yield* fixture.importState(false)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "previous brain",
-    );
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("previous brain");
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a 0-byte destination database is partial and a copy replaces it", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, fixture } = yield* setup();
 
     // Database file plus brain, but the database is an empty
     // placeholder: existence alone must not count as resumable.
     yield* fs.truncate(fixture.destinationDatabase, 0);
     expect(yield* fixture.importState(false)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "refreshed brain",
-    );
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("refreshed brain");
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a corrupt sole database refuses permanently instead of retrying forever", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, fixture } = yield* setup();
     yield* fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
 
     // Refresh forces the copy attempt; the same bytes would fail the
@@ -827,24 +745,14 @@ it.effect("a corrupt sole database refuses permanently instead of retrying forev
     const error = yield* failureOf(fixture.importState(true));
     expect(error?.retryable).toBe(false);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "previous brain",
-    );
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
-    expect(leftovers).toEqual([]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("previous brain");
+    expect(yield* entriesWithPrefix(fs, fixture.acpDirectory, ".import-")).toEqual([]);
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a brain wider than the entry budget refuses before queueing its directories", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     const sourceBrain = path.join(fixture.sourceStore, "brain", conversationId);
     // Report a brain root wider than the whole entry budget without
     // creating ten thousand directories: the copy must charge the
@@ -884,17 +792,12 @@ it.effect("a brain wider than the entry budget refuses before queueing its direc
     // subdirectories was.
     expect(stagedBrainDirectories).toBe(1);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("brain nesting fits exactly 32 levels and refuses the 33rd", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // The brain root is level 1, so 31 nested directories reach
     // exactly the documented 32 levels.
     let nested = path.join(fixture.sourceStore, "brain", conversationId);
@@ -911,17 +814,12 @@ it.effect("brain nesting fits exactly 32 levels and refuses the 33rd", () =>
     expect(error?.retryable).toBe(false);
     expect(error?.detail).toContain("depth budget");
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a destination symlink appearing during staging refuses the install", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     const staleWal = `${fixture.destinationDatabase}-wal`;
     // Plant a broken destination link while the brain is staging,
     // after the up-front symlink check: the install must re-check
@@ -951,45 +849,28 @@ it.effect("a destination symlink appearing during staging refuses the install", 
     expect((yield* fs.lstat(staleWal)).type).toBe("SymbolicLink");
     // Nothing was moved aside or installed over the previous snapshot.
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "previous brain",
-    );
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
-    expect(leftovers).toEqual([]);
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("previous brain");
+    expect(yield* entriesWithPrefix(fs, fixture.acpDirectory, ".import-")).toEqual([]);
 
     yield* fs.remove(staleWal, { force: true });
     expect(yield* fixture.importState(true)).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("crash recovery restores the previous snapshot when the live database is absent", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // Simulate a crash after the previous snapshot was renamed into
     // staging and before the staged copy was installed.
     const staging = path.join(fixture.acpDirectory, `.import-${conversationId}-crash`);
-    yield* fs.makeDirectory(path.join(staging, "conversations"), { recursive: true });
-    yield* fs.writeFileString(
+    yield* writeNestedFile(
+      fs,
+      path,
       path.join(staging, "conversations", `${conversationId}.db`),
       "partial",
     );
-    yield* fs.rename(
-      fixture.destinationDatabase,
-      path.join(staging, `previous-0-${conversationId}.db`),
-    );
-    yield* fs.rename(
-      fixture.destinationMetadata,
-      path.join(staging, `previous-1-${conversationId}.meta`),
-    );
-    yield* fs.rename(fixture.destinationBrain, path.join(staging, `previous-2-${conversationId}`));
+    yield* movePreviousToStaging(fs, path, fixture, staging);
     // The source can no longer be copied, so only the sweep can put
     // the previous snapshot back.
     yield* fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
@@ -1001,21 +882,14 @@ it.effect("crash recovery restores the previous snapshot when the live database 
       cwd: fixture.destinationCwd,
       title: "kept",
     });
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "previous brain",
-    );
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("previous brain");
     expect(yield* fs.exists(staging)).toBe(false);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("stale staging never overwrites a live snapshot and unknown entries are kept", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // A superseded previous copy beside a complete live snapshot is
     // swept; an unrecognized previous entry is not deleted blindly.
     const superseded = path.join(fixture.acpDirectory, `.import-${conversationId}-old`);
@@ -1029,17 +903,12 @@ it.effect("stale staging never overwrites a live snapshot and unknown entries ar
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
     expect(yield* fs.exists(superseded)).toBe(false);
     expect(yield* fs.readFileString(path.join(unknown, "previous-0-mystery.txt"))).toBe("keep me");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("staging holding a missing brain piece is kept until the live snapshot completes", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // Live database present but its brain is gone, and staging holds
     // the previous brain: sweeping it away before the copy completes
     // the live snapshot would delete the only brain copy blindly.
@@ -1048,44 +917,25 @@ it.effect("staging holding a missing brain piece is kept until the live snapshot
     yield* fs.rename(fixture.destinationBrain, path.join(staging, `previous-0-${conversationId}`));
 
     expect(yield* fixture.importState(true)).toBe(true);
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "refreshed brain",
-    );
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("refreshed brain");
     expect(yield* fs.exists(staging)).toBe(true);
 
     // Complete now: the next import sweeps the superseded staging.
     expect(yield* fixture.importState(true)).toBe(true);
     expect(yield* fs.exists(staging)).toBe(false);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect(
   "crash recovery preserves staging beside a live brain or WAL instead of mixing snapshots",
   () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const fixture = yield* makeFixture();
+      const { fs, path, fixture } = yield* setup();
       // Previous snapshot in staging, live database absent, but a live
       // brain is present: restoring the database and metadata beside it
       // would mix two snapshots, so nothing is restored.
       const staging = path.join(fixture.acpDirectory, `.import-${conversationId}-crash`);
-      yield* fs.makeDirectory(staging, { recursive: true });
-      yield* fs.rename(
-        fixture.destinationDatabase,
-        path.join(staging, `previous-0-${conversationId}.db`),
-      );
-      yield* fs.rename(
-        fixture.destinationMetadata,
-        path.join(staging, `previous-1-${conversationId}.meta`),
-      );
-      yield* fs.rename(
-        fixture.destinationBrain,
-        path.join(staging, `previous-2-${conversationId}`),
-      );
+      yield* movePreviousToStaging(fs, path, fixture, staging);
       yield* fs.makeDirectory(fixture.destinationBrain, { recursive: true });
       yield* fs.writeFileString(path.join(fixture.destinationBrain, "live.txt"), "live brain");
       // The source can no longer be copied, so only the sweep could
@@ -1119,37 +969,21 @@ it.effect(
       const restored = yield* failureOf(fixture.importState(true));
       expect(restored?.retryable).toBe(false);
       expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-      expect(
-        yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt")),
-      ).toBe("previous brain");
+      expect(yield* fs.readFileString(fixture.destinationNote)).toBe("previous brain");
       expect(yield* fs.exists(staging)).toBe(false);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-    ),
+    }).pipe(provideTestLayers),
 );
 
 it.effect("crash recovery restores the previous snapshot even when the source was deleted", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // Staging left by a crash, named with the uppercased id as older
     // staging was: a lowercased import must still sweep it.
     const staging = path.join(
       fixture.acpDirectory,
       `.import-${conversationId.toUpperCase()}-crash`,
     );
-    yield* fs.makeDirectory(staging, { recursive: true });
-    yield* fs.rename(
-      fixture.destinationDatabase,
-      path.join(staging, `previous-0-${conversationId}.db`),
-    );
-    yield* fs.rename(
-      fixture.destinationMetadata,
-      path.join(staging, `previous-1-${conversationId}.meta`),
-    );
-    yield* fs.rename(fixture.destinationBrain, path.join(staging, `previous-2-${conversationId}`));
+    yield* movePreviousToStaging(fs, path, fixture, staging);
     // The whole source copy is gone, so there is no candidate to copy;
     // recovery must still run once the profile is resolved.
     yield* fs.remove(fixture.transcriptPath, { force: true });
@@ -1162,21 +996,14 @@ it.effect("crash recovery restores the previous snapshot even when the source wa
       cwd: fixture.destinationCwd,
       title: "kept",
     });
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "previous brain",
-    );
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("previous brain");
     expect(yield* fs.exists(staging)).toBe(false);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("staging holding the only database copy is kept beside a non-file live database", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     const staging = path.join(fixture.acpDirectory, `.import-${conversationId}-partial`);
     yield* fs.makeDirectory(staging, { recursive: true });
     yield* fs.writeFileString(path.join(staging, `previous-0-${conversationId}.db`), "only copy");
@@ -1192,31 +1019,15 @@ it.effect("staging holding the only database copy is kept beside a non-file live
       "only copy",
     );
     expect(yield* fs.exists(staging)).toBe(true);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a destination refusal stops the candidate loop instead of trying every copy", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
-    const secondStore = path.join(fixture.root, "second-store");
-    const secondTranscript = path.join(
-      secondStore,
-      "brain",
-      conversationId,
-      ".system_generated",
-      "logs",
-      "transcript.jsonl",
-    );
-    yield* fs.makeDirectory(path.dirname(secondTranscript), { recursive: true });
-    yield* fs.writeFileString(secondTranscript, "{}\n");
-    const secondDatabase = path.join(secondStore, "conversations", `${conversationId}.db`);
-    yield* fs.makeDirectory(path.dirname(secondDatabase), { recursive: true });
-    yield* writeNativeState(secondDatabase, "second snapshot");
+    const { fs, path, fixture } = yield* setup();
+    const second = storePaths(path, path.join(fixture.root, "second-store"));
+    yield* writeNestedFile(fs, path, second.transcript, "{}\n");
+    yield* writeStoreDatabase(fs, path, second.database, "second snapshot");
     // The destination database leaf is a directory: every candidate
     // would refuse on the destination, so only the first is attempted.
     yield* fs.remove(fixture.destinationDatabase, { force: true });
@@ -1231,55 +1042,32 @@ it.effect("a destination refusal stops the candidate loop instead of trying ever
     };
 
     const error = yield* failureOf(
-      importAntigravitySessionState({
-        stateDir: fixture.stateDir,
-        providerInstanceId,
-        conversationId,
-        sourceFilePath: fixture.transcriptPath,
-        sourceFilePaths: [fixture.transcriptPath, secondTranscript],
-        destinationCwd: fixture.destinationCwd,
-        refreshExisting: false,
-      }).pipe(Effect.provideService(FileSystem.FileSystem, countingFs)),
+      fixture
+        .importFrom([fixture.transcriptPath, second.transcript], false)
+        .pipe(Effect.provideService(FileSystem.FileSystem, countingFs)),
     );
     expect(error?.retryable).toBe(false);
     expect(error?.side).toBe("destination");
     expect(destinationStats).toBe(1);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("an uppercase source installs lowercased destination names", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     const upperId = conversationId.toUpperCase();
     // A second store whose directories and files use the uppercased id:
     // source reads keep that casing, installed names are lowercased.
-    const upperStore = path.join(fixture.root, "upper-store");
-    const upperTranscript = path.join(
-      upperStore,
-      "brain",
-      upperId,
-      ".system_generated",
-      "logs",
-      "transcript.jsonl",
-    );
-    yield* fs.makeDirectory(path.dirname(upperTranscript), { recursive: true });
-    yield* fs.writeFileString(upperTranscript, "{}\n");
-    const upperDatabase = path.join(upperStore, "conversations", `${upperId}.db`);
-    yield* fs.makeDirectory(path.dirname(upperDatabase), { recursive: true });
-    yield* writeNativeState(upperDatabase, "uppercase snapshot");
-    yield* fs.writeFileString(
-      path.join(upperStore, "conversations", `${upperId}.meta`),
+    const upper = storePaths(path, path.join(fixture.root, "upper-store"), upperId);
+    yield* writeNestedFile(fs, path, upper.transcript, "{}\n");
+    yield* writeStoreDatabase(fs, path, upper.database, "uppercase snapshot");
+    yield* writeNestedFile(
+      fs,
+      path,
+      upper.metadata,
       JSON.stringify({ cwd: fixture.destinationCwd, title: "uppercase" }),
     );
-    yield* fs.writeFileString(
-      path.join(upperStore, "brain", upperId, "upper.txt"),
-      "uppercase brain",
-    );
+    yield* writeNestedFile(fs, path, path.join(upper.brain, "upper.txt"), "uppercase brain");
     const prefixes: Array<string> = [];
     const capturingFs = {
       ...fs,
@@ -1297,7 +1085,7 @@ it.effect("an uppercase source installs lowercased destination names", () =>
         stateDir: fixture.stateDir,
         providerInstanceId,
         conversationId: upperId,
-        sourceFilePath: upperTranscript,
+        sourceFilePath: upper.transcript,
         destinationCwd: fixture.destinationCwd,
         refreshExisting: true,
       }).pipe(Effect.provideService(FileSystem.FileSystem, capturingFs)),
@@ -1324,17 +1112,12 @@ it.effect("an uppercase source installs lowercased destination names", () =>
     expect(yield* fs.readDirectory(path.join(fixture.acpDirectory, "brain"))).toEqual([
       conversationId,
     ]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a rollback rename failure preserves staging for the next sweep", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // Fail the brain install, then fail restoring the previous
     // database: staging must survive with the whole previous
     // snapshot (restored pieces move back), not be cleaned up.
@@ -1348,28 +1131,14 @@ it.effect("a rollback rename failure preserves staging for the next sweep", () =
           to === fixture.destinationBrain;
         if (installBrain && failBrainInstall) {
           failBrainInstall = false;
-          return Effect.fail(
-            PlatformError.systemError({
-              _tag: "PermissionDenied",
-              module: "FileSystem",
-              method: "rename",
-              pathOrDescriptor: from,
-            }),
-          );
+          return Effect.fail(permissionDenied("rename", from));
         }
         const restoreDatabase =
           from.includes(`${path.sep}previous-`) &&
           from.endsWith(`${conversationId}.db`) &&
           to === fixture.destinationDatabase;
         if (restoreDatabase) {
-          return Effect.fail(
-            PlatformError.systemError({
-              _tag: "PermissionDenied",
-              module: "FileSystem",
-              method: "rename",
-              pathOrDescriptor: from,
-            }),
-          );
+          return Effect.fail(permissionDenied("rename", from));
         }
         return fs.rename(from, to);
       },
@@ -1379,14 +1148,10 @@ it.effect("a rollback rename failure preserves staging for the next sweep", () =
     );
     expect(error?.retryable).toBe(true);
     expect(error?.side).toBe("destination");
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
+    const leftovers = yield* entriesWithPrefix(fs, fixture.acpDirectory, ".import-");
     expect(leftovers).toHaveLength(1);
     const staging = path.join(fixture.acpDirectory, leftovers[0]!);
-    const stagedPrevious = (yield* fs.readDirectory(staging)).filter((entry) =>
-      entry.startsWith("previous-"),
-    );
+    const stagedPrevious = yield* entriesWithPrefix(fs, staging, "previous-");
     expect(stagedPrevious).toHaveLength(3);
     expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
     expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
@@ -1398,43 +1163,26 @@ it.effect("a rollback rename failure preserves staging for the next sweep", () =
     const swept = yield* failureOf(fixture.importState(true));
     expect(swept?.retryable).toBe(false);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "previous brain",
-    );
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("previous brain");
     expect(yield* fs.exists(staging)).toBe(false);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("brain-less previous staging is preserved beside a live brain", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // Previous database and metadata in staging, no previous brain,
     // and the live brain is still present: restoring beside it would
     // mix snapshots, so nothing is restored.
     const staging = path.join(fixture.acpDirectory, `.import-${conversationId}-crash`);
-    yield* fs.makeDirectory(staging, { recursive: true });
-    yield* fs.rename(
-      fixture.destinationDatabase,
-      path.join(staging, `previous-0-${conversationId}.db`),
-    );
-    yield* fs.rename(
-      fixture.destinationMetadata,
-      path.join(staging, `previous-1-${conversationId}.meta`),
-    );
+    yield* movePreviousToStaging(fs, path, fixture, staging, { brain: false });
     yield* fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
 
     const besideBrain = yield* failureOf(fixture.importState(true));
     expect(besideBrain?.retryable).toBe(false);
     expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
     expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "previous brain",
-    );
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("previous brain");
     expect(yield* fs.exists(staging)).toBe(true);
 
     // With the live brain gone, the previous pieces restore.
@@ -1443,28 +1191,14 @@ it.effect("brain-less previous staging is preserved beside a live brain", () =>
     expect(restored?.retryable).toBe(false);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
     expect(yield* fs.exists(staging)).toBe(false);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a partial sweep restore rolls back into staging and preserves it", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     const staging = path.join(fixture.acpDirectory, `.import-${conversationId}-crash`);
-    yield* fs.makeDirectory(staging, { recursive: true });
-    yield* fs.rename(
-      fixture.destinationDatabase,
-      path.join(staging, `previous-0-${conversationId}.db`),
-    );
-    yield* fs.rename(
-      fixture.destinationMetadata,
-      path.join(staging, `previous-1-${conversationId}.meta`),
-    );
-    yield* fs.rename(fixture.destinationBrain, path.join(staging, `previous-2-${conversationId}`));
+    yield* movePreviousToStaging(fs, path, fixture, staging);
     yield* fs.writeFileString(fixture.sourceDatabase, "not a sqlite database");
     // Fail restoring the metadata mid-sweep: pieces already restored
     // roll back into staging and the staging directory is preserved.
@@ -1478,14 +1212,7 @@ it.effect("a partial sweep restore rolls back into staging and preserves it", ()
           to === fixture.destinationMetadata
         ) {
           failMetaRestore = false;
-          return Effect.fail(
-            PlatformError.systemError({
-              _tag: "PermissionDenied",
-              module: "FileSystem",
-              method: "rename",
-              pathOrDescriptor: from,
-            }),
-          );
+          return Effect.fail(permissionDenied("rename", from));
         }
         return fs.rename(from, to);
       },
@@ -1498,29 +1225,20 @@ it.effect("a partial sweep restore rolls back into staging and preserves it", ()
     expect(yield* fs.exists(fixture.destinationDatabase)).toBe(false);
     expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
     expect(yield* fs.exists(fixture.destinationBrain)).toBe(false);
-    expect(
-      (yield* fs.readDirectory(staging)).filter((entry) => entry.startsWith("previous-")),
-    ).toHaveLength(3);
+    expect(yield* entriesWithPrefix(fs, staging, "previous-")).toHaveLength(3);
 
     // The next sweep restores the whole previous snapshot.
     const restored = yield* failureOf(fixture.importState(true));
     expect(restored?.retryable).toBe(false);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-    expect(yield* fs.readFileString(path.join(fixture.destinationBrain, "notes", "note.txt"))).toBe(
-      "previous brain",
-    );
+    expect(yield* fs.readFileString(fixture.destinationNote)).toBe("previous brain");
     expect(yield* fs.exists(staging)).toBe(false);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a brain file that grows during copy is refused by the bounded stream", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // The source keeps yielding chunks past the copy cap (its stat
     // charged only the small note): the streaming copy must refuse
     // at the cap instead of staging the growth for a later recheck.
@@ -1549,20 +1267,13 @@ it.effect("a brain file that grows during copy is refused by the bounded stream"
     expect(error?.retryable).toBe(false);
     expect(error?.detail).toContain("size budget");
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
-    expect(leftovers).toEqual([]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* entriesWithPrefix(fs, fixture.acpDirectory, ".import-")).toEqual([]);
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a metadata sidecar that grows past the cap is dropped without a cwd rewrite too", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const fixture = yield* makeFixture();
+    const { fs, fixture } = yield* setup();
     // No destinationCwd, so the sidecar stages verbatim. It grew past
     // the cap after its stat (which still reports a small size): the
     // bounded read must drop it instead of staging an unbounded copy
@@ -1571,108 +1282,58 @@ it.effect("a metadata sidecar that grows past the cap is dropped without a cwd r
       fixture.sourceMetadata,
       JSON.stringify({ cwd: fixture.destinationCwd, pad: "x".repeat(2 * 1024 * 1024) }),
     );
-    const grownFs = {
-      ...fs,
-      stat: (target: string) =>
-        fs
-          .stat(target)
-          .pipe(
-            Effect.map((info) =>
-              target === fixture.sourceMetadata ? { ...info, size: ByteSize.bytes(100) } : info,
-            ),
-          ),
-    };
+    const grownFs = smallMetadataStatFs(fs, fixture.sourceMetadata);
     expect(
-      yield* importAntigravitySessionState({
-        stateDir: fixture.stateDir,
-        providerInstanceId,
-        conversationId,
-        sourceFilePath: fixture.transcriptPath,
-        refreshExisting: true,
-      }).pipe(Effect.provideService(FileSystem.FileSystem, grownFs)),
+      yield* fixture
+        .importWithoutCwd(true)
+        .pipe(Effect.provideService(FileSystem.FileSystem, grownFs)),
     ).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
     expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a destination staging failure stops the candidate loop", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const fixture = yield* makeFixture();
+    const { fs, fixture } = yield* setup();
     let stagingAttempts = 0;
     const failingFs = {
       ...fs,
       makeTempDirectory: () => {
         stagingAttempts += 1;
-        return Effect.fail(
-          PlatformError.systemError({
-            _tag: "PermissionDenied",
-            module: "FileSystem",
-            method: "makeTempDirectory",
-            pathOrDescriptor: fixture.acpDirectory,
-          }),
-        );
+        return Effect.fail(permissionDenied("makeTempDirectory", fixture.acpDirectory));
       },
     };
 
     const error = yield* failureOf(
-      importAntigravitySessionState({
-        stateDir: fixture.stateDir,
-        providerInstanceId,
-        conversationId,
-        sourceFilePath: fixture.transcriptPath,
-        sourceFilePaths: [fixture.transcriptPath, fixture.transcriptPath],
-        destinationCwd: fixture.destinationCwd,
-        refreshExisting: true,
-      }).pipe(Effect.provideService(FileSystem.FileSystem, failingFs)),
+      fixture
+        .importFrom([fixture.transcriptPath, fixture.transcriptPath], true)
+        .pipe(Effect.provideService(FileSystem.FileSystem, failingFs)),
     );
     expect(error?.retryable).toBe(true);
     expect(error?.side).toBe("destination");
     expect(stagingAttempts).toBe(1);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a metadata staging failure reports the side that actually failed", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // No destinationCwd, so the sidecar stages verbatim through the
     // bounded read. Reading can fail on the source and writing on
     // the staging target; the side must follow the failure, and a
     // source failure must not stop the candidate loop as destination.
-    const importWithoutCwd = (failingFs: typeof fs) =>
-      importAntigravitySessionState({
-        stateDir: fixture.stateDir,
-        providerInstanceId,
-        conversationId,
-        sourceFilePath: fixture.transcriptPath,
-        refreshExisting: true,
-      }).pipe(Effect.provideService(FileSystem.FileSystem, failingFs));
-
     const sourceError = yield* failureOf(
-      importWithoutCwd({
-        ...fs,
-        open: (target: string, options?: Parameters<typeof fs.open>[1]) =>
-          target === fixture.sourceMetadata
-            ? Effect.fail(
-                PlatformError.systemError({
-                  _tag: "PermissionDenied",
-                  module: "FileSystem",
-                  method: "open",
-                  pathOrDescriptor: target,
-                }),
-              )
-            : fs.open(target, options),
-      }),
+      fixture.importWithoutCwd(true).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          open: (target: string, options?: Parameters<typeof fs.open>[1]) =>
+            target === fixture.sourceMetadata
+              ? Effect.fail(permissionDenied("open", target))
+              : fs.open(target, options),
+        }),
+      ),
     );
     expect(sourceError?.retryable).toBe(true);
     expect(sourceError?.side).toBe("source");
@@ -1680,35 +1341,26 @@ it.effect("a metadata staging failure reports the side that actually failed", ()
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
 
     const destinationError = yield* failureOf(
-      importWithoutCwd({
-        ...fs,
-        writeFile: (target: string, data: Uint8Array) =>
-          target.includes(`${path.sep}.import-${conversationId}-`) && target.endsWith(".meta")
-            ? Effect.fail(
-                PlatformError.systemError({
-                  _tag: "PermissionDenied",
-                  module: "FileSystem",
-                  method: "writeFile",
-                  pathOrDescriptor: target,
-                }),
-              )
-            : fs.writeFile(target, data),
-      }),
+      fixture.importWithoutCwd(true).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          writeFile: (target: string, data: Uint8Array) =>
+            target.includes(`${path.sep}.import-${conversationId}-`) && target.endsWith(".meta")
+              ? Effect.fail(permissionDenied("writeFile", target))
+              : fs.writeFile(target, data),
+        }),
+      ),
     );
     expect(destinationError?.retryable).toBe(true);
     expect(destinationError?.side).toBe("destination");
     expect(destinationError?.path).toContain(`.import-${conversationId}-`);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a complete-session database stat failure is a destination failure", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const fixture = yield* makeFixture();
+    const { fs, fixture } = yield* setup();
     // The destination already holds a complete snapshot, so the copy
     // short-circuits on its database size. Fail that stat (the second
     // stat of the destination database; the first only checks it
@@ -1720,14 +1372,7 @@ it.effect("a complete-session database stat failure is a destination failure", (
         if (target === fixture.destinationDatabase) {
           destinationStats += 1;
           if (destinationStats === 2) {
-            return Effect.fail(
-              PlatformError.systemError({
-                _tag: "PermissionDenied",
-                module: "FileSystem",
-                method: "stat",
-                pathOrDescriptor: target,
-              }),
-            );
+            return Effect.fail(permissionDenied("stat", target));
           }
         }
         return fs.stat(target);
@@ -1739,16 +1384,12 @@ it.effect("a complete-session database stat failure is a destination failure", (
     expect(error?.retryable).toBe(true);
     expect(error?.side).toBe("destination");
     expect(error?.path).toBe(fixture.destinationDatabase);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("a metadata sidecar that grows past the cap before its read is dropped", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const fixture = yield* makeFixture();
+    const { fs, fixture } = yield* setup();
     // Valid JSON over the 1 MiB read cap, but its stat reports a small
     // size, as if it grew after being charged. The bounded read must
     // drop it instead of reading it unbounded and installing it.
@@ -1756,17 +1397,7 @@ it.effect("a metadata sidecar that grows past the cap before its read is dropped
       fixture.sourceMetadata,
       JSON.stringify({ cwd: fixture.destinationCwd, pad: "x".repeat(2 * 1024 * 1024) }),
     );
-    const grownFs = {
-      ...fs,
-      stat: (target: string) =>
-        fs
-          .stat(target)
-          .pipe(
-            Effect.map((info) =>
-              target === fixture.sourceMetadata ? { ...info, size: ByteSize.bytes(100) } : info,
-            ),
-          ),
-    };
+    const grownFs = smallMetadataStatFs(fs, fixture.sourceMetadata);
     expect(
       yield* fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, grownFs)),
     ).toBe(true);
@@ -1791,33 +1422,17 @@ it.effect("a metadata sidecar that grows past the cap before its read is dropped
     ).toBe(true);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
     expect(yield* fs.exists(fixture.destinationMetadata)).toBe(false);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
   "a read-only WAL source is source-side and the fallback copy still installs",
   () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const fixture = yield* makeFixture();
-      const secondStore = path.join(fixture.root, "second-store");
-      const secondTranscript = path.join(
-        secondStore,
-        "brain",
-        conversationId,
-        ".system_generated",
-        "logs",
-        "transcript.jsonl",
-      );
-      yield* fs.makeDirectory(path.dirname(secondTranscript), { recursive: true });
-      yield* fs.writeFileString(secondTranscript, "{}\n");
-      const secondDatabase = path.join(secondStore, "conversations", `${conversationId}.db`);
-      yield* fs.makeDirectory(path.dirname(secondDatabase), { recursive: true });
-      yield* writeNativeState(secondDatabase, "fallback snapshot");
+      const { fs, path, fixture } = yield* setup();
+      const second = storePaths(path, path.join(fixture.root, "second-store"));
+      yield* writeNestedFile(fs, path, second.transcript, "{}\n");
+      yield* writeStoreDatabase(fs, path, second.database, "fallback snapshot");
 
       // Preferred database in WAL mode, newest row only in -wal, no
       // -shm, source read-only: WAL recovery cannot create the -shm.
@@ -1844,56 +1459,27 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getu
       yield* fs.chmod(fixture.sourceDatabase, 0o444);
       yield* fs.chmod(`${fixture.sourceDatabase}-wal`, 0o444);
       yield* fs.chmod(sourceConversations, 0o555);
-      const exit = yield* importAntigravitySessionState({
-        stateDir: fixture.stateDir,
-        providerInstanceId,
-        conversationId,
-        sourceFilePath: fixture.transcriptPath,
-        sourceFilePaths: [fixture.transcriptPath, secondTranscript],
-        destinationCwd: fixture.destinationCwd,
-        refreshExisting: true,
-      }).pipe(Effect.exit);
+      const exit = yield* fixture
+        .importFrom([fixture.transcriptPath, second.transcript], true)
+        .pipe(Effect.exit);
       yield* fs.chmod(sourceConversations, 0o755);
       yield* fs.chmod(fixture.sourceDatabase, 0o644);
       yield* fs.chmod(`${fixture.sourceDatabase}-wal`, 0o644);
       expect(exit._tag).toBe("Success");
       if (exit._tag === "Success") expect(exit.value).toBe(true);
       expect(yield* readNativeState(fixture.destinationDatabase)).toBe("fallback snapshot");
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-    ),
+    }).pipe(provideTestLayers),
 );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
   "a brain copy into a read-only staging directory is a destination failure",
   () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const fixture = yield* makeFixture();
+      const { fs, path, fixture } = yield* setup();
       // The streaming copy opens the staged destination itself, so a
       // destination EACCES is tagged by that open, not by a copy
       // error naming the source path.
-      const notesSuffix = path.join("brain", conversationId, "notes");
-      const readonlyFs = {
-        ...fs,
-        chmod: (target: string, mode: number) =>
-          target.includes(`${path.sep}.import-${conversationId}-`) && target.endsWith(notesSuffix)
-            ? fs.chmod(target, 0o500)
-            : fs.chmod(target, mode),
-        makeDirectory: (target: string, options?: Parameters<typeof fs.makeDirectory>[1]) =>
-          fs
-            .makeDirectory(target, options)
-            .pipe(
-              Effect.andThen(
-                target.includes(`${path.sep}.import-${conversationId}-`) &&
-                  target.endsWith(notesSuffix)
-                  ? fs.chmod(target, 0o500)
-                  : Effect.void,
-              ),
-            ),
-      };
+      const readonlyFs = readOnlyStagingFs(fs, path, path.join("brain", conversationId, "notes"));
       const error = yield* failureOf(
         fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, readonlyFs)),
       );
@@ -1902,17 +1488,12 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getu
       expect(error?.path).toContain(`.import-${conversationId}-`);
       expect(error?.path.endsWith(path.join("notes", "note.txt"))).toBe(true);
       expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-    ),
+    }).pipe(provideTestLayers),
 );
 
 it.effect("a brain copy failing ENOSPC or EDQUOT is a destination failure", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // The streaming copy writes the destination itself, so a
     // full destination (ENOSPC/EDQUOT on write) is destination-side
     // and stops the candidate loop.
@@ -1952,17 +1533,12 @@ it.effect("a brain copy failing ENOSPC or EDQUOT is a destination failure", () =
       expect(error?.path.endsWith(path.join("notes", "note.txt"))).toBe(true);
       expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
     }
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+  }).pipe(provideTestLayers),
 );
 
 it.effect("crash recovery breaks staging mtime ties by name", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // Two staging directories with the same mtime, created newest-name
     // first: directory order must not decide which previous snapshot
     // restores; the name tie-break restores "-a" and sweeps "-b".
@@ -1990,47 +1566,20 @@ it.effect("crash recovery breaks staging mtime ties by name", () =>
     const error = yield* failureOf(fixture.importState(true));
     expect(error?.retryable).toBe(false);
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("first snapshot");
-    const leftovers = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
-    expect(leftovers).toEqual([]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* entriesWithPrefix(fs, fixture.acpDirectory, ".import-")).toEqual([]);
+  }).pipe(provideTestLayers),
 );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
   "a backup that cannot create the staged database is a destination failure",
   () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const fixture = yield* makeFixture();
+      const { fs, path, fixture } = yield* setup();
       // Make the staging conversations directory read-only once it
       // exists, so SQLite backup cannot create the staged database
       // there (CANTOPEN/READONLY). The source opens fine, so this is
       // a destination failure and must stop the candidate loop.
-      const readonlyFs = {
-        ...fs,
-        // chmodPrivate would tighten it back to 0700; keep it read-only.
-        chmod: (target: string, mode: number) =>
-          target.includes(`${path.sep}.import-${conversationId}-`) &&
-          target.endsWith(`${path.sep}conversations`)
-            ? fs.chmod(target, 0o500)
-            : fs.chmod(target, mode),
-        makeDirectory: (target: string, options?: Parameters<typeof fs.makeDirectory>[1]) =>
-          fs
-            .makeDirectory(target, options)
-            .pipe(
-              Effect.andThen(
-                target.includes(`${path.sep}.import-${conversationId}-`) &&
-                  target.endsWith(`${path.sep}conversations`)
-                  ? fs.chmod(target, 0o500)
-                  : Effect.void,
-              ),
-            ),
-      };
+      const readonlyFs = readOnlyStagingFs(fs, path, `${path.sep}conversations`);
       const error = yield* failureOf(
         fixture.importState(true).pipe(Effect.provideService(FileSystem.FileSystem, readonlyFs)),
       );
@@ -2039,17 +1588,12 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getu
       expect(error?.path).toContain(`.import-${conversationId}-`);
       expect(error?.path.endsWith(`${conversationId}.db`)).toBe(true);
       expect(yield* readNativeState(fixture.destinationDatabase)).toBe("previous snapshot");
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-    ),
+    }).pipe(provideTestLayers),
 );
 
 it.effect("a partial install that cannot be removed keeps the previous snapshot in staging", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const fixture = yield* makeFixture();
+    const { fs, path, fixture } = yield* setup();
     // Fail installing the brain, then fail removing the partially
     // installed database. Restoring the previous snapshot beside
     // that live partial install would mix snapshots, so the
@@ -2060,25 +1604,11 @@ it.effect("a partial install that cannot be removed keeps the previous snapshot 
         from.includes(`${path.sep}.import-${conversationId}-`) &&
         from.endsWith(path.join("brain", conversationId)) &&
         to === fixture.destinationBrain
-          ? Effect.fail(
-              PlatformError.systemError({
-                _tag: "PermissionDenied",
-                module: "FileSystem",
-                method: "rename",
-                pathOrDescriptor: from,
-              }),
-            )
+          ? Effect.fail(permissionDenied("rename", from))
           : fs.rename(from, to),
       remove: (target: string, options?: Parameters<typeof fs.remove>[1]) =>
         target === fixture.destinationDatabase
-          ? Effect.fail(
-              PlatformError.systemError({
-                _tag: "PermissionDenied",
-                module: "FileSystem",
-                method: "remove",
-                pathOrDescriptor: target,
-              }),
-            )
+          ? Effect.fail(permissionDenied("remove", target))
           : fs.remove(target, options),
     };
     const error = yield* failureOf(
@@ -2090,20 +1620,14 @@ it.effect("a partial install that cannot be removed keeps the previous snapshot 
     // previous brain was not restored beside it.
     expect(yield* readNativeState(fixture.destinationDatabase)).toBe("refreshed snapshot");
     expect(yield* fs.exists(fixture.destinationBrain)).toBe(false);
-    const staging = (yield* fs.readDirectory(fixture.acpDirectory)).filter((entry) =>
-      entry.startsWith(".import-"),
-    );
+    const staging = yield* entriesWithPrefix(fs, fixture.acpDirectory, ".import-");
     expect(staging).toHaveLength(1);
-    const previous = (yield* fs.readDirectory(path.join(fixture.acpDirectory, staging[0]!))).filter(
-      (entry) => entry.startsWith("previous-"),
-    );
+    const stagingDirectory = path.join(fixture.acpDirectory, staging[0]!);
+    const previous = yield* entriesWithPrefix(fs, stagingDirectory, "previous-");
     const previousDatabase = previous.find((entry) => entry.endsWith(`${conversationId}.db`));
     expect(previousDatabase).toBeDefined();
-    expect(
-      yield* readNativeState(path.join(fixture.acpDirectory, staging[0]!, previousDatabase!)),
-    ).toBe("previous snapshot");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
-  ),
+    expect(yield* readNativeState(path.join(stagingDirectory, previousDatabase!))).toBe(
+      "previous snapshot",
+    );
+  }).pipe(provideTestLayers),
 );
