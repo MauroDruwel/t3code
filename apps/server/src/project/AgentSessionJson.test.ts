@@ -13,27 +13,6 @@ function read(
   return reader.finish();
 }
 
-/** Feeds `writes` under a reserve budget; the record must drop, not assemble. */
-function budgeted(limit: number, writes: ReadonlyArray<string>) {
-  let used = 0;
-  const reported: Array<readonly [string, string]> = [];
-  const dropped: Array<string | undefined> = [];
-  const reader = createTranscriptJsonReader(
-    (bytes) => {
-      used += bytes;
-      return used <= limit;
-    },
-    () => true,
-    {
-      onTopLevelString: (key, value) => reported.push([key, value]),
-      onTopLevelStringDropped: (key) => dropped.push(key),
-    },
-  );
-  for (const write of writes) reader.write(write);
-  expect(reader.finish()).toBeUndefined();
-  return { reported, dropped };
-}
-
 describe("transcript JSON projection", () => {
   it("matches JSON.parse across 1-character boundaries", () => {
     for (const text of [
@@ -77,69 +56,109 @@ describe("transcript JSON projection", () => {
   });
 
   it("drops the record when reserve returns false but still reports a later type", () => {
-    // However the oversized value is chunked, the dropped record is not
-    // assembled, but a later top-level type still tells a tool call from
-    // a real message.
-    const { reported } = budgeted(100, [
-      `{"content":"${"x".repeat(5000)}`,
-      '","type":"TOOL_CALL"}',
-    ]);
+    let used = 0;
+    const reported: Array<readonly [string, string]> = [];
+    const reader = createTranscriptJsonReader(
+      (bytes) => {
+        used += bytes;
+        return used <= 100;
+      },
+      () => true,
+      { onTopLevelString: (key, value) => reported.push([key, value]) },
+    );
+    reader.write(`{"content":"${"x".repeat(5000)}`);
+    // The dropped record is not assembled, however it is chunked, but a
+    // top-level type after the oversized value is still reported so the
+    // caller can tell a tool call from a real message.
+    reader.write('","type":"TOOL_CALL"}');
+    expect(reader.finish()).toBeUndefined();
     expect(reported).toEqual([["type", "TOOL_CALL"]]);
   });
 
   it("never reports a key truncated by the reserve budget or the dropped cap", () => {
-    // A trailing "type" chunk must not pose as the whole key, whether the
-    // budget ran out inside a longer key, split a real "type" key, or a
-    // giant key in a dropped record exceeded the key cap; a later real
-    // type field is still reported.
-    const cases: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
-      [65, ['{"x', 'type":"TOOL_CALL","type":"USER_INPUT"}']],
-      [70, ['{"ty', 'pe":"TOOL_CALL","type":"USER_INPUT"}']],
-      [
-        100,
-        [
-          `{"content":"${"x".repeat(5000)}`,
-          `","${"x".repeat(5000)}`,
-          'type":"TOOL_CALL","type":"USER_INPUT"}',
-        ],
-      ],
-    ];
-    for (const [limit, writes] of cases)
-      expect(budgeted(limit, writes).reported).toEqual([["type", "USER_INPUT"]]);
+    const reportedWithLimit = (limit: number, writes: ReadonlyArray<string>) => {
+      let used = 0;
+      const reported: Array<readonly [string, string]> = [];
+      const reader = createTranscriptJsonReader(
+        (bytes) => {
+          used += bytes;
+          return used <= limit;
+        },
+        () => true,
+        { onTopLevelString: (key, value) => reported.push([key, value]) },
+      );
+      for (const write of writes) reader.write(write);
+      expect(reader.finish()).toBeUndefined();
+      return reported;
+    };
+    // The budget runs out inside a key ending in "type": the remaining
+    // chunk must not pose as the whole key, while a later real type
+    // field is still reported.
+    expect(reportedWithLimit(65, ['{"x', 'type":"TOOL_CALL","type":"USER_INPUT"}'])).toEqual([
+      ["type", "USER_INPUT"],
+    ]);
+    // A real "type" key split across the budget boundary is incomplete
+    // once reserve fails, so it is not reported either.
+    expect(reportedWithLimit(70, ['{"ty', 'pe":"TOOL_CALL","type":"USER_INPUT"}'])).toEqual([
+      ["type", "USER_INPUT"],
+    ]);
+    // A giant key in an already dropped record exceeds the key cap; its
+    // trailing "type" chunk must not pose as the whole key.
+    expect(
+      reportedWithLimit(100, [
+        `{"content":"${"x".repeat(5000)}`,
+        `","${"x".repeat(5000)}`,
+        'type":"TOOL_CALL","type":"USER_INPUT"}',
+      ]),
+    ).toEqual([["type", "USER_INPUT"]]);
   });
 
   it("reports a top-level key or type value cut by the reserve budget as dropped", () => {
-    const cases = [
-      // Budget ends inside the "type" key: the field name is unknown, so
-      // the record must not be assumed not-a-message; a later duplicate
-      // type is still reported in full.
-      {
-        limit: 70,
-        writes: ['{"ty', 'pe":"USER_INPUT","type":"TOOL_CALL"}'],
-        reported: [["type", "TOOL_CALL"]],
-        dropped: [undefined],
-      },
-      // Budget ends inside the type value: key known, partial value never reported.
-      { limit: 250, writes: ['{"type":"USER_', 'INPUT"}'], reported: [], dropped: ["type"] },
-      // A drop in another field names it, so it can be ignored while the
-      // following type is still learned.
-      {
-        limit: 250,
-        writes: ['{"content":"xxxx', 'xxxx","type":"TOOL_CALL"}'],
-        reported: [["type", "TOOL_CALL"]],
-        dropped: ["content"],
-      },
-      // Budget ends exactly at endString: the complete type was already
-      // reported and must not also count as dropped (unknown).
-      {
-        limit: 300,
-        writes: ['{"type":"USER_INPUT"}'],
-        reported: [["type", "USER_INPUT"]],
-        dropped: [],
-      },
-    ];
-    for (const { limit, writes, reported, dropped } of cases)
-      expect(budgeted(limit, writes)).toEqual({ reported, dropped });
+    const run = (limit: number, writes: ReadonlyArray<string>) => {
+      let used = 0;
+      const reported: Array<readonly [string, string]> = [];
+      const dropped: Array<string | undefined> = [];
+      const reader = createTranscriptJsonReader(
+        (bytes) => {
+          used += bytes;
+          return used <= limit;
+        },
+        () => true,
+        {
+          onTopLevelString: (key, value) => reported.push([key, value]),
+          onTopLevelStringDropped: (key) => dropped.push(key),
+        },
+      );
+      for (const write of writes) reader.write(write);
+      expect(reader.finish()).toBeUndefined();
+      return { reported, dropped };
+    };
+    // The budget runs out inside the "type" key itself: the field name is
+    // unknown, so the caller must not assume the record is not a message.
+    // A later duplicate type field is still reported in full.
+    expect(run(70, ['{"ty', 'pe":"USER_INPUT","type":"TOOL_CALL"}'])).toEqual({
+      reported: [["type", "TOOL_CALL"]],
+      dropped: [undefined],
+    });
+    // The budget runs out inside the type value: the key is known, the
+    // value is not, and the partial value is never reported.
+    expect(run(250, ['{"type":"USER_', 'INPUT"}'])).toEqual({
+      reported: [],
+      dropped: ["type"],
+    });
+    // A drop inside another top-level value names that field, so the
+    // caller can ignore it and still learn the type that follows.
+    expect(run(250, ['{"content":"xxxx', 'xxxx","type":"TOOL_CALL"}'])).toEqual({
+      reported: [["type", "TOOL_CALL"]],
+      dropped: ["content"],
+    });
+    // The budget runs out exactly at endString: the complete type value
+    // was already reported, so it must not also be reported as dropped
+    // (which would mark a known type as unknown).
+    expect(run(300, ['{"type":"USER_INPUT"}'])).toEqual({
+      reported: [["type", "USER_INPUT"]],
+      dropped: [],
+    });
   });
 
   it("does not charge keys in unselected objects", () => {
