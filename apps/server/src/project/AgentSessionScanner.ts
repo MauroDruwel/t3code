@@ -2557,7 +2557,7 @@ export const make = Effect.gen(function* () {
           }).pipe(Effect.as({ rows: [] as Array<unknown>, overflow: false }));
         }),
       );
-      if (summaryRead.overflow || summaryRead.rows.length > entryCap) {
+      if (summaryRead.overflow) {
         truncated = true;
         summaryScanIncomplete = true;
       }
@@ -2572,8 +2572,13 @@ export const make = Effect.gen(function* () {
         const conversationId = row.conversation_id?.trim() ?? "";
         if (conversationId.length === 0) continue;
         // The SQL substr cap cut this value, so its workspace list may be
-        // incomplete or unparseable; say so instead of skipping silently.
-        if ((row.workspace_uris_length ?? 0) > 8192) truncated = true;
+        // incomplete or unparseable and this row (with any /rename title)
+        // may be skipped below; say so instead of skipping silently, and
+        // treat CLI fallback titles as possibly stale.
+        if ((row.workspace_uris_length ?? 0) > 8192) {
+          truncated = true;
+          summaryScanIncomplete = true;
+        }
         let cwdCandidates: Array<string> = [];
         if (row.workspace_uris?.trim()) {
           const uris = decodeAntigravityWorkspaceUrisJson(row.workspace_uris);

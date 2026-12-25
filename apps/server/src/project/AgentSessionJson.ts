@@ -73,6 +73,9 @@ export function createTranscriptJsonReader(
   const assembler = new Assembler();
   let key: string | null = null;
   let keySelected = false;
+  // The retained key is only a prefix (or a suffix, if it were reset):
+  // it must never be reported as a field name like "type".
+  let keyTruncated = false;
   let value = "";
   let valueTruncated = false;
   let depth = 0;
@@ -125,13 +128,18 @@ export function createTranscriptJsonReader(
     }
   };
   // Preserve actual keys; adjacent duplicates share a path, but JSON.parse keeps the last value.
-  const stack: Array<{ path: JsonPath; key: string | number | null; selected: boolean }> = [];
+  const stack: Array<{
+    path: JsonPath;
+    key: string | number | null;
+    keyTruncated: boolean;
+    selected: boolean;
+  }> = [];
   let selectedValue = false;
   const startValue = (kind: JsonValueKind) => {
     const parent = stack.at(-1);
     const path = parent?.selected ? [...parent.path, parent.key] : [];
     const selected = (parent?.selected ?? true) && selectPath(path, kind);
-    if (selected && typeof parent?.key === "string") {
+    if (selected && typeof parent?.key === "string" && !parent.keyTruncated) {
       assemble({ name: "keyValue", value: parent.key });
     }
     return { path, selected };
@@ -145,13 +153,20 @@ export function createTranscriptJsonReader(
     switch (token.name) {
       case "keyValue": {
         const parent = stack.at(-1);
-        if (parent) parent.key = token.value;
+        if (parent) {
+          parent.key = token.value;
+          parent.keyTruncated = keyTruncated;
+        }
         return;
       }
       case "startObject":
       case "startArray": {
         const frame = startValue(token.name === "startObject" ? "object" : "array");
-        stack.push({ ...frame, key: token.name === "startArray" ? 0 : null });
+        stack.push({
+          ...frame,
+          key: token.name === "startArray" ? 0 : null,
+          keyTruncated: false,
+        });
         if (frame.selected) assemble(token);
         return;
       }
@@ -173,6 +188,7 @@ export function createTranscriptJsonReader(
             token.name === "endString" &&
             stack.length === 1 &&
             typeof parent?.key === "string" &&
+            !parent.keyTruncated &&
             !valueTruncated
           ) {
             options?.onTopLevelString?.(parent.key, value);
@@ -208,15 +224,23 @@ export function createTranscriptJsonReader(
         if (token.name === "startKey") {
           key = "";
           keySelected = stack.at(-1)?.selected !== false;
+          keyTruncated = false;
         } else if (token.name === "stringChunk" && key !== null) {
-          if (keySelected) {
+          if (keySelected && !keyTruncated) {
             if (dropped) {
-              // A capped key cannot equal a short field name like "type".
-              if (key.length + token.value.length <= MAX_DROPPED_VALUE_CHARS) key += token.value;
+              if (key.length + token.value.length <= MAX_DROPPED_VALUE_CHARS) {
+                key += token.value;
+              } else {
+                // Past the cap the rest of the key is unseen, so the
+                // retained prefix cannot be trusted as a field name.
+                keyTruncated = true;
+              }
             } else if (reserve(token.value.length * 2) === false) {
-              // Keep scanning for a later top-level type field.
+              // Keep scanning for a later top-level type field, but this
+              // key is incomplete: resetting it would let a later chunk
+              // (for example a trailing "type") pose as the whole key.
               dropped = true;
-              key = "";
+              keyTruncated = true;
             } else {
               key += token.value;
             }
@@ -225,6 +249,7 @@ export function createTranscriptJsonReader(
           selectToken({ name: "keyValue", value: key ?? "" });
           key = null;
           keySelected = false;
+          keyTruncated = false;
         } else {
           selectToken(token);
         }

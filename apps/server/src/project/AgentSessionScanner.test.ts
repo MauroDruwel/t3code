@@ -2284,6 +2284,61 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
   );
 
+  it.effect(
+    "an oversized summary workspace list does not downgrade a renamed title to the CLI prompt",
+    () =>
+      Effect.gen(function* () {
+        const { path, fs, nowMs, homeDir, workspace, geminiHome, workspaceUri } =
+          yield* makeAntigravityFixture("t3code-antigravity-oversized-workspace-home-");
+        const conversationId = "44444444-4444-4444-8444-444444444444";
+
+        yield* writeAntigravitySummaries(geminiHome, "antigravity-cli", [
+          [conversationId, "Renamed chat", JSON.stringify([workspaceUri]), null],
+        ]);
+        yield* writeAntigravityTranscript({
+          geminiHome,
+          store: "antigravity-cli",
+          conversationId,
+          contents: antigravityTranscript("First prompt", "First reply"),
+          mtimeMs: nowMs - 1_000,
+        });
+        yield* writeTranscript({
+          filePath: path.join(geminiHome, "antigravity-cli", "history.jsonl"),
+          contents:
+            encodeTranscriptRecord({ conversationId, workspace, display: "First prompt" }) + "\n",
+          mtimeMs: nowMs,
+        });
+
+        const input = antigravityInput(path, homeDir, geminiHome);
+        const runOutcomes = (completed: ReadonlyArray<AgentSessionImportSource>) =>
+          Effect.gen(function* () {
+            const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+            return Array.from(
+              yield* scanner.recentThreads(workspace, completed).pipe(Stream.runCollect),
+            );
+          }).pipe(
+            Effect.provide(layerScannerTest(input)),
+            Effect.provideService(HostProcess.HomeDirectory, homeDir),
+          );
+
+        const first = yield* runOutcomes([]);
+        expect(first).toMatchObject([{ _tag: "Importable", thread: { title: "Renamed chat" } }]);
+        const completed = first.flatMap((outcome) =>
+          outcome._tag === "Importable" ? [outcome.source] : [],
+        );
+
+        // The summary row's workspace list grows past the SQL substr cap,
+        // so the row is skipped and only the CLI first-prompt title is
+        // visible. That stale title must not look like a rename back.
+        yield* fs.remove(path.join(geminiHome, "antigravity-cli", "conversation_summaries.db"));
+        yield* writeAntigravitySummaries(geminiHome, "antigravity-cli", [
+          [conversationId, "Renamed chat", JSON.stringify([workspaceUri, "x".repeat(9000)]), null],
+        ]);
+        const second = yield* runOutcomes(completed);
+        expect(second.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+      }),
+  );
+
   describe("recentThreads", () => {
     it.effect("imports Codex conversations stored only as zstd-compressed rollouts", () =>
       Effect.gen(function* () {
