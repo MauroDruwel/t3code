@@ -92,15 +92,12 @@ class AgentSessionThreadModifiedError extends Schema.TaggedError<AgentSessionThr
   }
 }
 
-// ACP imports read the history while holding the session-mutation lock, and an agent can
-// leave session/resume or initialize unanswered. Longer than session/load's own deadline.
+// ACP history is read under the session-mutation lock and an agent may never answer
+// resume/initialize; longer than session/load's deadline.
 const NATIVE_HISTORY_READ_TIMEOUT = "2 minutes";
 
-/**
- * Whether a thread bound to a native session still lacks its native history.
- * Once a turn has run, the native session also holds that turn's messages, so
- * its history can no longer be imported as run-less items.
- */
+/** Whether a native-bound thread still lacks its history; after a turn runs it can no longer be
+ * imported run-less. */
 export function isNativeHistoryPending(input: {
   readonly historyOrigin: OrchestrationV2AppThread["historyOrigin"];
   readonly hasRun: boolean;
@@ -111,6 +108,12 @@ export function isNativeHistoryPending(input: {
 function dateTime(value: string): DateTime.Utc {
   return DateTime.makeUnsafe(value);
 }
+
+const importedTitle = (title: string) => (title.trim() === "" ? "Untitled thread" : title);
+const scanError =
+  (operation: "read-projects" | "read-settings") =>
+  <E>(cause: E) =>
+    new AgentSessionScanError({ operation, cause });
 
 const messageEvents = (input: {
   readonly threadId: ThreadId;
@@ -150,6 +153,9 @@ function historyTruncatedEvent(input: {
   };
 }
 
+const historyTruncatedEvents = (input: Parameters<typeof historyTruncatedEvent>[0]) =>
+  input.omittedMessageCount > 0 ? [historyTruncatedEvent(input)] : [];
+
 const make = Effect.gen(function* () {
   const scanner = yield* AgentSessionScanner.AgentSessionScanner;
   const serverConfig = yield* ServerConfig.ServerConfig;
@@ -167,7 +173,7 @@ const make = Effect.gen(function* () {
     input: AgentSessionImportInput,
   ) {
     const project = yield* projects.getById(input.projectId).pipe(
-      Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-projects", cause })),
+      Effect.mapError(scanError("read-projects")),
       Effect.flatMap(
         Option.match({
           onNone: () =>
@@ -183,30 +189,22 @@ const make = Effect.gen(function* () {
     ) {
       return yield* new AgentSessionImportProjectChangedError({ projectId: input.projectId });
     }
-    // Imports run in full access, except under a policy ceiling: then in the project's default,
-    // which the policy keeps under it, so imported threads never sit above the ceiling.
+    // Full access, except under a policy ceiling: then the project default, which the policy keeps
+    // under it.
     const runtimeMode =
       ceiling === undefined
         ? DEFAULT_RUNTIME_MODE
         : yield* settingsService.getSettings.pipe(
-            Effect.mapError(
-              (cause) => new AgentSessionScanError({ operation: "read-settings", cause }),
-            ),
+            Effect.mapError(scanError("read-settings")),
             Effect.map((settings) => {
               const mode = resolveProjectSettings(settings, input.projectId, project).settings
                 .defaultRuntimeMode;
               return isRuntimeModeAbove(mode, ceiling) ? ceiling : mode;
             }),
           );
-    const runtimeRows = yield* runtimes
-      .list()
-      .pipe(
-        Effect.mapError(
-          (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
-        ),
-      );
-    // The thread's project owns its transcripts: a linked worktree import records the worktree as cwd.
-    // A deleted thread's transcripts are not imported any more, so the scan reads them again.
+    const runtimeRows = yield* runtimes.list().pipe(Effect.mapError(scanError("read-projects")));
+    // The thread's project owns its transcripts (worktree imports record the worktree cwd); deleted
+    // threads' transcripts are rescanned.
     const importedRows = runtimeRows.flatMap((runtime) => {
       const sources = AgentSessionScanner.decodeImportedTranscriptPayload(
         runtime.runtimePayload,
@@ -221,25 +219,20 @@ const make = Effect.gen(function* () {
       const batch = importedRows.slice(offset, offset + THREAD_METADATA_BATCH_SIZE);
       const threads = yield* orchestrator
         .getThreadLinkMetadata(batch.map(({ threadId }) => threadId))
-        .pipe(
-          Effect.mapError(
-            (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
-          ),
-        );
+        .pipe(Effect.mapError(scanError("read-projects")));
       for (const { threadId, sources } of batch) {
         if (threads[threadId]?.projectId === input.projectId) {
           for (const source of sources) completedSources.push(source);
         }
       }
     }
-    // The most recent imported title per session (recorded sources are
-    // appended in import order). A refresh may only replace that title;
-    // anything else is a manual rename in T3.
+    // Most recent imported title per session (sources append in import order); refresh may only
+    // replace it, else it is a manual rename.
     const previousTitles = new Map<string, string>();
     for (const source of completedSources) {
       if (source.title === undefined) continue;
       const key = `${source.providerInstanceId}\0${source.providerSessionId}`;
-      previousTitles.set(key, source.title.trim() === "" ? "Untitled thread" : source.title);
+      previousTitles.set(key, importedTitle(source.title));
     }
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
     const importedThreadIds = new Set<ThreadId>();
@@ -272,9 +265,8 @@ const make = Effect.gen(function* () {
           return;
         }
 
-        // Only a settled native copy lets a later Duplicate outcome
-        // record its copy too; a retryable copy failure must stay
-        // unrecorded on every copy so the retry still happens.
+        // Only a settled copy lets a later Duplicate record too; a retryable failure stays
+        // unrecorded on every copy so it retries.
         let copied = false;
         const imported: ImportOutcome = yield* Effect.gen(function* () {
           const thread = outcome.thread;
@@ -288,10 +280,8 @@ const make = Effect.gen(function* () {
             });
           }
           const driver = ProviderDriverKind.make(thread.source);
-          // Pi resumes by session file path; its session UUID only names the thread.
-          // Antigravity installs native state under the lowercased
-          // conversation id, so resume must name that id, not the
-          // source store's casing. Other providers' ids are exact.
+          // Pi resumes by file path (UUID only names the thread); Antigravity resume uses the
+          // lowercased id it installs under. Other ids are exact.
           const nativeThreadId =
             thread.source === "pi"
               ? source.filePath
@@ -312,8 +302,12 @@ const make = Effect.gen(function* () {
                 : { threadId: nativeThreadId },
             runtimePayload: { cwd: outcome.worktree?.path ?? project.workspaceRoot },
           });
-          // False = copy may succeed later; leave unrecorded and retry.
-          // Deterministic refusals record as history only.
+          const recordImported = runtimes.recordImportedTranscript({ threadId, source });
+          const allocateEvents = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
+            Effect.forEach(events, (event) =>
+              Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({ ...event, id })),
+            );
+          // False = retry later, leave unrecorded. Deterministic refusals record as history only.
           const copyAntigravityState = (refreshExisting: boolean) =>
             thread.source !== "antigravity"
               ? Effect.succeed(true)
@@ -339,7 +333,6 @@ const make = Effect.gen(function* () {
                 );
           const existing = yield* Effect.option(orchestrator.getThreadRecords(threadId, []));
           if (Option.isSome(existing)) {
-            // A deleted thread is created again below, in the project that imports it now.
             if (
               existing.value.thread.deletedAt === null &&
               existing.value.thread.projectId !== input.projectId
@@ -355,28 +348,24 @@ const make = Effect.gen(function* () {
             }
           }
           if (Option.isSome(existing) && existing.value.thread.deletedAt === null) {
-            // Hold the thread lock from the no-runs decision through the
-            // refresh and runtime writes: dispatch takes it to create a
-            // run, so no turn can advance the snapshot mid-refresh.
+            // Hold the thread lock from the no-runs decision through refresh/writes: dispatch takes
+            // it, so no turn advances the snapshot mid-refresh.
             const current = yield* threadCommands.withLock(
               threadId,
               Effect.gen(function* () {
                 const finishExisting = Effect.fn("finishExisting")(function* () {
-                  // Already recorded, or runs advanced the native state:
-                  // no copy is pending, so duplicates may record too.
+                  // Already recorded or runs advanced native state: no copy pending, duplicates may
+                  // record.
                   copied = true;
                   yield* persistRuntime;
-                  yield* runtimes.recordImportedTranscript({ threadId, source });
+                  yield* recordImported;
                   return "existing" as const;
                 });
                 const finishRefreshed = Effect.fn("finishRefreshed")(function* () {
-                  // No runs: refresh the snapshot with the history, and
-                  // record only once the snapshot matches it.
+                  // No runs: refresh snapshot with history; record only once it matches.
                   copied = yield* copyAntigravityState(true);
                   yield* persistRuntime;
-                  if (copied) {
-                    yield* runtimes.recordImportedTranscript({ threadId, source });
-                  }
+                  if (copied) yield* recordImported;
                   return "existing" as const;
                 });
                 const {
@@ -392,14 +381,12 @@ const make = Effect.gen(function* () {
                     ? []
                     : messageEvents({ threadId, index, message }),
                 );
-                // A rename in the source refreshes the title too, but only
-                // while the thread still carries the title a previous
-                // import gave it and no T3 run could have renamed it here.
-                // A manual rename before any run survives.
-                const importedTitle = thread.title.trim() === "" ? "Untitled thread" : thread.title;
+                // Source rename refreshes the title only while it still carries the previous
+                // import's title and no run ran; manual renames survive.
+                const title = importedTitle(thread.title);
                 const titleEvents: ReadonlyArray<OrchestrationV2DomainEvent> =
                   runs.length === 0 &&
-                  lockedThread.title !== importedTitle &&
+                  lockedThread.title !== title &&
                   previousTitles.get(
                     `${source.providerInstanceId}\0${source.providerSessionId}`,
                   ) === lockedThread.title
@@ -412,28 +399,19 @@ const make = Effect.gen(function* () {
                           threadId,
                           providerInstanceId: thread.providerInstanceId,
                           occurredAt: yield* DateTime.now,
-                          payload: { ...lockedThread, title: importedTitle },
+                          payload: { ...lockedThread, title },
                         },
                       ]
                     : [];
                 const writeAllocated = Effect.fnUntraced(function* (
                   events: ReadonlyArray<OrchestrationV2DomainEvent>,
                 ) {
-                  yield* eventSink.write({
-                    events: yield* Effect.forEach(events, (event) =>
-                      Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({
-                        ...event,
-                        id,
-                      })),
-                    ),
-                  });
+                  yield* eventSink.write({ events: yield* allocateEvents(events) });
                 });
                 if (changed.length === 0 && stored.length === thread.messages.length) {
                   if (titleEvents.length > 0) yield* writeAllocated(titleEvents);
-                  // Exact transcript identity, not just the session:
-                  // a refreshed copy that failed retryably is
-                  // unrecorded and must retry; a title-only change
-                  // keeps the identity and never recopies.
+                  // Exact transcript identity: a retryably failed refresh stays unrecorded and
+                  // retries; title-only changes never recopy.
                   const recorded = completedSources.some(
                     (completed) =>
                       completed.provider === thread.source &&
@@ -444,8 +422,8 @@ const make = Effect.gen(function* () {
                   return yield* runs.length > 0 || recorded ? finishExisting() : finishRefreshed();
                 }
                 if (runs.length > 0) {
-                  // Turns run here shift positions against a capped transcript window, so match
-                  // by content: only a transcript message the thread lacks counts as skipped.
+                  // Local turns shift positions vs the capped window, so match by content; only
+                  // missing messages count as skipped.
                   const unmatched = new Map<string, number>();
                   for (const { role, text } of stored) {
                     const key = `${role}:${text}`;
@@ -462,15 +440,11 @@ const make = Effect.gen(function* () {
                 if (stored.length > thread.messages.length) return "thread-diverged" as const;
                 const events = [
                   ...titleEvents,
-                  ...(thread.omittedMessageCount > 0
-                    ? [
-                        historyTruncatedEvent({
-                          threadId,
-                          at: lockedThread.createdAt,
-                          omittedMessageCount: thread.omittedMessageCount,
-                        }),
-                      ]
-                    : []),
+                  ...historyTruncatedEvents({
+                    threadId,
+                    at: lockedThread.createdAt,
+                    omittedMessageCount: thread.omittedMessageCount,
+                  }),
                   ...changed,
                 ];
                 // Import event ids name a message slot, and a slot's later revisions need their own.
@@ -497,7 +471,7 @@ const make = Effect.gen(function* () {
             creationSource: "server",
             id: threadId,
             projectId: input.projectId,
-            title: thread.title.trim() === "" ? "Untitled thread" : thread.title,
+            title: importedTitle(thread.title),
             providerInstanceId: thread.providerInstanceId,
             modelSelection: { instanceId: thread.providerInstanceId, model },
             runtimeMode,
@@ -560,15 +534,11 @@ const make = Effect.gen(function* () {
               occurredAt: createdAt,
               payload: appThread,
             },
-            ...(thread.omittedMessageCount > 0
-              ? [
-                  historyTruncatedEvent({
-                    threadId,
-                    at: createdAt,
-                    omittedMessageCount: thread.omittedMessageCount,
-                  }),
-                ]
-              : []),
+            ...historyTruncatedEvents({
+              threadId,
+              at: createdAt,
+              omittedMessageCount: thread.omittedMessageCount,
+            }),
             ...thread.messages.flatMap((message, index) =>
               messageEvents({ threadId, index, message }),
             ),
@@ -582,22 +552,18 @@ const make = Effect.gen(function* () {
               payload: providerThread,
             },
           ];
-          // Hold the thread lock from creation through copy and runtime
-          // writes, like refresh: dispatch takes it to create a run, so no
-          // turn can advance the snapshot mid-install. Neither re-acquires it.
+          // Hold the thread lock from creation through copy/writes, like refresh, so no turn
+          // advances the snapshot mid-install.
           const created = yield* threadCommands.withLock(
             threadId,
             Effect.gen(function* () {
-              // A deleted thread comes back as its transcript alone. Finish
-              // its purge, then create it again in the tombstone: clients
-              // reload a thread whose replay holds a creation.
+              // Deleted thread returns as transcript alone: finish purge, recreate in tombstone so
+              // clients reload on the creation replay.
               let committed: ReadonlyArray<unknown> | null;
               if (Option.isSome(existing)) {
                 yield* maintenance.purgeDeletedThread(threadId);
-                // The purge leaves a thread that a live fork still
-                // shows or that queued teardown still reads; its title
-                // marks one that ran. That teardown works by thread
-                // id, so it must not find the thread restored.
+                // Purge may leave a thread a live fork/teardown still reads (title marks one that
+                // ran); teardown by id must not find it restored.
                 const kept = yield* orchestrator.getThreadRecords(threadId, []);
                 if (
                   kept.thread.deletedAt === null ||
@@ -605,16 +571,10 @@ const make = Effect.gen(function* () {
                 ) {
                   committed = null;
                 } else {
-                  // The tombstone keeps the first import's creation
-                  // event, and its id with it.
+                  // Tombstone keeps the first import's creation event and id.
                   committed = yield* eventSink.write({
                     unlessNativeThreadOwned: providerThread,
-                    events: yield* Effect.forEach(events, (event) =>
-                      Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({
-                        ...event,
-                        id,
-                      })),
-                    ),
+                    events: yield* allocateEvents(events),
                   });
                 }
               } else {
@@ -627,9 +587,7 @@ const make = Effect.gen(function* () {
               if (committed.length === 0) return "existing" as const;
               copied = yield* copyAntigravityState(false);
               yield* persistRuntime;
-              if (copied) {
-                yield* runtimes.recordImportedTranscript({ threadId, source });
-              }
+              if (copied) yield* recordImported;
               return "imported" as const;
             }),
           );
@@ -661,12 +619,8 @@ const make = Effect.gen(function* () {
     return { importedCount, skippedCount } satisfies AgentSessionImportResult;
   });
 
-  /**
-   * Loading a native session replays its history only into the adapter's own
-   * snapshot, so copy that snapshot into the thread as run-less history. The
-   * `v1_import` origin keeps it in forks and marks the import done, so a call
-   * after a failed read repairs the thread and any later call does nothing.
-   */
+  /** Native load replays only into the adapter snapshot; copy it in as run-less history. `v1_import`
+   * keeps it in forks, marks done, and lets a failed read be repaired by a later call. */
   const importNativeHistory = Effect.fn("importNativeHistoryV2")(function* (input: {
     readonly threadId: ThreadId;
     readonly workspaceRoot: string;
@@ -682,8 +636,8 @@ const make = Effect.gen(function* () {
           ? records
           : null,
     );
-    // Thread commands write whole thread rows, so hold their lock from the
-    // re-read through the write to keep both this marker and their changes.
+    // Thread commands write whole rows: hold their lock from re-read through write to keep marker
+    // and their changes.
     const commit = (messages: ReadonlyArray<ImportedHistory.ImportedHistoryMessage>) =>
       threadCommands.withLock(
         input.threadId,
@@ -720,7 +674,6 @@ const make = Effect.gen(function* () {
       providerInstanceId: providerThread.providerInstanceId,
       threadId: input.threadId,
     });
-    // The registry admits this open against sign-in changes, like any other open.
     const adapter = yield* registry.get(thread.modelSelection.instanceId);
     const snapshot = yield* adapter
       .openSession({
