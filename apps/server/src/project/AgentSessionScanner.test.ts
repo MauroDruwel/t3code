@@ -639,6 +639,59 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
     );
 
+    it.effect("matches CLAUDE_CONFIG_DIR and CODEX_HOME without case on Windows", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const claudeEnvHome = yield* makeTempDir("t3code-claude-win-env-");
+        const codexEnvHome = yield* makeTempDir("t3code-codex-win-env-");
+        const claudeWorkspace = yield* makeTempDir("t3code-claude-win-workspace-");
+        const codexWorkspace = yield* makeTempDir("t3code-codex-win-workspace-");
+        yield* writeTranscript({
+          filePath: path.join(claudeEnvHome, "projects", "-actual", "session.jsonl"),
+          contents: claudeSessionLine(claudeWorkspace),
+          mtimeMs: Date.parse("2026-01-01T00:00:00.000Z"),
+        });
+        yield* writeTranscript({
+          filePath: path.join(
+            codexEnvHome,
+            "sessions",
+            "2026",
+            "01",
+            "01",
+            "rollout-session.jsonl",
+          ),
+          contents: codexRolloutLine(codexWorkspace),
+          mtimeMs: Date.parse("2026-01-02T00:00:00.000Z"),
+        });
+
+        const result = yield* runScan({
+          claudeHomePath,
+          codexHomePath,
+          providerInstances: {
+            [ProviderInstanceId.make("claudeAgent")]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              environment: [{ name: "claude_config_dir", value: claudeEnvHome, sensitive: false }],
+              config: {},
+            },
+            [ProviderInstanceId.make("codex")]: {
+              driver: ProviderDriverKind.make("codex"),
+              config: {},
+            },
+          },
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(HostProcess.Environment, { Codex_Home: codexEnvHome }),
+        );
+
+        expect(result.candidates.map((candidate) => [candidate.path, candidate.sources])).toEqual([
+          [codexWorkspace, ["codex"]],
+          [claudeWorkspace, ["claudeAgent"]],
+        ]);
+      }),
+    );
+
     it.effect("drops candidates whose directory no longer exists", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;

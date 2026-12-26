@@ -72,6 +72,7 @@ function candidate(
   modelSelection: typeof CODEX_MODEL_SELECTION,
   providerSessionId: string,
   provider: AgentSessionSource = "codex",
+  recordedTitle?: string,
 ) {
   const providerInstanceId = modelSelection.instanceId;
   return {
@@ -86,6 +87,7 @@ function candidate(
       device: 3,
       inode: 4,
       birthtimeMs: 1,
+      ...(recordedTitle === undefined ? {} : { title: recordedTitle }),
     },
     thread: {
       source: provider,
@@ -623,6 +625,123 @@ it.effect("re-import brings a continued transcript into an import thread with no
         (message) => message.text,
       ),
     ).toEqual(["Fix it", "Fixed", "Continue in the terminal", "Continued in the terminal"]);
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+const manualRenameThread = (threadId: ThreadId, title: string, suffix: string) =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const { thread } = yield* projections.getThreadRecords(threadId, []);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${threadId}:${suffix}`),
+          type: "thread.metadata-updated",
+          threadId,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: { ...thread, title },
+        },
+      ],
+    });
+  });
+
+const lastImportedTranscript = (threadId: ThreadId) =>
+  Effect.map(runtimeOf(threadId), (runtime) =>
+    (
+      runtime?.runtimePayload as {
+        importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }>;
+      }
+    )?.importedTranscripts?.at(-1),
+  );
+
+it.effect("re-import refreshes a recorded source rename but keeps a manual rename", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sourceRenamed = candidate(
+      CODEX_MODEL_SELECTION,
+      "source-renamed",
+      "codex",
+      "Imported thread",
+    );
+    const manualRenamed = candidate(
+      CODEX_MODEL_SELECTION,
+      "manual-renamed",
+      "codex",
+      "Imported thread",
+    );
+    yield* (yield* makeImporter([sourceRenamed, manualRenamed])).run;
+
+    yield* manualRenameThread(importId(manualRenamed), "Manual title", "manual-rename");
+
+    // The source index renamed both sessions; the transcript itself is
+    // unchanged, so the scanner reports AlreadyImported with the new title.
+    const alreadyImported = [sourceRenamed, manualRenamed].map((first) => ({
+      _tag: "AlreadyImported" as const,
+      source: first.source,
+      updatedTitle: "Renamed in source",
+    }));
+    expect(yield* (yield* makeImporter(alreadyImported)).run).toMatchObject({
+      importedCount: 0,
+      skippedCount: 0,
+    });
+
+    const titles = yield* Effect.forEach([sourceRenamed, manualRenamed], (first) =>
+      projections
+        .getThreadRecords(importId(first), [])
+        .pipe(Effect.map(({ thread }) => thread.title)),
+    );
+    expect(titles).toEqual(["Renamed in source", "Manual title"]);
+    // The applied rename advances the baseline; the ignored one is only
+    // recorded as seen, so it is not re-applied on the next import.
+    expect(yield* lastImportedTranscript(importId(sourceRenamed))).toMatchObject({
+      title: "Renamed in source",
+      seenTitle: "Renamed in source",
+    });
+    expect(yield* lastImportedTranscript(importId(manualRenamed))).toMatchObject({
+      title: "Imported thread",
+      seenTitle: "Renamed in source",
+    });
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("re-import preserves seenTitle on a diverged stale-fallback scan", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const base = candidate(CODEX_MODEL_SELECTION, "diverged-stale-seen", "codex", "Title A");
+    const first = { ...base, thread: { ...base.thread, title: "Title A" } };
+    const threadId = importId(first);
+    yield* (yield* makeImporter([first])).run;
+
+    yield* manualRenameThread(threadId, "Manual title", "manual-away");
+    yield* (yield* makeImporter([
+      { _tag: "AlreadyImported" as const, source: first.source, updatedTitle: "Title B" },
+    ])).run;
+    yield* manualRenameThread(threadId, "Title A", "manual-back-to-a");
+
+    // Diverged transcript (fewer messages than stored) carrying stale fallback
+    // title "Title A" and previously observed seenTitle "Title B".
+    const divergedStale = {
+      ...first,
+      source: { ...first.source, size: 200, mtimeMs: 3, seenTitle: "Title B" },
+      thread: { ...first.thread, title: "Title A", messages: first.thread.messages.slice(0, 1) },
+    };
+    yield* (yield* makeImporter([divergedStale])).run;
+    expect(yield* lastImportedTranscript(threadId)).toMatchObject({
+      title: "Title A",
+      seenTitle: "Title B",
+    });
+
+    // Next complete scan still reporting Title B must not reapply the ignored rename.
+    yield* (yield* makeImporter([
+      { _tag: "AlreadyImported" as const, source: first.source, updatedTitle: "Title B" },
+    ])).run;
+    expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Title A");
+    expect(yield* lastImportedTranscript(threadId)).toMatchObject({
+      title: "Title A",
+      seenTitle: "Title B",
+    });
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
