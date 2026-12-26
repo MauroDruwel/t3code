@@ -1,9 +1,18 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
 import { expect, it } from "@effect/vitest";
 import type { AgentSessionSource } from "@t3tools/contracts/agentSessions";
 import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
-import { EventId, ProjectId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EventId,
+  ProjectId,
+  MessageId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
@@ -19,8 +28,10 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -61,12 +72,16 @@ const stores = Layer.mergeAll(
   ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
 ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
 const persistence = Layer.mergeAll(
-  stores,
-  EventSink.layer.pipe(Layer.provide(stores)),
-  ProviderSessionRuntime.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-  IdAllocator.layer,
-  ProjectionMaintenance.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-).pipe(Layer.provideMerge(NodeCrypto.layerSecureRandom));
+  Layer.mergeAll(
+    stores,
+    EventSink.layer.pipe(Layer.provide(stores)),
+    ProviderSessionRuntime.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+    IdAllocator.layer,
+    ProjectionMaintenance.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+  ).pipe(Layer.provideMerge(NodeCrypto.layerSecureRandom)),
+  NodeServices.layer,
+  NodeCrypto.layerDigest,
+);
 
 function candidate(
   modelSelection: typeof CODEX_MODEL_SELECTION,
@@ -87,7 +102,11 @@ function candidate(
       device: 3,
       inode: 4,
       birthtimeMs: 1,
-      ...(recordedTitle === undefined ? {} : { title: recordedTitle }),
+      ...(recordedTitle !== undefined
+        ? { title: recordedTitle }
+        : provider === "antigravity"
+          ? { title: "Imported thread" }
+          : {}),
     },
     thread: {
       source: provider,
@@ -240,7 +259,14 @@ const makeImporter = Effect.fn(function* (
     ServerSettings.ServerSettingsService,
     ServerSettingsError
   > = ServerSettings.layerTest(),
+  options: {
+    readonly workspaceRoot?: string;
+    readonly realScanner?: boolean;
+    readonly seedProject?: boolean;
+    readonly baseDir?: string;
+  } = {},
 ) {
+  const workspaceRoot = options.workspaceRoot ?? "/workspace/project";
   const sql = yield* SqlClient.SqlClient;
   const events = yield* EventStore.EventStoreV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -248,36 +274,40 @@ const makeImporter = Effect.fn(function* (
   const layerDatabase = Layer.succeed(SqlClient.SqlClient, sql);
   const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
   const layerWorkspacePaths = WorkspacePaths.layer.pipe(Layer.provide(NodeServices.layer));
-  const layerConfig = ServerConfig.layerTest("/workspace/project", {
-    prefix: "t3-agent-importer-",
-  }).pipe(Layer.provide(layerNode));
+  const configuredLayer = ServerConfig.layerTest(
+    workspaceRoot,
+    options.baseDir ?? { prefix: "t3-agent-importer-" },
+  ).pipe(Layer.provide(layerNode));
   const layerProjectStore = ProjectStore.layer.pipe(Layer.provide(layerDatabase));
-  const layerSeedProject = Layer.effectDiscard(
-    Effect.gen(function* () {
-      const store = yield* ProjectStore.ProjectStoreV2;
-      yield* store.apply({
-        type: "project.created",
-        eventId: EventId.make(`seed:project:${projectId}`),
-        sequence: 1,
-        aggregateKind: "project",
-        aggregateId: projectId,
-        occurredAt: timestamp,
-        commandId: null,
-        causationEventId: null,
-        correlationId: null,
-        metadata: {},
-        payload: {
-          projectId,
-          title: "Project",
-          workspaceRoot: "/workspace/project",
-          defaultModelSelection: null,
-          scripts: [],
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        },
-      });
-    }),
-  ).pipe(Layer.provide(layerProjectStore));
+  const layerSeedProject =
+    options.seedProject === false
+      ? Layer.empty
+      : Layer.effectDiscard(
+          Effect.gen(function* () {
+            const store = yield* ProjectStore.ProjectStoreV2;
+            yield* store.apply({
+              type: "project.created",
+              eventId: EventId.make(`seed:project:${projectId}`),
+              sequence: 1,
+              aggregateKind: "project",
+              aggregateId: projectId,
+              occurredAt: timestamp,
+              commandId: null,
+              causationEventId: null,
+              correlationId: null,
+              metadata: {},
+              payload: {
+                projectId,
+                title: "Project",
+                workspaceRoot,
+                defaultModelSelection: null,
+                scripts: [],
+                createdAt: timestamp,
+                updatedAt: timestamp,
+              },
+            });
+          }),
+        ).pipe(Layer.provide(layerProjectStore));
   const baseSinkLayer = Layer.fresh(EventSink.layerFromStores).pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -321,7 +351,7 @@ const makeImporter = Effect.fn(function* (
         baseSinkLayer,
         Layer.succeed(IdAllocator.IdAllocatorV2, yield* IdAllocator.IdAllocatorV2),
         LegacyV1ThreadImporter.layer.pipe(Layer.provide(baseSinkLayer)),
-        layerConfig,
+        configuredLayer,
         settings,
         ProjectEnrichmentService.layer.pipe(
           Layer.provide(
@@ -348,6 +378,34 @@ const makeImporter = Effect.fn(function* (
       ),
     ),
   );
+  const projects = Context.get(
+    yield* Layer.build(layerProjectService),
+    ProjectService.ProjectService,
+  );
+  const scanner = options.realScanner
+    ? Context.get(
+        yield* Layer.build(
+          AgentSessionScanner.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                settings,
+                configuredLayer,
+                layerProjectStore,
+                Layer.succeed(
+                  ProviderSessionRuntime.ProviderSessionRuntimeRepository,
+                  yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository,
+                ),
+                NodeServices.layer,
+              ),
+            ),
+          ),
+        ),
+        AgentSessionScanner.AgentSessionScanner,
+      )
+    : AgentSessionScanner.AgentSessionScanner.of({
+        scan: Effect.die("unused in AgentSessionImporter tests"),
+        recentThreads: () => Stream.fromIterable(candidates),
+      });
   const layerAdapterRegistry =
     getAdapter === undefined
       ? ProviderAdapterRegistry.layerFromAdapters([])
@@ -368,7 +426,8 @@ const makeImporter = Effect.fn(function* (
       Layer.provide(
         Layer.mergeAll(
           layerOrchestrator,
-          layerProjectService,
+          configuredLayer,
+          Layer.succeed(ProjectService.ProjectService, projects),
           layerAdapterRegistry,
           sinkLayer,
           settings,
@@ -381,13 +440,7 @@ const makeImporter = Effect.fn(function* (
             ProviderSessionRuntime.ProviderSessionRuntimeRepository,
             yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository,
           ),
-          Layer.succeed(
-            AgentSessionScanner.AgentSessionScanner,
-            AgentSessionScanner.AgentSessionScanner.of({
-              scan: Effect.die("unused in AgentSessionImporter tests"),
-              recentThreads: () => Stream.fromIterable(candidates),
-            }),
-          ),
+          Layer.succeed(AgentSessionScanner.AgentSessionScanner, scanner),
           Layer.succeed(
             ThreadCommandExecutor.ThreadCommandExecutor,
             threadCommands ?? (yield* ThreadCommandExecutor.make),
@@ -401,6 +454,8 @@ const makeImporter = Effect.fn(function* (
     run: importer.importRecentAgentThreads({ projectId }),
     importNativeHistory: importer.importNativeHistory,
     published,
+    scan: scanner.scan,
+    projects,
   };
 });
 
@@ -628,7 +683,12 @@ it.effect("re-import brings a continued transcript into an import thread with no
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
-const manualRenameThread = (threadId: ThreadId, title: string, suffix: string) =>
+const manualRenameThread = (
+  threadId: ThreadId,
+  title: string,
+  suffix: string,
+  titleRenamed?: boolean,
+) =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sink = yield* EventSink.EventSinkV2;
@@ -641,7 +701,7 @@ const manualRenameThread = (threadId: ThreadId, title: string, suffix: string) =
           threadId,
           providerInstanceId: thread.providerInstanceId,
           occurredAt: now,
-          payload: { ...thread, title },
+          payload: { ...thread, title, ...(titleRenamed ? { titleRenamed: true } : {}) },
         },
       ],
     });
@@ -655,6 +715,28 @@ const lastImportedTranscript = (threadId: ThreadId) =>
       }
     )?.importedTranscripts?.at(-1),
   );
+
+const antigravityRevision = (
+  sessionId: string,
+  title: string,
+  options: {
+    readonly size?: number;
+    readonly mtimeMs?: number;
+    readonly filePath?: string;
+    readonly extras?: ReadonlyArray<string>;
+  } = {},
+) => {
+  const next = candidate(CODEX_MODEL_SELECTION, sessionId, "antigravity");
+  if (options.size !== undefined) next.source.size = options.size;
+  if (options.mtimeMs !== undefined) next.source.mtimeMs = options.mtimeMs;
+  if (options.filePath !== undefined) next.source.filePath = options.filePath;
+  next.source.title = title;
+  next.thread.title = title;
+  for (const text of options.extras ?? []) {
+    next.thread.messages.push({ role: "user", text, createdAt: timestamp });
+  }
+  return next;
+};
 
 it.effect("re-import refreshes a recorded source rename but keeps a manual rename", () =>
   Effect.gen(function* () {
@@ -706,6 +788,48 @@ it.effect("re-import refreshes a recorded source rename but keeps a manual renam
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
+it.effect("re-import refreshes a source rename but keeps a manual rename", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sourceRenamed = candidate(CODEX_MODEL_SELECTION, "source-renamed", "antigravity");
+    const manualRenamed = candidate(CODEX_MODEL_SELECTION, "manual-renamed", "antigravity");
+    yield* (yield* makeImporter([sourceRenamed, manualRenamed])).run;
+
+    yield* manualRenameThread(importId(manualRenamed), "Manual title", "manual-rename");
+
+    const continued = [sourceRenamed, manualRenamed].map((first) =>
+      antigravityRevision(first.source.providerSessionId, "Renamed in source", {
+        size: 200,
+        mtimeMs: 3,
+        extras: ["Continue in the terminal"],
+      }),
+    );
+    const duplicate = {
+      ...continued[0]!.source,
+      filePath: "/tmp/codex/source-renamed-duplicate.jsonl",
+      title: "Stale duplicate title",
+    };
+    expect(
+      yield* (yield* makeImporter([...continued, { _tag: "Duplicate", source: duplicate }])).run,
+    ).toMatchObject({ skippedCount: 0 });
+    expect(yield* lastImportedTranscript(importId(sourceRenamed))).toMatchObject({
+      title: "Renamed in source",
+      seenTitle: "Renamed in source",
+    });
+
+    const titles = yield* Effect.forEach([sourceRenamed, manualRenamed], (first) =>
+      projections
+        .getThreadRecords(importId(first), ["messages"])
+        .pipe(Effect.map(({ thread, messages }) => [thread.title, messages.length])),
+    );
+    // Both histories refreshed; only the manual title survived.
+    expect(titles).toEqual([
+      ["Renamed in source", 3],
+      ["Manual title", 3],
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
 it.effect("re-import preserves seenTitle on a diverged stale-fallback scan", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -743,6 +867,153 @@ it.effect("re-import preserves seenTitle on a diverged stale-fallback scan", () 
       seenTitle: "Title B",
     });
   }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("re-import keeps a manual rename back to an older imported title", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const first = candidate(CODEX_MODEL_SELECTION, "renamed-back", "antigravity");
+    const threadId = importId(first);
+    yield* (yield* makeImporter([first])).run;
+
+    const renamed = antigravityRevision(first.source.providerSessionId, "Renamed in source", {
+      filePath: "/tmp/codex/renamed-back-copy.jsonl",
+      size: 200,
+      mtimeMs: 3,
+      extras: ["Continue in the terminal"],
+    });
+    yield* (yield* makeImporter([renamed])).run;
+    expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe(
+      "Renamed in source",
+    );
+
+    // The user renames the thread back to the older imported title by hand.
+    yield* manualRenameThread(threadId, "Imported thread", "manual-rename-back");
+
+    const renamedAgain = antigravityRevision(
+      first.source.providerSessionId,
+      "Renamed again in source",
+      { filePath: renamed.source.filePath, size: 300, mtimeMs: 4 },
+    );
+    renamedAgain.thread.messages.push(
+      { role: "user" as const, text: "Continue in the terminal", createdAt: timestamp },
+      { role: "assistant" as const, text: "Continued again", createdAt: timestamp },
+    );
+    yield* (yield* makeImporter([renamedAgain])).run;
+
+    // Only the most recent imported title may be refreshed; the manual
+    // rename back to the older title survives.
+    const { thread: after, messages } = yield* projections.getThreadRecords(threadId, ["messages"]);
+    expect(after.title).toBe("Imported thread");
+    expect(messages).toHaveLength(4);
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "re-import does not reapply an ignored rename after manual rename back to the baseline",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const first = antigravityRevision("ignored-rename-back", "Title A");
+      const threadId = importId(first);
+      yield* (yield* makeImporter([first])).run;
+
+      yield* manualRenameThread(threadId, "Manual title", "manual-1");
+
+      const makeRevision = (size: number, mtimeMs: number, title: string, extras: number) =>
+        antigravityRevision(first.source.providerSessionId, title, {
+          size,
+          mtimeMs,
+          extras: Array.from({ length: extras }, (_, i) => `Revision ${i + 1}`),
+        });
+
+      yield* (yield* makeImporter([makeRevision(200, 3, "Title B", 1)])).run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Manual title");
+
+      yield* manualRenameThread(threadId, "Title A", "manual-back-to-a");
+      yield* (yield* makeImporter([makeRevision(300, 4, "Title B", 2)])).run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Title A");
+      expect(yield* lastImportedTranscript(threadId)).toMatchObject({
+        title: "Title A",
+        seenTitle: "Title B",
+      });
+
+      yield* (yield* makeImporter([makeRevision(400, 5, "Title C", 3)])).run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Title C");
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("re-import keeps seenTitle across a stale fallback scan with new messages", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const first = antigravityRevision("stale-seen-title", "Title A");
+    const threadId = importId(first);
+    yield* (yield* makeImporter([first])).run;
+
+    yield* manualRenameThread(threadId, "Manual title", "manual-away");
+    const makeRevision = (size: number, mtimeMs: number, title: string, extras: number) =>
+      antigravityRevision(first.source.providerSessionId, title, {
+        size,
+        mtimeMs,
+        extras: Array.from({ length: extras }, (_, i) => `Revision ${i + 1}`),
+      });
+
+    yield* (yield* makeImporter([makeRevision(200, 3, "Title B", 1)])).run;
+    yield* manualRenameThread(threadId, "Title A", "manual-back-to-a");
+
+    // Stale scan falls back to baseline Title A while carrying seenTitle Title B.
+    const staleBase = makeRevision(300, 4, "Title A", 2);
+    const staleRev = { ...staleBase, source: { ...staleBase.source, seenTitle: "Title B" } };
+    yield* (yield* makeImporter([staleRev])).run;
+    expect(yield* lastImportedTranscript(threadId)).toMatchObject({
+      title: "Title A",
+      seenTitle: "Title B",
+    });
+
+    // Next complete scan still reporting Title B must not reapply the ignored rename.
+    yield* (yield* makeImporter([makeRevision(400, 5, "Title B", 3)])).run;
+    expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Title A");
+    expect(yield* lastImportedTranscript(threadId)).toMatchObject({
+      title: "Title A",
+      seenTitle: "Title B",
+    });
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "re-import preserves a manual A->B->A rename with titleRenamed when source changes to C",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const first = antigravityRevision("manual-a-b-a-source-c", "Title A");
+      const threadId = importId(first);
+      yield* (yield* makeImporter([first])).run;
+
+      yield* manualRenameThread(threadId, "Title B", "manual-b", true);
+      yield* manualRenameThread(threadId, "Title A", "manual-a", true);
+
+      // Unchanged messages path with source title C preserves manual "Title A".
+      yield* (yield* makeImporter([antigravityRevision(first.source.providerSessionId, "Title C")]))
+        .run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Title A");
+      expect(yield* lastImportedTranscript(threadId)).toMatchObject({
+        title: "Title A",
+        seenTitle: "Title C",
+      });
+
+      // Refreshed messages path with source title D also preserves manual "Title A".
+      const changedMessagesD = antigravityRevision(first.source.providerSessionId, "Title D", {
+        size: 200,
+        mtimeMs: 3,
+        extras: ["Follow up"],
+      });
+      yield* (yield* makeImporter([changedMessagesD])).run;
+      expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Title A");
+      expect(yield* lastImportedTranscript(threadId)).toMatchObject({
+        title: "Title A",
+        seenTitle: "Title D",
+      });
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect("re-import brings back a deleted import thread with its continued transcript", () =>
@@ -1253,5 +1524,257 @@ it.effect("imports under a policy ceiling in the project's default, kept under t
     expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
     expect((yield* projections.getThread(threadId)).runtimeMode).toBe("auto-accept-edits");
     expect((yield* runtimeOf(threadId))?.runtimeMode).toBe("auto-accept-edits");
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("imports an Antigravity session end to end and dedupes a second import", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const events = yield* EventStore.EventStoreV2;
+    const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
+    const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+    yield* TestClock.setTime(nowMs);
+    const homeDir = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3code-antigravity-e2e-" }),
+    );
+    const workspace = path.join(homeDir, "my project");
+    const geminiHome = path.join(homeDir, ".gemini");
+    const serverBaseDir = path.join(homeDir, "server");
+    // The source store names the conversation in upper case; the
+    // imported thread and every resume reference use the lowercased id.
+    const conversationId = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+    const importedId = conversationId.toLowerCase();
+    const storeDir = path.join(geminiHome, "antigravity");
+    yield* fs.makeDirectory(workspace, { recursive: true });
+
+    const transcript = (prompt: string, reply: string) =>
+      [
+        {
+          type: "USER_INPUT",
+          created_at: "2026-08-24T11:00:00.000Z",
+          content: `<system>meta</system>\n<USER_REQUEST>\n${prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>`,
+        },
+        { type: "TOOL_CALL", content: "read_file src/index.ts" },
+        { type: "PLANNER_RESPONSE", content: "", thinking: "thinking only" },
+        {
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-08-24T11:01:00.000Z",
+          content: reply,
+          model: "gemini-3.8-flash-high",
+        },
+      ]
+        .map((record) => JSON.stringify(record))
+        .join("\n") + "\n";
+    const writeTranscript = (contents: string, mtimeMs: number, fileName = "transcript.jsonl") =>
+      Effect.gen(function* () {
+        const filePath = path.join(
+          storeDir,
+          "brain",
+          conversationId,
+          ".system_generated",
+          "logs",
+          fileName,
+        );
+        yield* fs.makeDirectory(path.dirname(filePath), { recursive: true });
+        yield* fs.writeFileString(filePath, contents);
+        yield* fs.utimes(filePath, mtimeMs / 1000, mtimeMs / 1000);
+      });
+
+    yield* fs.makeDirectory(storeDir, { recursive: true });
+    yield* Effect.sync(() => {
+      const db = new NodeSqlite.DatabaseSync(path.join(storeDir, "conversation_summaries.db"));
+      try {
+        db.exec(
+          "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT)",
+        );
+        db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, NULL)").run(
+          conversationId,
+          "App chat",
+          JSON.stringify([NodeURL.pathToFileURL(workspace).href]),
+        );
+      } finally {
+        db.close();
+      }
+    });
+    // An empty transcript_full.jsonl must not shadow the compact transcript.
+    yield* writeTranscript("", nowMs - 2_900, "transcript_full.jsonl");
+    yield* writeTranscript(transcript("App prompt", "App reply"), nowMs - 3_000);
+    const emptyHome = (name: string) => path.join(homeDir, name);
+    const instance = (driver: string, extra: Record<string, unknown> = {}) => ({
+      driver: ProviderDriverKind.make(driver),
+      ...extra,
+    });
+    const importer = yield* makeImporter(
+      [],
+      Effect.void,
+      undefined,
+      undefined,
+      ServerSettings.layerTest({
+        providerInstances: {
+          [ProviderInstanceId.make("claudeAgent")]: instance("claudeAgent", {
+            config: { homePath: emptyHome("claude-home") },
+          }),
+          [ProviderInstanceId.make("codex")]: instance("codex", {
+            config: { homePath: emptyHome("codex-home") },
+          }),
+          [ProviderInstanceId.make("pi")]: instance("pi", {
+            enabled: true,
+            environment: [
+              { name: "PI_CODING_AGENT_DIR", value: emptyHome("pi-agent"), sensitive: false },
+              { name: "PI_CODING_AGENT_SESSION_DIR", value: "", sensitive: false },
+            ],
+            config: {},
+          }),
+          [ProviderInstanceId.make("antigravity")]: instance("antigravity", {
+            enabled: true,
+            environment: [{ name: "GEMINI_HOME", value: geminiHome, sensitive: false }],
+            config: {},
+          }),
+        },
+      }),
+      { workspaceRoot: workspace, realScanner: true, seedProject: false, baseDir: serverBaseDir },
+    );
+
+    // The Welcome flow: scan first, create the chosen project, then import.
+    expect((yield* importer.scan).candidates).toEqual([
+      {
+        path: workspace,
+        title: "my project",
+        sources: ["antigravity"],
+        threadCount: 1,
+        lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 3_000)),
+        alreadyImported: false,
+        git: null,
+      },
+    ]);
+    yield* importer.projects.create({
+      commandId: CommandId.make("create:antigravity-import"),
+      projectId,
+      title: "my project",
+      workspaceRoot: workspace,
+    });
+    expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+
+    const threadId = ThreadId.make(`import:antigravity:${importedId}`);
+    const records = yield* projections.getThreadRecords(threadId, ["messages", "providerThreads"]);
+    expect(records.thread).toMatchObject({
+      projectId,
+      title: "App chat",
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-3.8-flash-high",
+      },
+      historyOrigin: "v1_import",
+      worktreePath: null,
+    });
+    expect(records.messages.map((message) => message.text)).toEqual(["App prompt", "App reply"]);
+    expect(records.providerThreads).toHaveLength(1);
+    expect(records.providerThreads[0]).toMatchObject({
+      driver: ProviderDriverKind.make("antigravity"),
+      nativeThreadRef: { nativeId: importedId, strength: "strong" },
+      status: "not_loaded",
+    });
+    const runtime = yield* runtimeOf(threadId);
+    expect(runtime).toMatchObject({
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      resumeCursor: { threadId: importedId },
+      runtimePayload: { cwd: workspace },
+    });
+    expect(
+      (runtime?.runtimePayload as { importedTranscripts?: ReadonlyArray<unknown> } | undefined)
+        ?.importedTranscripts,
+    ).toHaveLength(1);
+    expect(yield* runtimes.list()).toHaveLength(1);
+    const eventCount = (yield* events.read({ threadId }).pipe(Stream.runCollect)).length;
+
+    // A second import creates nothing new.
+    expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect((yield* events.read({ threadId }).pipe(Stream.runCollect)).length).toBe(eventCount);
+
+    // The conversation continues in Antigravity before any T3 run: the
+    // imported history refreshes with it.
+    yield* writeTranscript(
+      transcript("App prompt", "App reply") + transcript("App follow-up", "App follow-up reply"),
+      nowMs - 1_000,
+    );
+    expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect(
+      (yield* projections.getThreadRecords(threadId, ["messages"])).messages.map(
+        (message) => message.text,
+      ),
+    ).toEqual(["App prompt", "App reply", "App follow-up", "App follow-up reply"]);
+    // A /rename in Antigravity changes only the summary index: the next
+    // scan + import refreshes the thread title without touching messages.
+    yield* Effect.sync(() => {
+      const db = new NodeSqlite.DatabaseSync(path.join(storeDir, "conversation_summaries.db"));
+      try {
+        db.prepare("UPDATE conversation_summaries SET title = ?").run("Renamed app chat");
+      } finally {
+        db.close();
+      }
+    });
+    yield* importer.scan;
+    expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+    const renamed = yield* projections.getThreadRecords(threadId, ["messages"]);
+    expect(renamed.thread.title).toBe("Renamed app chat");
+    expect(renamed.messages.map((message) => message.text)).toEqual([
+      "App prompt",
+      "App reply",
+      "App follow-up",
+      "App follow-up reply",
+    ]);
+    // A manual rename in T3 before any run survives a later source rename.
+    const sink = yield* EventSink.EventSinkV2;
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${threadId}:manual-rename`),
+          type: "thread.metadata-updated",
+          threadId,
+          providerInstanceId: renamed.thread.providerInstanceId,
+          occurredAt: DateTime.makeUnsafe(nowMs),
+          payload: { ...renamed.thread, title: "Manual title" },
+        },
+      ],
+    });
+    yield* Effect.sync(() => {
+      const db = new NodeSqlite.DatabaseSync(path.join(storeDir, "conversation_summaries.db"));
+      try {
+        db.prepare("UPDATE conversation_summaries SET title = ?").run("Renamed again in source");
+      } finally {
+        db.close();
+      }
+    });
+    expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect((yield* projections.getThreadRecords(threadId, [])).thread.title).toBe("Manual title");
+    // Verify the source rename was actually observed (not a stale cache) and recorded in seenTitle.
+    const afterProtectedRename = (yield* runtimes.list())[0]?.runtimePayload as
+      | { importedTranscripts?: ReadonlyArray<{ title?: string; seenTitle?: string }> }
+      | undefined;
+    expect(afterProtectedRename?.importedTranscripts?.at(-1)).toMatchObject({
+      title: "Renamed app chat",
+      seenTitle: "Renamed again in source",
+    });
+    // Settled: a further import is a no-op again.
+    const renamedEventCount = (yield* events.read({ threadId }).pipe(Stream.runCollect)).length;
+    expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+    expect((yield* events.read({ threadId }).pipe(Stream.runCollect)).length).toBe(
+      renamedEventCount,
+    );
+    expect((yield* importer.scan).candidates).toEqual([
+      {
+        path: workspace,
+        title: "my project",
+        projectId,
+        sources: ["antigravity"],
+        threadCount: 1,
+        lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 1_000)),
+        alreadyImported: true,
+        git: null,
+      },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
