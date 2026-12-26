@@ -292,7 +292,13 @@ export type AgentSessionRecentThread =
       /** The root's linked worktree the session ran in, or null when it ran in the root. */
       readonly worktree: { readonly path: string; readonly branch: string | null } | null;
     }
-  | { readonly _tag: "AlreadyImported"; readonly source: AgentSessionImportSource }
+  | {
+      readonly _tag: "AlreadyImported";
+      readonly source: AgentSessionImportSource;
+      // Set when the source index renamed the session since import, so the
+      // importer can refresh the thread title without re-reading it.
+      readonly updatedTitle?: string | undefined;
+    }
   | { readonly _tag: "Duplicate"; readonly source: AgentSessionImportSource }
   | { readonly _tag: "Skipped"; readonly reason: AgentSessionSkipReason };
 
@@ -2260,10 +2266,15 @@ export const make = Effect.gen(function* () {
       const seenHomes = new Set<string>();
       for (const { instanceId, config: instance } of instances) {
         const environmentHome = (name: "CLAUDE_CONFIG_DIR" | "CODEX_HOME") => {
+          // Windows environment names are case-insensitive, in the instance
+          // config and in the host environment alike.
           const configured = instance.environment?.findLast(
-            (variable) => variable.name === name,
+            (variable) => (isWindows ? variable.name.toUpperCase() : variable.name) === name,
           )?.value;
-          return typeof configured === "string" ? configured : hostEnvironment[name];
+          if (typeof configured === "string") return configured;
+          if (!isWindows) return hostEnvironment[name];
+          const hostKey = Object.keys(hostEnvironment).find((key) => key.toUpperCase() === name);
+          return hostKey === undefined ? undefined : hostEnvironment[hostKey];
         };
 
         let homePath: string;

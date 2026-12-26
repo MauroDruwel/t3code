@@ -6,6 +6,7 @@ import * as StreamJson from "stream-json/core/parser.js";
 import type { ParserOptions, Token } from "stream-json/core/parser.js";
 
 type JsonPath = ReadonlyArray<string | number | null>;
+type JsonValueKind = "object" | "array" | "string" | "number" | "null" | "boolean";
 
 export function createTranscriptJsonSelector(schema: { readonly ast: SchemaAST.AST }) {
   const ast = SchemaAST.toEncoded(schema.ast);
@@ -46,13 +47,20 @@ export class TranscriptJsonLimitError extends Schema.TaggedError<TranscriptJsonL
   { message: Schema.String },
 ) {}
 
+// Dropped records still tokenize for trailing type fields, capped without assembling.
+const MAX_DROPPED_VALUE_CHARS = 4096;
+
 export function createTranscriptJsonReader(
-  reserve: (bytes: number) => void,
-  selectPath: (path: JsonPath) => boolean,
+  // Returning false stops assembling and makes finish() return undefined.
+  reserve: (bytes: number) => boolean | void,
+  selectPath: (path: JsonPath, kind: JsonValueKind) => boolean,
   options?: {
     readonly maxDepth?: number;
     // Reports each selected top-level string field as soon as it ends, before the record does.
     readonly onTopLevelString?: (key: string, value: string) => void;
+    // Reports a top-level string whose key (undefined) or value was cut by reserve,
+    // unlike values dropped under the cap which are too long to match.
+    readonly onTopLevelStringDropped?: (key: string | undefined) => void;
   },
 ) {
   // 3.6.0 omits the synchronous tokenizer from types; parser() adds an unnecessary async generator.
@@ -65,19 +73,61 @@ export function createTranscriptJsonReader(
   const assembler = new Assembler();
   let key: string | null = null;
   let keySelected = false;
+  // Truncated keys must never be reported as a field name like "type".
+  let keyTruncated = false;
   let value = "";
+  let valueTruncated = false;
   let depth = 0;
   let complete = false;
   let malformed = false;
+  let dropped = false;
 
   const assemble = (token: Token) => {
-    reserve(
-      64 + ("value" in token && typeof token.value === "string" ? token.value.length * 2 : 0),
-    );
+    if (dropped) {
+      // Track only the current string value, capped, for onTopLevelString.
+      if (token.name === "startString") {
+        value = "";
+        valueTruncated = false;
+      } else if (token.name === "stringChunk" && !valueTruncated) {
+        // Once truncated, never append again so later chunks cannot form a suffix.
+        if (value.length + token.value.length > MAX_DROPPED_VALUE_CHARS) {
+          valueTruncated = true;
+          value = "";
+        } else {
+          value += token.value;
+        }
+      }
+      return;
+    }
+    if (
+      reserve(
+        64 + ("value" in token && typeof token.value === "string" ? token.value.length * 2 : 0),
+      ) === false
+    ) {
+      const valueWasTruncated = valueTruncated;
+      dropped = true;
+      value = "";
+      valueTruncated = true;
+      // Report drops inside a selected top-level string unless endString already reported it.
+      const parent = stack[0];
+      if (
+        selectedValue &&
+        stack.length === 1 &&
+        typeof parent?.key === "string" &&
+        !parent.keyTruncated &&
+        (token.name === "startString" ||
+          token.name === "stringChunk" ||
+          (token.name === "endString" && valueWasTruncated))
+      ) {
+        options?.onTopLevelStringDropped?.(parent.key);
+      }
+      return;
+    }
     switch (token.name) {
       case "startString":
       case "startNumber":
         value = "";
+        valueTruncated = false;
         break;
       case "stringChunk":
       case "numberChunk":
@@ -96,14 +146,24 @@ export function createTranscriptJsonReader(
     }
   };
   // Preserve actual keys; adjacent duplicates share a path, but JSON.parse keeps the last value.
-  const stack: Array<{ path: JsonPath; key: string | number | null; selected: boolean }> = [];
+  const stack: Array<{
+    path: JsonPath;
+    key: string | number | null;
+    keyTruncated: boolean;
+    selected: boolean;
+  }> = [];
   let selectedValue = false;
-  const startValue = () => {
+  let pendingTopLevelStringDrop = false;
+  const startValue = (kind: JsonValueKind) => {
     const parent = stack.at(-1);
     const path = parent?.selected ? [...parent.path, parent.key] : [];
-    const selected = (parent?.selected ?? true) && selectPath(path);
-    if (selected && typeof parent?.key === "string") {
+    const selected = (parent?.selected ?? true) && selectPath(path, kind);
+    if (selected && typeof parent?.key === "string" && !parent.keyTruncated) {
+      const wasDropped = dropped;
       assemble({ name: "keyValue", value: parent.key });
+      if (!wasDropped && dropped && kind === "string" && stack.length === 1) {
+        pendingTopLevelStringDrop = true;
+      }
     }
     return { path, selected };
   };
@@ -116,13 +176,20 @@ export function createTranscriptJsonReader(
     switch (token.name) {
       case "keyValue": {
         const parent = stack.at(-1);
-        if (parent) parent.key = token.value;
+        if (parent) {
+          parent.key = token.value;
+          parent.keyTruncated = keyTruncated;
+        }
         return;
       }
       case "startObject":
       case "startArray": {
-        const frame = startValue();
-        stack.push({ ...frame, key: token.name === "startArray" ? 0 : null });
+        const frame = startValue(token.name === "startObject" ? "object" : "array");
+        stack.push({
+          ...frame,
+          key: token.name === "startArray" ? 0 : null,
+          keyTruncated: false,
+        });
         if (frame.selected) assemble(token);
         return;
       }
@@ -133,16 +200,26 @@ export function createTranscriptJsonReader(
         return;
       case "startString":
       case "startNumber":
-        selectedValue = startValue().selected;
+        selectedValue = startValue(token.name === "startString" ? "string" : "number").selected;
         if (selectedValue) assemble(token);
         return;
       case "endString":
       case "endNumber":
         if (selectedValue) {
           const parent = stack[0];
-          if (token.name === "endString" && stack.length === 1 && typeof parent?.key === "string") {
-            options?.onTopLevelString?.(parent.key, value);
+          if (
+            token.name === "endString" &&
+            stack.length === 1 &&
+            typeof parent?.key === "string" &&
+            !parent.keyTruncated
+          ) {
+            if (!valueTruncated) {
+              options?.onTopLevelString?.(parent.key, value);
+            } else if (pendingTopLevelStringDrop) {
+              options?.onTopLevelStringDropped?.(parent.key);
+            }
           }
+          if (token.name === "endString") pendingTopLevelStringDrop = false;
           assemble(token);
         }
         endValue();
@@ -150,7 +227,7 @@ export function createTranscriptJsonReader(
       case "nullValue":
       case "trueValue":
       case "falseValue":
-        if (startValue().selected) assemble(token);
+        if (startValue(token.name === "nullValue" ? "null" : "boolean").selected) assemble(token);
         endValue();
         return;
       default:
@@ -174,15 +251,30 @@ export function createTranscriptJsonReader(
         if (token.name === "startKey") {
           key = "";
           keySelected = stack.at(-1)?.selected !== false;
+          keyTruncated = false;
         } else if (token.name === "stringChunk" && key !== null) {
-          if (keySelected) {
-            reserve(token.value.length * 2);
-            key += token.value;
+          if (keySelected && !keyTruncated) {
+            if (dropped) {
+              if (key.length + token.value.length <= MAX_DROPPED_VALUE_CHARS) {
+                key += token.value;
+              } else {
+                // Past the cap, the retained prefix cannot be trusted as a key.
+                keyTruncated = true;
+              }
+            } else if (reserve(token.value.length * 2) === false) {
+              // Incomplete key: keep scanning, but the unseen remainder could complete any field name, so report top-level cut keys as unknown.
+              dropped = true;
+              keyTruncated = true;
+              if (stack.length === 1) options?.onTopLevelStringDropped?.(undefined);
+            } else {
+              key += token.value;
+            }
           }
         } else if (token.name === "endKey") {
           selectToken({ name: "keyValue", value: key ?? "" });
           key = null;
           keySelected = false;
+          keyTruncated = false;
         } else {
           selectToken(token);
         }
@@ -199,7 +291,7 @@ export function createTranscriptJsonReader(
     write: (chunk: string) => consume(chunk),
     finish: (): unknown => {
       consume(none);
-      if (malformed || !complete) return undefined;
+      if (malformed || dropped || !complete) return undefined;
       selectToken(none);
       return assembler.done ? assembler.current : undefined;
     },

@@ -225,6 +225,80 @@ const make = Effect.gen(function* () {
         }
       }
     }
+    // Latest imported title per session (recorded sources are appended in import order); refresh replaces only that title to preserve manual renames.
+    const previousTitles = new Map<string, string>();
+    const previousSources = new Map<string, (typeof completedSources)[number]>();
+    const importedSessionKey = (source: {
+      readonly provider: string;
+      readonly providerInstanceId: string;
+      readonly providerSessionId: string;
+    }) => `${source.provider}\0${source.providerInstanceId}\0${source.providerSessionId}`;
+    const rememberPreviousSource = (source: (typeof completedSources)[number]) => {
+      if (source.title === undefined) return;
+      const key = importedSessionKey(source);
+      previousTitles.set(key, source.title.trim() === "" ? "Untitled thread" : source.title);
+      previousSources.set(key, source);
+    };
+    const recordImportedSource = (threadId: ThreadId, source: (typeof completedSources)[number]) =>
+      runtimes
+        .recordImportedTranscript({ threadId, source })
+        .pipe(Effect.tap(() => Effect.sync(() => rememberPreviousSource(source))));
+    for (const source of completedSources) rememberPreviousSource(source);
+    const refreshImportedTitle = (
+      threadId: ThreadId,
+      source: (typeof completedSources)[number],
+      updatedTitle: string,
+    ) => {
+      const importedTitle = updatedTitle.trim() === "" ? "Untitled thread" : updatedTitle;
+      const previousTitle = previousTitles.get(importedSessionKey(source));
+      const previousSource = previousSources.get(importedSessionKey(source));
+      if (previousTitle === undefined) return Effect.void;
+      return threadCommands
+        .withLock(
+          threadId,
+          Effect.gen(function* () {
+            const { thread: lockedThread, runs } = yield* orchestrator.getThreadRecords(threadId, [
+              "runs",
+            ]);
+            if (lockedThread.deletedAt !== null || lockedThread.historyOrigin !== "v1_import") {
+              return;
+            }
+            const shouldUpdateTitle =
+              runs.length === 0 &&
+              lockedThread.titleRenamed !== true &&
+              lockedThread.title !== importedTitle &&
+              previousTitle === lockedThread.title &&
+              previousSource?.seenTitle !== importedTitle;
+            if (shouldUpdateTitle) {
+              const id = yield* idAllocator.allocate.event({ threadId });
+              yield* eventSink.write({
+                events: [
+                  {
+                    id,
+                    type: "thread.metadata-updated",
+                    threadId,
+                    providerInstanceId: lockedThread.providerInstanceId,
+                    occurredAt: yield* DateTime.now,
+                    payload: { ...lockedThread, title: importedTitle },
+                  },
+                ],
+              });
+            }
+            if (shouldUpdateTitle || previousSource?.seenTitle !== importedTitle) {
+              yield* recordImportedSource(threadId, {
+                ...source,
+                title: shouldUpdateTitle ? importedTitle : previousTitle,
+                seenTitle: importedTitle,
+              });
+            }
+          }),
+        )
+        .pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("Failed to refresh imported thread title", { threadId, error }),
+          ),
+        );
+    };
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
     const importedThreadIds = new Set<ThreadId>();
     let importedCount = 0;
@@ -247,11 +321,28 @@ const make = Effect.gen(function* () {
         );
         if (outcome._tag === "AlreadyImported") {
           importedThreadIds.add(threadId);
+          if (outcome.updatedTitle !== undefined) {
+            yield* refreshImportedTitle(threadId, source, outcome.updatedTitle);
+          }
           return;
         }
         if (outcome._tag === "Duplicate") {
           if (importedThreadIds.has(threadId)) {
-            yield* runtimes.recordImportedTranscript({ threadId, source }).pipe(Effect.ignore);
+            // Preserve the title baseline used for manual-rename protection.
+            const key = importedSessionKey(source);
+            const previousTitle = previousTitles.get(key);
+            const previousSource = previousSources.get(key);
+            const recorded =
+              previousTitle !== undefined
+                ? {
+                    ...source,
+                    title: previousTitle,
+                    seenTitle: previousSource?.seenTitle ?? previousTitle,
+                  }
+                : source;
+            yield* runtimes
+              .recordImportedTranscript({ threadId, source: recorded })
+              .pipe(Effect.ignore);
           }
           return;
         }
@@ -322,9 +413,63 @@ const make = Effect.gen(function* () {
                     ? []
                     : messageEvents({ threadId, index, message }),
                 );
+                // Refresh source renames only with no runs and while still at the imported baseline.
+                const importedTitle = thread.title.trim() === "" ? "Untitled thread" : thread.title;
+                const previousTitle = previousTitles.get(importedSessionKey(source));
+                const previousSource = previousSources.get(importedSessionKey(source));
+                const titleEvents: ReadonlyArray<OrchestrationV2DomainEvent> =
+                  previousTitle !== undefined &&
+                  runs.length === 0 &&
+                  lockedThread.titleRenamed !== true &&
+                  lockedThread.title !== importedTitle &&
+                  previousTitle === lockedThread.title &&
+                  previousSource?.seenTitle !== importedTitle
+                    ? [
+                        {
+                          // writeAllocated replaces this with an allocated id.
+                          id: EventId.make(`${IMPORT_EVENT_PREFIX}:thread:${threadId}:title`),
+                          type: "thread.metadata-updated",
+                          threadId,
+                          providerInstanceId: thread.providerInstanceId,
+                          occurredAt: yield* DateTime.now,
+                          payload: { ...lockedThread, title: importedTitle },
+                        },
+                      ]
+                    : [];
+                // Diverged transcripts advance only seenTitle so the baseline stays intact.
+                const nextSeenTitle = source.seenTitle ?? importedTitle;
+                const seenOnlySource =
+                  previousTitle !== undefined &&
+                  previousSource !== undefined &&
+                  previousSource.seenTitle !== nextSeenTitle
+                    ? { ...previousSource, title: previousTitle, seenTitle: nextSeenTitle }
+                    : undefined;
+                const recordedSource =
+                  previousTitle !== undefined
+                    ? {
+                        ...source,
+                        // Advance baseline only when applied; preserve an already-seen
+                        // title supplied on a stale fallback scan so ignored renames stick.
+                        title: titleEvents.length > 0 ? importedTitle : previousTitle,
+                        seenTitle: titleEvents.length > 0 ? importedTitle : nextSeenTitle,
+                      }
+                    : source;
+                const writeAllocated = Effect.fnUntraced(function* (
+                  events: ReadonlyArray<OrchestrationV2DomainEvent>,
+                ) {
+                  yield* eventSink.write({
+                    events: yield* Effect.forEach(events, (event) =>
+                      Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({
+                        ...event,
+                        id,
+                      })),
+                    ),
+                  });
+                });
                 if (changed.length === 0 && stored.length === thread.messages.length) {
+                  if (titleEvents.length > 0) yield* writeAllocated(titleEvents);
                   yield* persistRuntime;
-                  yield* runtimes.recordImportedTranscript({ threadId, source });
+                  yield* recordImportedSource(threadId, recordedSource);
                   return "imported" as const;
                 }
                 if (runs.length > 0) {
@@ -341,10 +486,25 @@ const make = Effect.gen(function* () {
                     unmatched.set(key, left - 1);
                     return left > 0;
                   });
-                  return holdsAll ? ("existing" as const) : ("thread-diverged" as const);
+                  if (holdsAll) {
+                    if (previousTitle !== undefined) {
+                      yield* recordImportedSource(threadId, recordedSource);
+                    }
+                    return "existing" as const;
+                  }
+                  if (seenOnlySource !== undefined) {
+                    yield* recordImportedSource(threadId, seenOnlySource);
+                  }
+                  return "thread-diverged" as const;
                 }
-                if (stored.length > thread.messages.length) return "thread-diverged" as const;
+                if (stored.length > thread.messages.length) {
+                  if (seenOnlySource !== undefined) {
+                    yield* recordImportedSource(threadId, seenOnlySource);
+                  }
+                  return "thread-diverged" as const;
+                }
                 const events = [
+                  ...titleEvents,
                   ...(thread.omittedMessageCount > 0
                     ? [
                         historyTruncatedEvent({
@@ -357,16 +517,9 @@ const make = Effect.gen(function* () {
                   ...changed,
                 ];
                 // Import event ids name a message slot, and a slot's later revisions need their own.
-                yield* eventSink.write({
-                  events: yield* Effect.forEach(events, (event) =>
-                    Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({
-                      ...event,
-                      id,
-                    })),
-                  ),
-                });
+                yield* writeAllocated(events);
                 yield* persistRuntime;
-                yield* runtimes.recordImportedTranscript({ threadId, source });
+                yield* recordImportedSource(threadId, recordedSource);
                 return "imported" as const;
               }),
             );
@@ -506,7 +659,7 @@ const make = Effect.gen(function* () {
           if (committed === null) return "thread-deleting" as const;
           if (committed.length === 0) return "existing" as const;
           yield* persistRuntime;
-          yield* runtimes.recordImportedTranscript({ threadId, source });
+          yield* recordImportedSource(threadId, source);
           return "imported" as const;
         }).pipe(
           Effect.catch((cause) =>
