@@ -17,6 +17,13 @@ export const AgentSessionImportSource = Schema.Struct({
   // records stored a number.
   inode: Schema.NullOr(Schema.Union([Schema.String, Schema.Number])),
   birthtimeMs: Schema.NullOr(Schema.Number),
+  // Title recorded at import for sources whose index can rename a session
+  // later; refresh applies only while the thread still carries it, so a
+  // manual rename in T3 survives. Older records lack it until re-imported.
+  title: Schema.optional(Schema.String),
+  // Last source title seen, so an ignored rename is not re-applied on
+  // every import.
+  seenTitle: Schema.optional(Schema.String),
 });
 export type AgentSessionImportSource = typeof AgentSessionImportSource.Type;
 
