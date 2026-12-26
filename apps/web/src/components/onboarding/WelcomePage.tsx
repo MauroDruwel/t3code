@@ -930,7 +930,7 @@ function AgentsSection({
               offerChatGptAccount={false}
               onCreated={(_instanceId, driver) => {
                 void refreshProviders({ environmentId, input: {} });
-                // A new Claude Code, Codex, or Pi instance can bring more history to import.
+                // A new Claude Code, Codex, Pi, or Antigravity instance can bring more history to import.
                 if (isImportSource(driver)) onImportSourceEnabled();
               }}
             />
@@ -1060,7 +1060,8 @@ function ProjectsSection({
 }) {
   const gt = useGT();
   const m = useMessages();
-  const { label: importSourcesLabel } = useImportSourcesLabel(environmentId);
+  const { label: importSourcesLabel, sources: enabledSources } =
+    useImportSourcesLabel(environmentId);
   const [reviewing, setReviewing] = useState(initiallyReviewing);
   const {
     canWrite,
@@ -1072,6 +1073,10 @@ function ProjectsSection({
     setSelectedKeys,
     visibleImportError,
   } = projectImport;
+  // Keep the column once scanned candidates use Antigravity, even if disabled later.
+  const showAntigravity =
+    enabledSources.includes("antigravity") ||
+    candidates.some((candidate) => candidate.sources.includes("antigravity"));
   if (scan === undefined) return null;
   if (scan.isPending && candidates.length === 0) {
     return (
@@ -1213,6 +1218,7 @@ function ProjectsSection({
                 candidates={candidates}
                 selectedKeys={selectedKeys}
                 onSelectionChange={setSelectedKeys}
+                showAntigravity={showAntigravity}
               />
             </div>
           </ScrollArea>
@@ -1939,10 +1945,12 @@ function ImportCandidateList({
   candidates,
   selectedKeys,
   onSelectionChange,
+  showAntigravity,
 }: {
   readonly candidates: ReadonlyArray<ImportCandidate>;
   readonly selectedKeys: ReadonlySet<string>;
   readonly onSelectionChange: (next: ReadonlySet<string>) => void;
+  readonly showAntigravity: boolean;
 }) {
   const otherLabelId = useId();
   const { repositories, other } = groupOnboardingProjects(candidates);
@@ -1965,6 +1973,7 @@ function ImportCandidateList({
           group={group}
           selectedKeys={selectedKeys}
           onToggle={setKeys}
+          showAntigravity={showAntigravity}
         />
       ))}
       {other.length > 0 ? (
@@ -2006,6 +2015,7 @@ function ImportCandidateList({
                 nested
                 checked={selectedKeys.has(candidate.key)}
                 onCheckedChange={(checked) => setKeys([candidate.key], checked)}
+                showAntigravity={showAntigravity}
               />
             ))}
           </CollapsiblePanel>
@@ -2019,10 +2029,12 @@ function ImportRepositoryGroup({
   group,
   selectedKeys,
   onToggle,
+  showAntigravity,
 }: {
   readonly group: OnboardingProjectGroup<ImportCandidate>;
   readonly selectedKeys: ReadonlySet<string>;
   readonly onToggle: (keys: ReadonlyArray<string>, checked: boolean) => void;
+  readonly showAntigravity: boolean;
 }) {
   const keys = group.candidates.map((candidate) => candidate.key);
   const selectedCount = keys.filter((key) => selectedKeys.has(key)).length;
@@ -2036,6 +2048,7 @@ function ImportRepositoryGroup({
         path={only.path}
         checked={selectedKeys.has(only.key)}
         onCheckedChange={(checked) => onToggle([only.key], checked)}
+        showAntigravity={showAntigravity}
       />
     );
   }
@@ -2055,6 +2068,7 @@ function ImportRepositoryGroup({
             sources={[...new Set(group.candidates.flatMap((c) => c.sources))]}
             threadCount={group.threadCount}
             lastActiveAt={group.lastActiveAt}
+            showAntigravity={showAntigravity}
           />
         </CollapsibleTrigger>
       </div>
@@ -2067,6 +2081,7 @@ function ImportRepositoryGroup({
             nested
             checked={selectedKeys.has(candidate.key)}
             onCheckedChange={(checked) => onToggle([candidate.key], checked)}
+            showAntigravity={showAntigravity}
           />
         ))}
       </CollapsiblePanel>
@@ -2097,6 +2112,7 @@ function ImportCandidateRow({
   nested = false,
   checked,
   onCheckedChange,
+  showAntigravity,
 }: {
   readonly candidate: ImportCandidate;
   readonly label?: string;
@@ -2104,6 +2120,7 @@ function ImportCandidateRow({
   readonly nested?: boolean;
   readonly checked: boolean;
   readonly onCheckedChange: (checked: boolean) => void;
+  readonly showAntigravity: boolean;
 }) {
   return (
     <label
@@ -2130,6 +2147,7 @@ function ImportCandidateRow({
         sources={nested ? null : candidate.sources}
         threadCount={candidate.threadCount}
         lastActiveAt={candidate.lastActiveAt}
+        showAntigravity={showAntigravity}
       />
     </label>
   );
@@ -2139,6 +2157,7 @@ const IMPORT_SOURCE_NAMES: Record<AgentSessionSource, string> = {
   claudeAgent: "Claude Code",
   codex: "Codex",
   pi: "Pi",
+  antigravity: "Antigravity",
 };
 // The scan reads only agents that are turned on, so name only those.
 function useImportSourcesLabel(environmentId: EnvironmentId) {
@@ -2148,6 +2167,7 @@ function useImportSourcesLabel(environmentId: EnvironmentId) {
   );
   return {
     count: sources.length,
+    sources,
     label: new Intl.ListFormat(useLocale(), { type: "conjunction" }).format(
       sources.map((source) => IMPORT_SOURCE_NAMES[source]),
     ),
@@ -2158,16 +2178,29 @@ function ImportRowMeta({
   sources,
   threadCount,
   lastActiveAt,
+  showAntigravity,
 }: {
   readonly sources: ReadonlyArray<AgentSessionSource> | null;
   readonly threadCount: number;
   readonly lastActiveAt: string | null;
+  readonly showAntigravity: boolean;
 }) {
   const messages = useMessages();
   const age = lastActiveAt === null ? "" : formatCompactRelativeTime(lastActiveAt, messages);
+  // Reserve the Antigravity column only when enabled or present in candidates.
+  const columns = AgentSessionSource.literals.filter(
+    (source) => source !== "antigravity" || showAntigravity,
+  );
   return (
-    <span className="ml-auto grid shrink-0 grid-cols-[1rem_1rem_1rem_2.5rem_2.25rem] items-center gap-x-1 text-xs text-muted-foreground tabular-nums">
-      {AgentSessionSource.literals.map((source) => (
+    <span
+      className={cn(
+        "ml-auto grid shrink-0 items-center gap-x-1 text-xs text-muted-foreground tabular-nums",
+        columns.length === 4
+          ? "grid-cols-[1rem_1rem_1rem_1rem_2.5rem_2.25rem]"
+          : "grid-cols-[1rem_1rem_1rem_2.5rem_2.25rem]",
+      )}
+    >
+      {columns.map((source) => (
         <span key={source} className="flex size-4 items-center justify-center">
           {sources?.includes(source) ? (
             <span role="img" aria-label={IMPORT_SOURCE_NAMES[source]}>
