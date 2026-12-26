@@ -232,7 +232,14 @@ const make = Effect.gen(function* () {
       readonly provider: string;
       readonly providerInstanceId: string;
       readonly providerSessionId: string;
-    }) => `${source.provider}\0${source.providerInstanceId}\0${source.providerSessionId}`;
+    }) =>
+      // Antigravity conversation ids are UUIDs whose casing differs between
+      // stores; other providers keep their session id case-sensitive.
+      `${source.provider}\0${source.providerInstanceId}\0${
+        source.provider === "antigravity"
+          ? source.providerSessionId.toLowerCase()
+          : source.providerSessionId
+      }`;
     const rememberPreviousSource = (source: (typeof completedSources)[number]) => {
       if (source.title === undefined) return;
       const key = importedSessionKey(source);
@@ -317,7 +324,11 @@ const make = Effect.gen(function* () {
         }
         const source = outcome.source;
         const threadId = ThreadId.make(
-          `import:${source.providerInstanceId}:${source.providerSessionId}`,
+          `import:${source.providerInstanceId}:${
+            source.provider === "antigravity"
+              ? source.providerSessionId.toLowerCase()
+              : source.providerSessionId
+          }`,
         );
         if (outcome._tag === "AlreadyImported") {
           importedThreadIds.add(threadId);
@@ -585,7 +596,9 @@ const make = Effect.gen(function* () {
               strength: "strong",
             },
             nativeConversationHeadRef: null,
-            status: "idle",
+            // Antigravity ACP sessions start not_loaded because none is loaded yet;
+            // the first turn tries to resume from existing profile state, else seeds a new session.
+            status: thread.source === "antigravity" ? "not_loaded" : "idle",
             firstRunOrdinal: null,
             lastRunOrdinal: null,
             handoffIds: [],
